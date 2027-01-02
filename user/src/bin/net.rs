@@ -932,6 +932,14 @@ struct Service {
     /// The ports a plain "net" program listens on or binds that the
     /// firewall's rules and policy keep closed, each said once.
     said_closed: alloc::collections::BTreeSet<(u8, u16)>,
+    /// `/etc/network` (net-keep-1, docs/design/net-keep.md): where its
+    /// reading stands, and what it said when last read.
+    keep: net::kept::Reading,
+    kept: net::kept::Kept,
+    /// Interfaces whose way was taken back from the hold at this start
+    /// (K59, `manual.N`): the file read late leaves them alone (the
+    /// design's second review, R2a).
+    from_hold: [bool; CARDS_MAX],
 }
 
 /// What an interface had before a trial of another address
@@ -996,6 +1004,28 @@ const WALL_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
 const WALL_AGAIN: u64 = 10 * abi::TICKS_PER_SECOND;
 /// The longest rules file taken.
 const WALL_LONGEST: usize = 64 * 1024;
+
+/// What reading one of /etc's files came to (`etc_file`).
+enum EtcFile {
+    Text(alloc::vec::Vec<u8>),
+    /// Longer than the longest taken.
+    TooLong,
+    Absent,
+    /// There, and refused.
+    Unreadable,
+    /// The file service did not answer.
+    Unreachable,
+}
+
+/// What reading `/etc/network` or its last good copy came to
+/// (net-keep-1).
+enum KeptFile {
+    Read(net::kept::Kept),
+    Absent,
+    /// Its line and why.
+    Damaged(usize, &'static str),
+    Unreachable,
+}
 
 /// What reading one rules file came to.
 enum WallFile {
@@ -1321,17 +1351,19 @@ impl Service {
         true
     }
 
-    /// One rules file read and parsed.
-    fn wall_file(&self, name: &str, patience: u64) -> WallFile {
-        let Ok(files) = Services::new(self.registry).lookup("files.look") else { return WallFile::Unreachable };
+    /// One of /etc's files the service reads (`/etc/firewall`,
+    /// `/etc/network`: firewall-1's reading, shared since net-keep-1),
+    /// through "files.look", waiting at most `patience` for the file
+    /// service; at most `longest` bytes kept.
+    fn etc_file(&self, name: &str, patience: u64, longest: usize) -> EtcFile {
+        let Ok(files) = Services::new(self.registry).lookup("files.look") else { return EtcFile::Unreachable };
         let mut text = alloc::vec::Vec::new();
         let mut too_long = false;
         let read = taaj::files::Files::with_patience(files, patience).read(name, |piece| {
-            // (More than 64 rules of the longest words cannot be taken
-            // anyway: the rest is not kept - and the file is damaged, not
-            // read up to a rule cut in the middle, `port 2` of `port 22`:
-            // the second code review.)
-            if text.len() + piece.len() <= WALL_LONGEST {
+            // (More than the longest file taken is not kept - and the
+            // file is damaged, not read up to a line cut in the middle,
+            // `port 2` of `port 22`: firewall-1's second code review.)
+            if text.len() + piece.len() <= longest {
                 text.extend_from_slice(piece);
             } else {
                 too_long = true;
@@ -1339,14 +1371,25 @@ impl Service {
         });
         let _ = taaj::close(files);
         match read {
-            Ok(_) if too_long => WallFile::Damaged(1, "longer than 64 KiB"),
-            Ok(_) => match core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(net::firewall::text::parse_file) {
+            Ok(_) if too_long => EtcFile::TooLong,
+            Ok(_) => EtcFile::Text(text),
+            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => EtcFile::Absent,
+            Err(taaj::files::FileError::Refused(_)) => EtcFile::Unreadable,
+            Err(taaj::files::FileError::Unreachable(_)) => EtcFile::Unreachable,
+        }
+    }
+
+    /// One rules file read and parsed.
+    fn wall_file(&self, name: &str, patience: u64) -> WallFile {
+        match self.etc_file(name, patience, WALL_LONGEST) {
+            EtcFile::TooLong => WallFile::Damaged(1, "longer than 64 KiB"),
+            EtcFile::Text(text) => match core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(net::firewall::text::parse_file) {
                 Ok(config) => WallFile::Read(config),
                 Err((line, why)) => WallFile::Damaged(line, why),
             },
-            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => WallFile::Absent,
-            Err(taaj::files::FileError::Refused(_)) => WallFile::Damaged(0, "it cannot be read"),
-            Err(taaj::files::FileError::Unreachable(_)) => WallFile::Unreachable,
+            EtcFile::Absent => WallFile::Absent,
+            EtcFile::Unreadable => WallFile::Damaged(0, "it cannot be read"),
+            EtcFile::Unreachable => WallFile::Unreachable,
         }
     }
 
@@ -1382,6 +1425,252 @@ impl Service {
     fn wall_log(&self) {
         for line in self.stack.take_firewall_log() {
             println!("[net] firewall: {line}");
+        }
+    }
+
+    /// `/etc/network` or its last good copy read and parsed (net-keep-1).
+    fn kept_file(&self, name: &str, patience: u64) -> KeptFile {
+        match self.etc_file(name, patience, net::kept::FILE_MOST) {
+            EtcFile::TooLong => KeptFile::Damaged(1, "longer than 8 KiB"),
+            EtcFile::Text(text) => match core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(net::kept::parse) {
+                Ok(kept) => KeptFile::Read(kept),
+                Err((line, why)) => KeptFile::Damaged(line, why),
+            },
+            EtcFile::Absent => KeptFile::Absent,
+            EtcFile::Unreadable => KeptFile::Damaged(0, "it cannot be read"),
+            EtcFile::Unreachable => KeptFile::Unreachable,
+        }
+    }
+
+    /// What is kept, as the file says it now: `/etc/network`; damaged,
+    /// its last good copy (said, with the line); that not reading either,
+    /// nothing - every card DHCP's, never no network (the design's
+    /// "Damage"). None: the file service did not answer.
+    fn kept_load(&self, patience: u64) -> Option<(net::kept::Kept, alloc::string::String)> {
+        use net::kept::{FILE, FILE_GOOD};
+        match self.kept_file(FILE, patience) {
+            KeptFile::Unreachable => None,
+            KeptFile::Read(kept) => Some((kept, alloc::string::String::from(FILE))),
+            KeptFile::Absent => Some((net::kept::Kept::default(), alloc::format!("no {FILE}"))),
+            KeptFile::Damaged(line, why) => {
+                println!("[net] {FILE}, line {line}: {why}: damaged");
+                Some(match self.kept_file(FILE_GOOD, patience) {
+                    KeptFile::Read(kept) => (kept, alloc::format!("the last good copy, {FILE_GOOD}")),
+                    _ => (net::kept::Kept::default(), alloc::format!("nothing: {FILE_GOOD} does not read either, so every card is DHCP's")),
+                })
+            }
+        }
+    }
+
+    /// The file tried, if it is due (`Reading`), waiting at most
+    /// `patience`: whether it was read just now.
+    fn kept_try(&mut self, patience: u64, now: u64) -> bool {
+        let ms = now * MS_PER_TICK;
+        match self.keep.due(ms) {
+            net::kept::Due::Nothing => false,
+            net::kept::Due::GiveUp => {
+                println!("[net] {} not read in {} minutes: nothing kept is applied until the network service starts again", net::kept::FILE, net::kept::GIVE_UP / 60_000);
+                false
+            }
+            net::kept::Due::Try => match self.kept_load(patience) {
+                None => {
+                    self.keep.tried(false, ms);
+                    false
+                }
+                Some((kept, said)) => {
+                    self.keep.tried(true, ms);
+                    let cards = kept.entries.len();
+                    println!("[net] kept interfaces: {said}, {cards} card{}", if cards == 1 { "" } else { "s" });
+                    self.kept = kept;
+                    true
+                }
+            },
+        }
+    }
+
+    /// At start: `/etc/network` read, waiting up to 3 s for the file
+    /// service - or only briefly when the firewall's read has just found
+    /// it not answering (the design's first review, S7: one start does
+    /// not wait twice).
+    fn kept_start(&mut self, now: u64) {
+        self.keep = net::kept::Reading::start(now * MS_PER_TICK);
+        let patience = if matches!(self.wall, Wall::Waiting { .. }) { WALL_WAIT } else { WALL_FIRST_WAIT };
+        if !self.kept_try(patience, now) {
+            println!("[net] {}: the file service is not answering: DHCP for every card until it is read; address and route changes wait for it", net::kept::FILE);
+        }
+    }
+
+    /// Whether `/etc/network` had been read (or given up on) before this
+    /// request: an address or route change made before it would be
+    /// overwritten by the late read (the design's first review, S4), so
+    /// it is refused - TIMED_OUT - and the file tried once more, briefly
+    /// (as `wall_ready`). Asked only on "net.admin", after the right:
+    /// the try waits.
+    fn kept_ready(&mut self) -> bool {
+        if self.keep.ready() {
+            return true;
+        }
+        let now = taaj::ticks();
+        self.keep.now(now * MS_PER_TICK);
+        if self.kept_try(WALL_WAIT, now) {
+            self.kept_late();
+        }
+        false
+    }
+
+    /// The file read late (the file service answered after the start):
+    /// each interface still DHCP's, not taken from the hold, with a line
+    /// - set by hand now, over its lease.
+    fn kept_late(&mut self) {
+        for on in 0..self.stack.interfaces().len() {
+            if !self.from_hold.get(on).copied().unwrap_or(true) && !self.addressing.manual(on) && self.addressing.describe(on, 0).trial_left == 0 {
+                self.apply_kept(on);
+            }
+        }
+    }
+
+    /// Whether interface `on` is the Wi-Fi station's (HOTPLUG's second).
+    fn wifi(&self, on: usize) -> bool {
+        self.hot_slots[1] == Some(on)
+    }
+
+    /// Interface `on` set by hand for good (net-keep-1: from the file or
+    /// the hold): as AddressSet with no trial. False if the table
+    /// refused it (never for a setting `Manual::check` took).
+    fn set_for_good(&mut self, on: usize, manual: net::addressing::Manual) -> bool {
+        let interfaces = self.stack.interfaces().len();
+        let before = self.before(on);
+        if self.addressing.set(true, on, interfaces, net::addressing::Wanted::Manual(manual), 0, taaj::ticks() * MS_PER_TICK, before).is_err() {
+            return false;
+        }
+        self.set_by_hand(on, manual);
+        // A lease the last process kept for it is not gone on with.
+        self.forget_lease(on);
+        self.hold_way(on);
+        true
+    }
+
+    /// Interface `on`'s card's line in `/etc/network`, if it has a usable
+    /// one, applied: set by hand, its routes set (the admin's), said.
+    /// Whether it was. A line that is not a setting a machine can have is
+    /// said and skipped - the card gets DHCP; so is the Wi-Fi station's
+    /// (the design's first review, S1: one address for every network it
+    /// joins).
+    fn apply_kept(&mut self, on: usize) -> bool {
+        let Some(&config) = self.stack.interfaces().get(on) else { return false };
+        let mac = config.mac;
+        let card = net::kept::mac_text(&mac);
+        let entry = match net::kept::usable_entry(&self.kept, mac) {
+            None => return false,
+            Some(_) if self.wifi(on) => {
+                println!("[net] interface {on} ({card}): its line in {} is skipped: the Wi-Fi station's address is not kept (one for every network it joins); DHCP for it", net::kept::FILE);
+                return false;
+            }
+            Some(Err(why)) => {
+                println!("[net] interface {on} ({card}): its line in {} is skipped: {}; DHCP for it", net::kept::FILE, why.describe());
+                return false;
+            }
+            Some(Ok(entry)) => entry.clone(),
+        };
+        if !self.set_for_good(on, entry.manual) {
+            return false;
+        }
+        let routes = self.add_kept_routes(on, &entry.routes);
+        let manual = entry.manual;
+        println!(
+            "[net] interface {on} ({card}): by hand from {}: {}/{}, router {}, name server {}, {routes} route{}",
+            net::kept::FILE,
+            manual.address,
+            manual.prefix,
+            manual.router,
+            manual.name_server,
+            if routes == 1 { "" } else { "s" }
+        );
+        true
+    }
+
+    /// A kept line's routes set out of interface `on`: how many were. One
+    /// the stack refuses (no room) is said and left out - the address
+    /// stands, as it is what reaches the network.
+    fn add_kept_routes(&mut self, on: usize, routes: &[net::kept::Route]) -> usize {
+        let mut set = 0;
+        for route in routes {
+            match self.stack.add_route(net::stack::RouteRule { network: route.network, prefix: route.prefix, via: route.via, interface: on }) {
+                Ok(()) => set += 1,
+                Err(why) => println!("[net] interface {on}: the kept route to {}/{} is left out: {why:?}", route.network, route.prefix),
+            }
+        }
+        set
+    }
+
+    /// Interface `on`'s way for good, left in the hold for a restart
+    /// (K59: `manual.N`, the design's first review, S3): by hand with its
+    /// setting, or DHCP's. Not for a card that comes and goes - found
+    /// again after a restart, the file applies (as `keep_lease`).
+    fn hold_way(&self, on: usize) {
+        let Some(hold) = self.shared.hold.as_ref() else { return };
+        if self.hot_slots.contains(&Some(on)) {
+            return;
+        }
+        let Some(&config) = self.stack.interfaces().get(on) else { return };
+        let held = if self.addressing.manual(on) {
+            net::kept::Held::Manual(net::addressing::Manual { address: config.address, prefix: config.prefix, router: config.gateway, name_server: self.addressing.name_server(on) })
+        } else {
+            net::kept::Held::Dhcp
+        };
+        hold.keep(&alloc::format!("manual.{on}"), &net::kept::hold_bytes(config.mac, &held), &[]);
+    }
+
+    /// The way the last process left for interface `on` (K59), if it was
+    /// card `mac`'s; another card's, or one that does not read, is let go.
+    fn held_way(&self, on: usize, mac: [u8; 6]) -> Option<net::kept::Held> {
+        let hold = self.shared.hold.as_ref()?;
+        let name = alloc::format!("manual.{on}");
+        let (bytes, handles) = hold.take(&name)?;
+        for handle in handles {
+            let _ = taaj::close(handle);
+        }
+        match net::kept::from_hold(&bytes) {
+            Some((card, held)) if card == mac => Some(held),
+            _ => {
+                hold.forget(&name);
+                None
+            }
+        }
+    }
+
+    /// How a fixed card found at start gets its address (net-keep-1):
+    /// as the last process had it, if it left its way in the hold (the
+    /// same card); else its line in `/etc/network`. True: set by hand -
+    /// DHCP is not asked. (A restart is meant to be invisible: the live
+    /// way comes back whatever the file says - by hand, or DHCP's over a
+    /// kept line: the design's second review, R2b.)
+    fn start_way(&mut self, on: usize, mac: [u8; 6]) -> bool {
+        let card = net::kept::mac_text(&mac);
+        match self.held_way(on, mac) {
+            Some(net::kept::Held::Manual(manual)) => {
+                self.from_hold[on] = true;
+                if !self.set_for_good(on, manual) {
+                    return false;
+                }
+                // Its kept routes too, if the file says the same setting
+                // (the routes set live are not in the hold, K209).
+                let routes = match net::kept::usable_entry(&self.kept, mac) {
+                    Some(Ok(entry)) if entry.manual == manual => entry.routes.clone(),
+                    _ => alloc::vec::Vec::new(),
+                };
+                let routes = self.add_kept_routes(on, &routes);
+                println!("[net] interface {on} ({card}): by hand as before the restart: {}/{}, router {}, name server {}, {routes} kept route{}", manual.address, manual.prefix, manual.router, manual.name_server, if routes == 1 { "" } else { "s" });
+                true
+            }
+            Some(net::kept::Held::Dhcp) => {
+                self.from_hold[on] = true;
+                if self.kept.find(mac).is_some() {
+                    println!("[net] interface {on} ({card}): DHCP's as before the restart, its line in {} not applied", net::kept::FILE);
+                }
+                false
+            }
+            None => self.apply_kept(on),
         }
     }
 
@@ -1877,6 +2166,10 @@ impl Service {
     fn tick(&mut self, card: &Cards, now: u64) {
         self.wall_read(WALL_WAIT, now);
         self.wall_log();
+        // /etc/network, if it is still waited for (net-keep-1).
+        if self.kept_try(WALL_WAIT, now) {
+            self.kept_late();
+        }
         let mut gone = [None; 4];
         let mut count = 0;
         self.stack.tick(now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX }, &mut |hop| {
@@ -1915,6 +2208,8 @@ impl Service {
             Wall::Waiting { next } => Some(next),
             Wall::Settled => None,
         };
+        // (/etc/network's next try, net-keep-1.)
+        let wall = wall.into_iter().chain(self.keep.next().map(|ms| ms.div_ceil(MS_PER_TICK))).min();
         // Each lease's next step (dhcp-renew-1), in ticks.
         let leases = self.dhcp.iter().flatten().map(|client| client.deadline().div_ceil(MS_PER_TICK)).min();
         stack.into_iter().chain(pings).chain(time).chain(trial).chain(dhcp).chain(leases).chain(wall).chain([self.link_look]).min().unwrap_or(u64::MAX)
@@ -2179,8 +2474,39 @@ impl Service {
             mac[5],
             if link_up { "" } else { " - its link is down" }
         );
+        // Its line in /etc/network (net-keep-1), the file read again: a
+        // keep made while it was plugged in is newer than the start's
+        // copy. (Not answering within 100 ms: the last copy read.) Set by
+        // hand, `hot_dhcp` asks nothing. (The Wi-Fi station's address is
+        // never kept: its line, if one was written by hand, is only said
+        // to be skipped - the file not read again for it.)
+        if !self.wifi(on) {
+            self.kept_again(now);
+        }
+        if !self.addressing.manual(on) {
+            self.apply_kept(on);
+        }
         if link_up {
             self.hot_dhcp(which, on, card, frames);
+        }
+    }
+
+    /// `/etc/network` read again for a card that comes (net-keep-1): if
+    /// it was read before, now - briefly; if it is still waited for, a
+    /// try now (and, read, applied to the others too); given up, not.
+    fn kept_again(&mut self, now: u64) {
+        match self.keep {
+            net::kept::Reading::Read => match self.kept_load(WALL_WAIT) {
+                Some((kept, _)) => self.kept = kept,
+                None => println!("[net] {}: the file service is not answering: the copy read last is used", net::kept::FILE),
+            },
+            net::kept::Reading::Waiting { .. } => {
+                self.keep.now(now * MS_PER_TICK);
+                if self.kept_try(WALL_WAIT, now) {
+                    self.kept_late();
+                }
+            }
+            net::kept::Reading::GivenUp => {}
         }
     }
 
@@ -3424,8 +3750,12 @@ impl Service {
             (&[protocol::ROUTE_ADD, a, b, c, d, prefix, e, f, g, h, interface], &[reply]) => {
                 let route = RouteRule { network: Ipv4([a, b, c, d]), prefix, via: Ipv4([e, f, g, h]), interface: usize::from(interface) };
                 // The right first: nothing is changed for a channel without it.
+                // Then /etc/network read (net-keep-1): its routes would
+                // replace this one.
                 let status = if !admin {
                     protocol::NOT_ALLOWED
+                } else if !self.kept_ready() {
+                    protocol::TIMED_OUT
                 } else {
                     match self.stack.add_route(route) {
                         Ok(()) => {
@@ -3443,6 +3773,9 @@ impl Service {
                 let network = Ipv4([a, b, c, d]);
                 let status = if !admin {
                     protocol::NOT_ALLOWED
+                } else if !self.kept_ready() {
+                    // (/etc/network first, as ROUTE_ADD: net-keep-1.)
+                    protocol::TIMED_OUT
                 } else if self.stack.remove_route(network, prefix) {
                     println!("[net] the route to {network}/{prefix} taken away");
                     protocol::OK
@@ -3456,6 +3789,9 @@ impl Service {
                 let on = usize::from(interface);
                 let status = if !admin {
                     protocol::NOT_ALLOWED
+                } else if !self.kept_ready() {
+                    // (/etc/network first, as ROUTE_ADD: net-keep-1.)
+                    protocol::TIMED_OUT
                 } else if gateway.0 == protocol::GATEWAY_FROM_DHCP {
                     match self.stack.forget_gateway(on) {
                         Ok(()) => {
@@ -3477,6 +3813,13 @@ impl Service {
                         Err(_) => protocol::BAD_REQUEST,
                     }
                 };
+                // An interface set by hand for good: its new router in
+                // the hold too, so that a restart keeps it (net-keep-1's
+                // third design review, nit 2). Not during a trial: the
+                // trial's end decides.
+                if status == protocol::OK && self.addressing.manual(on) && self.addressing.describe(on, 0).trial_left == 0 {
+                    self.hold_way(on);
+                }
                 answer(reply, &[status]);
             }
             // An interface's address by hand or DHCP's, maybe on trial
@@ -3493,6 +3836,9 @@ impl Service {
                     // The right first, before anything is looked at.
                     _ if !admin => protocol::NOT_ALLOWED,
                     None => protocol::BAD_REQUEST,
+                    // Not before /etc/network is read (net-keep-1): the
+                    // late read would set its lines over this.
+                    _ if !self.kept_ready() => protocol::TIMED_OUT,
                     Some(wanted) => match self.addressing.set(admin, on, self.stack.interfaces().len(), wanted, trial, now * MS_PER_TICK, self.before(on)) {
                         Ok(()) => {
                             let on_trial = if trial > 0 { alloc::format!(", on trial for {trial} s") } else { alloc::string::String::new() };
@@ -3510,6 +3856,11 @@ impl Service {
                                     self.dhcp_due[on] = true;
                                     println!("[net] interface {on}'s address is DHCP's again: asking{on_trial}");
                                 }
+                            }
+                            // For good: its way left for a restart (K59,
+                            // net-keep-1's `manual.N`).
+                            if trial == 0 {
+                                self.hold_way(on);
                             }
                             protocol::OK
                         }
@@ -3533,6 +3884,7 @@ impl Service {
                 let status = match asked {
                     Ok(None) => {
                         println!("[net] interface {on}'s new address kept");
+                        self.hold_way(on);
                         protocol::OK
                     }
                     Ok(Some(before)) => {
@@ -3540,6 +3892,26 @@ impl Service {
                         protocol::OK
                     }
                     Err(refused) => addressing_status(refused),
+                };
+                answer(reply, &[status]);
+            }
+            // Whether /etc/network has been read (net-keep-1): a program
+            // keeping an interface's setting asks first - before, net's
+            // view of the interfaces is not yet the file's, and keeping it
+            // would write that over the file (the design's first review,
+            // B1). "net.admin"'s only, the right first: the try waits up to
+            // 100 ms (its second review, R3). Given up on, it is not read
+            // in this run: UNREACHABLE (its third review, nit 1), though
+            // changes are taken again.
+            ([protocol::KEEP_READY], &[reply]) => {
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else if !self.kept_ready() {
+                    protocol::TIMED_OUT
+                } else if self.keep == net::kept::Reading::GivenUp {
+                    protocol::UNREACHABLE
+                } else {
+                    protocol::OK
                 };
                 answer(reply, &[status]);
             }
@@ -3825,12 +4197,19 @@ fn main() -> i64 {
         dhcp_due: [false; CARDS_MAX],
         wall: Wall::Settled,
         said_closed: alloc::collections::BTreeSet::new(),
+        keep: net::kept::Reading::Read,
+        kept: net::kept::Kept::default(),
+        from_hold: [false; CARDS_MAX],
     };
 
     service.stack.seed(secret);
     // The firewall (K305), before any frame is taken or DHCP asked - and,
     // after a restart, before the sockets and listeners are taken back.
     service.wall_start(taaj::ticks());
+    // The interfaces kept by hand (net-keep-1): read now, before any
+    // DHCP is asked; each card's line applied at its own addressing
+    // below.
+    service.kept_start(taaj::ticks());
     // The sockets and listeners the last process had (K59).
     service.take_back();
     // What the card does, the stack leaves to it (K58).
@@ -3854,12 +4233,17 @@ fn main() -> i64 {
     // a card to ask on.
     if let Some(described) = described {
         let Some(first) = frames[0].as_mut() else { return 3 };
+        // By hand, as the last one had it or as /etc/network keeps it
+        // (net-keep-1): no DHCP asked, no lease's name server or time
+        // server.
+        let by_hand = service.start_way(0, mac);
         // The last one's lease, if this service was started again and
         // it has time left (dhcp-renew-1): gone on with, as the network
         // knows it is this machine's; else the network asked.
-        let kept = service.kept_lease(0, mac);
+        let kept = if by_hand { None } else { service.kept_lease(0, mac) };
         let taken = match kept {
             Some(kept) => Some(kept),
+            None if by_hand => None,
             None => service.ask_dhcp(card, 0, first),
         };
         let lease = taken.map(|(lease, _)| lease);
@@ -3873,10 +4257,13 @@ fn main() -> i64 {
                     client.link_up(taaj::ticks() * MS_PER_TICK);
                 }
             }
+            None if by_hand => {}
             None => service.stack.set_config(Config { mac, address: ADDRESS, prefix: PREFIX, gateway: GATEWAY }),
         }
         let (address, prefix, gateway) = (service.stack.config().address, service.stack.config().prefix, service.stack.config().gateway);
-        service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+        if !by_hand {
+            service.dns = lease.and_then(|lease| lease.dns).unwrap_or(Ipv4::NONE);
+        }
         // The network's time server, if DHCP named one (K156): the clock set
         // from it now.
         if let Some(server) = lease.and_then(|lease| lease.ntp) {
@@ -3906,6 +4293,7 @@ fn main() -> i64 {
                 lasting(lease.seconds),
                 lease.dns.map_or(alloc::string::String::from("not named"), |dns| alloc::format!("{dns}"))
             ),
+            (None, _) if by_hand => println!("[net] the address is set by hand; the name server is {}", service.dns),
             (None, _) => println!("[net] no DHCP server answered: the address is the fixed one"),
         }
     }
@@ -3930,9 +4318,12 @@ fn main() -> i64 {
             if let Some(offered) = service.offered.get_mut(on) {
                 *offered = info.offloads;
             }
-            let kept = service.kept_lease(on, info.address);
+            // (By hand as for the first card: net-keep-1.)
+            let by_hand = service.start_way(on, info.address);
+            let kept = if by_hand { None } else { service.kept_lease(on, info.address) };
             let lease = match kept {
                 Some(kept) => Some(kept),
+                None if by_hand => None,
                 None => service.ask_dhcp(card, on, &mut listened),
             };
             frames.push(Some(listened));
@@ -3956,7 +4347,7 @@ fn main() -> i64 {
                 mac[4],
                 mac[5],
                 config.gateway,
-                if lease.is_some() { "" } else { " - no DHCP server answered there" }
+                if lease.is_some() || by_hand { "" } else { " - no DHCP server answered there" }
             );
         }
     }

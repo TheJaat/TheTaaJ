@@ -42,6 +42,7 @@
 #define NET_OP_FIREWALL_GET 41
 #define NET_OP_FIREWALL_STATUS 42
 #define NET_OP_FIREWALL_FLOWS 43
+#define NET_OP_KEEP_READY 44
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -469,6 +470,15 @@ static inline size_t net_firewall_flows_encode(unsigned char *out, size_t room, 
     if (!taaj_put_u8(out, room, &at, 43))
         return 0;
     if (!taaj_put_u32(out, room, &at, from))
+        return 0;
+    return at;
+}
+
+/* Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design/net-keep.md), has been read: net.admin's; a program keeping an interface's setting asks first. Answered Status: OK; TIMED_OUT while it has not been read (the service tries once more, briefly); UNREACHABLE once it was given up on (read again only when the network service starts again); NOT_ALLOWED on "net". Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_keep_ready_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 44))
         return 0;
     return at;
 }

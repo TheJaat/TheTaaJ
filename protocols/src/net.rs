@@ -43,6 +43,7 @@ pub const OP_FIREWALL_SET: u8 = 40;
 pub const OP_FIREWALL_GET: u8 = 41;
 pub const OP_FIREWALL_STATUS: u8 = 42;
 pub const OP_FIREWALL_FLOWS: u8 = 43;
+pub const OP_KEEP_READY: u8 = 44;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1200,6 +1201,33 @@ impl FirewallFlows {
     }
 }
 
+/// Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design/net-keep.md), has been read: net.admin's; a program keeping an interface's setting asks first. Answered Status: OK; TIMED_OUT while it has not been read (the service tries once more, briefly); UNREACHABLE once it was given up on (read again only when the network service starts again); NOT_ALLOWED on "net".
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepReady;
+
+impl KeepReady {
+    pub const OP: u8 = 44;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(KeepReady)
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -2321,6 +2349,7 @@ pub enum Request<'a> {
     FirewallGet(FirewallGet),
     FirewallStatus(FirewallStatus),
     FirewallFlows(FirewallFlows),
+    KeepReady(KeepReady),
 }
 
 impl<'a> Request<'a> {
@@ -2363,6 +2392,7 @@ impl<'a> Request<'a> {
             FirewallGet::OP => FirewallGet::decode(message).map(Request::FirewallGet),
             FirewallStatus::OP => FirewallStatus::decode(message).map(Request::FirewallStatus),
             FirewallFlows::OP => FirewallFlows::decode(message).map(Request::FirewallFlows),
+            KeepReady::OP => KeepReady::decode(message).map(Request::KeepReady),
             _ => None,
         }
     }
@@ -2552,6 +2582,11 @@ mod written_tests {
         assert_eq!(FirewallFlows::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallFlows(sent)));
         assert_eq!(FirewallFlows::decode(&out[..n + 1]), None);
+        let sent = KeepReady;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(KeepReady::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::KeepReady(sent)));
+        assert_eq!(KeepReady::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));

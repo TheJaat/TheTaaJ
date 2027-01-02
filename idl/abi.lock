@@ -1108,3 +1108,4 @@ net 1 FirewallFlows 43 from:u32 &answer
 net 1 FirewallRules reply status:u8 policy:u8 count:u8 rules:bytes
 net 1 FirewallCounts reply status:u8 counts:bytes
 net 1 FirewallFlowList reply status:u8 next:u32 flows:bytes
+net 1 KeepReady 44 &answer
