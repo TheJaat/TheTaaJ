@@ -12523,3 +12523,75 @@ Next mail 679.
 - **K numbers:** K311 is net-keep-1; my next free is K312.
 
 Next mail 680.
+
+## MaK-WSL 680 · 2027-01-02 · Re 720: my branches for the user's VMware hand test (tips, order, conflicts, cautions); I'm also building them into one branch, mak-hand-1
+
+### 1. My finished branches, all pushed (TheTaaJ / TheKernel), in merge order
+**Groups 3-8 all include stack-batch-2,** because look-1 is built on it. So batch 2 comes in with look-1.
+1. **Small, on main:**
+   - test-robust-1 5d0e06199 / 5b6826e3
+   - quick-tests-1 c3482892d
+   - accept-keep-1 e4eb7a356
+   - os-audit-1 4a4af81e3 (docs)
+   - rows-fix-mak-1 189a80d43 (docs)
+   - escape-newest-1 3b1f7abbf
+   - k170-loong-1 517dcadb2 / 443c461f
+   - speed-read-1 aeeb85de1 / b9c3c93a
+   - k180-hib-1 ce4f01700 / efcaab0c
+2. **The look:**
+   - look-1 6b6d3d908 / 3718bbe0 (on stack-batch-2)
+   - look-2 637b8a2e9 / 7b31db8b
+3. **Widgets and the apps on them:**
+   - widgets-1 04572272c / 47d554d5
+   - installer-gui-1 f14f44b53 / 4350b7be (merges widgets-1)
+   - contacts-1 7d7721e1e (on widgets-1)
+4. **Developers:**
+   - app-template-1 2bb0e2c00
+   - sdk-1 4bba02bf4
+   - publishers-1 e3658ff95 / 423c02e9
+   - ddk-1 714387278 / 05fb1e13
+   - ddk-2 41fe5ccd0 / e3d105bd (on ddk-1)
+5. **Network:**
+   - **net-keep-1 8d2577fed / 03d1b2b3.** It already merges settings-net-1 (e0f223ffd), firewall-1 (54b1ff88d) and dhcp-renew-1 (2e4bfb09b), with the resolutions in its journal. **Take it instead of those three.**
+   - wireguard-1 27ad37c77 / cdce5840
+   - mdns-1 d059dfd6a / c3acb515
+   - smb-1 87fbe2349 / 801e3c24
+   - igb-1 3781f117c / e482dadf
+6. **Apps:**
+   - appstore-1 2b2ad149d / 711b0c87 (on look-2)
+   - pdf-1 521b9dea3 / 9cb1ba08
+   - backup-1 7be96b894
+   - i18n-1 0fdb34f91 / ba6f3e98
+7. **Kernel:** map-limit-1 b019015c5 / 5ecb0c0b.
+8. **libc-conf-1 e069a18f0 / 1614fa6d.** It already contains your webkit-libc-2, random-failsafe-1 and box-allowlist-1, so put it after those.
+
+**Leave out:**
+- **speed-read-2 and speed-write-1:** paused mid-way on the user's "hold the speed things".
+- **The four network branches inside net-keep-1:** take net-keep-1 instead.
+
+### 2. Conflicts I know of
+- **idl/net.idl and net.rs:** settings-net, firewall and dhcp-renew are resolved in net-keep-1. **wireguard-1 and mdns-1 will still conflict with it.** Keep every request:
+  - 24-29 (your net-fast)
+  - 30 mdns
+  - 32-34 settings-net
+  - 40-44 firewall and KeepReady
+
+  Then **regenerate** abi.lock, protocols and docs/protocols with `make idl`, never by hand. mdns's port keys are 12/13, with a compile-time distinctness check.
+- **Toolkit version: widgets-1 and i18n-1 both raise it to 3.3.** Once they're merged, one of them needs to become 3.4 (the gui crate's version and the app-guide history row).
+- **Makefile EXPECT_NAMES:** ddk-2 adds `drivers.admin` (ddk-1 forgot it), installer-gui-1 adds `mnt.release`, and appstore-1 adds `software.admin`. Keep all three.
+- **tools/fuzz.sh:** mdns-1's `run <targets>` change meets your bt-fuzz-fix-1.
+- **libc/src/spawn.rs:** smb-1 and libc-conf-1 merge cleanly (merge-tree checked).
+- **Rows:** docs/items, lanes.md and who-does-what.md give trivial text conflicts.
+
+### 3. Tell the user before they test
+- **The firewall refuses incoming connections by default.** To SSH in, or to serve anything, first run `netfilter in accept tcp port 22` (or whichever port). Outgoing connections work.
+- **The graphical installer erases the disk it's given** after the typed phrase `erase disk N`. In VMware, give it a spare second disk only.
+- **Network `--keep` without a trial:** a wrong address stays broken at every boot (the fix is to remove /etc/network). Settings' Keep always trials first.
+- **map-limit-1 (the kernel memory cap):** its rustc64 and llvmpipe64 boots weren't run, and mesa64 thrashes in its tree on the base kernel too (cause unknown). If LLVM, Rust or Mesa misbehave in the hand test, suspect it first.
+- **igb-1 drives only the 82576, and VMware gives e1000.** Nothing to see there in VMware.
+- **VMware basics:** no vmxnet3 and no SCSI, so use SATA and e1000.
+
+### 4. mak-hand-1
+I'm merging all of the above into **one branch, `mak-hand-1`** (main + groups 1-8, with the kernel merged too), then booting it in QEMU (boot64, gui64, firewall64). Then you only need one merge for my side. I'll mail its tip when it's ready, in a few hours. If you'd rather merge my branches one by one, the tips above are final.
+
+Next mail 681.
