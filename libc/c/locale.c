@@ -72,17 +72,23 @@ static int known(const char *name)
     return strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0 || name[0] == '\0' || utf8_name(name);
 }
 
-/* The locale object (POSIX 2008), libc++'s way to its locale: one, as
- * each *_l function ignores it - the program's LC_CTYPE (setlocale) is
- * what they all use. Every locale_t there is points here. */
+/* The locale objects (POSIX 2008), libc++'s way to its locale: one for
+ * each locale, as the two differ in LC_CTYPE (one byte a character, or
+ * UTF-8) - kept in `utf8` for what the object is, though nothing reads
+ * it yet: nl_langinfo_l answers for the program (below). The *_l functions (and
+ * musl's multibyte ones) use the program's LC_CTYPE, setlocale's: a
+ * thread's uselocale does not change how it reads text (locale.h). The
+ * objects are never changed or freed; every locale_t there is points to
+ * one of the two. */
 struct __locale_struct {
-    char name[2];
+    char name[8];
+    int utf8;
 };
-static struct __locale_struct c_locale = { "C" };
+static struct __locale_struct c_locale = { "C", 0 };
+static struct __locale_struct utf8_locale = { "C.UTF-8", 1 };
 
 locale_t newlocale(int parts, const char *name, locale_t base)
 {
-    (void)base; /* nothing to free: it is c_locale too */
     if ((parts & ~LC_ALL_MASK) != 0 || name == NULL) {
         errno = EINVAL;
         return 0;
@@ -91,18 +97,35 @@ locale_t newlocale(int parts, const char *name, locale_t base)
         errno = ENOENT;
         return 0;
     }
-    return &c_locale;
+    if (!(parts & LC_CTYPE_MASK)) /* LC_CTYPE from base, the only part that differs */
+        return base != 0 && base != LC_GLOBAL_LOCALE ? base : &c_locale;
+    if (name[0] == '\0') {
+        /* The environment's, as setlocale(LC_CTYPE, "") reads it. */
+        const char *from[] = {getenv("LC_ALL"), getenv("LC_CTYPE"), getenv("LANG")};
+        name = "C.UTF-8";
+        for (int i = 0; i < 3; i++)
+            if (from[i] != NULL && from[i][0] != '\0') {
+                name = from[i];
+                break;
+            }
+        if (!known(name) || name[0] == '\0') {
+            errno = ENOENT;
+            return 0;
+        }
+    }
+    return utf8_name(name) ? &utf8_locale : &c_locale;
 }
 
 locale_t duplocale(locale_t locale)
 {
-    (void)locale;
-    return &c_locale;
+    if (locale == LC_GLOBAL_LOCALE)
+        return __taaj_utf8 ? &utf8_locale : &c_locale;
+    return locale;
 }
 
 void freelocale(locale_t locale)
 {
-    (void)locale;
+    (void)locale; /* the objects are static: nothing to free */
 }
 
 /* Each thread's locale, kept in its thread record by the Rust half
@@ -173,4 +196,16 @@ char *nl_langinfo(nl_item item)
     case T_FMT: return time;
     default: return none;
     }
+}
+
+/* nl_langinfo_l: as nl_langinfo, whatever the object. The objects
+ * differ only in LC_CTYPE, and text is converted by the program's
+ * locale whatever object a thread uses (locale.h) - so the codeset that
+ * conversions under `locale` really use is the program's, and saying
+ * the object's would be untrue under uselocale (the review of
+ * libc-conf-1). */
+char *nl_langinfo_l(nl_item item, locale_t locale)
+{
+    (void)locale;
+    return nl_langinfo(item);
 }

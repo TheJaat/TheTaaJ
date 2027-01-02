@@ -97,6 +97,16 @@ pub extern "C" fn __taaj_reserve(size: usize) -> *mut c_void {
     taaj::memory_reserve(size as u64, true).map_or(ptr::null_mut(), |start| start.cast())
 }
 
+/// `__taaj_reserve_aligned(size, align)` (for mmap.c's
+/// taaj_mmap_aligned, webkit-1): as `__taaj_reserve`, its start a
+/// multiple of `align` - a power of two from 4 KiB to 64 GiB, checked by
+/// the caller. Null if the kernel refused: no room, or a kernel before
+/// webkit-1, which takes no alignment.
+#[no_mangle]
+pub extern "C" fn __taaj_reserve_aligned(size: usize, align: usize) -> *mut c_void {
+    taaj::memory_reserve_aligned(size as u64, true, align as u64).map_or(ptr::null_mut(), |start| start.cast())
+}
+
 /// `__taaj_heap_regions(out)` (K208, for tests such as heapswapc): the
 /// heap's regions so far - `out[0]` swap pieces, `out[1]` reserved
 /// regions, `out[2]` sessions swapd gave. Nothing if `out` is null.
@@ -115,10 +125,19 @@ pub extern "C" fn __taaj_heap_regions(out: *mut u64) {
 }
 
 /// `__taaj_unmap(start)` (for mmap.c): gives reserved memory back,
-/// every page it took. 0, or -1 if nothing was reserved there.
+/// every page it took. 0, or -1 with errno: EACCES if the kernel keeps
+/// it - a reservation with a frozen page (webkit-1) - else EINVAL, as
+/// when nothing was reserved there.
 #[no_mangle]
 pub extern "C" fn __taaj_unmap(start: *mut c_void) -> core::ffi::c_int {
-    if taaj::memory_unmap(start.cast()).is_ok() { 0 } else { -1 }
+    match taaj::memory_unmap(start.cast()) {
+        Ok(()) => 0,
+        Err(error) => {
+            let code = if error == taaj::Error::AccessDenied { crate::errno::EACCES } else { crate::errno::EINVAL };
+            crate::errno::errno.store(code, Ordering::Relaxed);
+            -1
+        }
+    }
 }
 
 /// `__taaj_protect(start, length, access)` (for mmap.c): MEMORY_PROTECT
@@ -130,6 +149,23 @@ pub extern "C" fn __taaj_protect(start: *mut c_void, length: usize, access: core
     match taaj::memory_protect(start.cast(), length as u64, access as u64) {
         Ok(()) => 0,
         Err(error) => memory_failure(error),
+    }
+}
+
+/// `__taaj_freeze(start, length, readable)` (for mmap.c's taaj_freeze,
+/// webkit-1): MEMORY_PROTECT with FROZEN - the pages read-only
+/// (`readable` 1) or out of reach (0) for good. 0, or -1 with errno
+/// EINVAL whatever the kernel's refusal: not whole pages, not reserved
+/// memory nor the program's writable image, a freeze to more than a
+/// page had, or an older kernel that does not know the flag.
+#[no_mangle]
+pub extern "C" fn __taaj_freeze(start: *mut c_void, length: usize, readable: core::ffi::c_int) -> core::ffi::c_int {
+    match taaj::memory_freeze(start.cast(), length as u64, readable != 0) {
+        Ok(()) => 0,
+        Err(_) => {
+            crate::errno::errno.store(crate::errno::EINVAL, Ordering::Relaxed);
+            -1
+        }
     }
 }
 
@@ -250,7 +286,8 @@ pub extern "C" fn __taaj_object_close(handle: u64) {
 fn memory_failure(error: taaj::Error) -> core::ffi::c_int {
     let code = match error {
         taaj::Error::InvalidArgument => crate::errno::EINVAL,
-        // Code stays code; code only with the jit handle (jit-1).
+        // Code stays code; code only with the jit handle (jit-1); frozen
+        // pages stay frozen (webkit-1).
         taaj::Error::AccessDenied => crate::errno::EACCES,
         _ => crate::errno::ENOMEM,
     };

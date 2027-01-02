@@ -5,6 +5,7 @@
  * libc/src/memory.rs and lib.rs.) */
 
 #include <stdlib.h>
+#include <inttypes.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -197,6 +198,17 @@ ldiv_t ldiv(long numerator, long denominator)
 lldiv_t lldiv(long long numerator, long long denominator)
 {
     lldiv_t result = {numerator / denominator, numerator % denominator};
+    return result;
+}
+
+intmax_t imaxabs(intmax_t number)
+{
+    return number < 0 ? -number : number;
+}
+
+imaxdiv_t imaxdiv(intmax_t numerator, intmax_t denominator)
+{
+    imaxdiv_t result = {numerator / denominator, numerator % denominator};
     return result;
 }
 

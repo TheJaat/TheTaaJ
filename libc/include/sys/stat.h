@@ -82,6 +82,11 @@ struct stat {
 #define S_ISFIFO(m) (((m) & S_IFMT) == S_IFIFO)
 #define S_ISLNK(m) (((m) & S_IFMT) == S_IFLNK)
 #define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
+/* Whether a stat is of a message queue, a semaphore or a shared memory
+ * object (POSIX): TheTaaJ's are not files, so never. */
+#define S_TYPEISMQ(s) ((void)(s), 0)
+#define S_TYPEISSEM(s) ((void)(s), 0)
+#define S_TYPEISSHM(s) ((void)(s), 0)
 
 /* The permissions, in the low bits. */
 #define S_ISUID 04000
@@ -111,11 +116,16 @@ int mkdir(const char *path, mode_t mode);
  * EEXIST if the name is taken, ENOTDIR and the like if the path cannot
  * be, otherwise ENOSYS (unix.c). */
 int mkfifo(const char *path, mode_t mode);
+/* mknod: a FIFO (mode S_IFIFO, device 0) as mkfifo; anything else - a
+ * device, or a file made this way - EPERM: no program may. (unix.c) */
+int mknod(const char *path, mode_t mode, dev_t device);
 /* The same, with path taken from the directory dirfd is open on
  * (fcntl.h's AT_ flags). */
 int fstatat(int dirfd, const char *path, struct stat *out, int flags);
 int mkdirat(int dirfd, const char *path, mode_t mode);
 int fchmodat(int dirfd, const char *path, mode_t mode, int flags);
+int mkfifoat(int dirfd, const char *path, mode_t mode);
+int mknodat(int dirfd, const char *path, mode_t mode, dev_t device);
 
 /* chmod, fchmod: the permissions, kept where the store keeps them (else
  * said yes to, and forgotten). umask (J122): the permission bits open

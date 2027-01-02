@@ -8,7 +8,10 @@
 extern "C" {
 #endif
 
+#ifndef __TAAJ_NL_ITEM /* nl_types.h has it too */
+#define __TAAJ_NL_ITEM
 typedef int nl_item;
+#endif
 
 #define CODESET   0 /* "ASCII": "C" has a byte per character */
 #define RADIXCHAR 1 /* "." */
@@ -63,10 +66,24 @@ typedef int nl_item;
 #define CRNCYSTR  47 /* "-": "C" has no currency symbol (as glibc says) */
 #define YESEXPR   48 /* "^[yY]" */
 #define NOEXPR    49 /* "^[nN]" */
+/* The era and the other digits (XSI): neither locale has either, so
+ * each is "" - POSIX's answer for an item a locale does not give. */
+#define ERA         50
+#define ERA_D_FMT   51
+#define ERA_D_T_FMT 52
+#define ERA_T_FMT   53
+#define ALT_DIGITS  54
+
+#include <bits/locale_t.h>
 
 /* The fact asked for, as a string that belongs to the library; "" for
  * an item it does not know. */
 char *nl_langinfo(nl_item item);
+/* The same fact of `locale` (POSIX 2008): nl_langinfo's answer for
+ * any object. The two locales differ only in CODESET, and text is read
+ * by the program's locale whatever object is used (locale.h), so the
+ * program's CODESET is the true one. */
+char *nl_langinfo_l(nl_item item, locale_t locale);
 
 #ifdef __cplusplus
 }

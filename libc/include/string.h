@@ -89,6 +89,28 @@ char *stpcpy(char *to, const char *from);
 int strcoll(const char *a, const char *b);
 size_t strxfrm(char *to, const char *from, size_t size);
 
+/* The same, and strerror, in a given locale (POSIX 2008): the same
+ * answers in both of TheTaaJ's locales (locale.h; libc/c/locale_l.c). */
+#include <bits/locale_t.h>
+int strcoll_l(const char *a, const char *b, locale_t locale);
+size_t strxfrm_l(char *to, const char *from, size_t size, locale_t locale);
+char *strerror_l(int code, locale_t locale);
+
+/* memccpy: copies from `from` until the byte c has been copied, or n
+ * bytes: a pointer just past c in `to`, or NULL if c was not among
+ * them. stpncpy: strncpy, returning a pointer to the first zero it
+ * wrote in `to` (to + n if it wrote none). (libc/c/posix.c) */
+void *memccpy(void *to, const void *from, int c, size_t n);
+char *stpncpy(char *to, const char *from, size_t n);
+
+/* strlcpy and strlcat (the BSDs', POSIX 2024's): copy or append at most
+ * size - 1 bytes and always end `to` with a zero (strlcat: if it had
+ * one within `size`), returning the length they tried to make -
+ * strlen(from), or the two lengths added - so a result of size or more
+ * means it was cut. Weak, so a program's own of either wins. */
+size_t strlcpy(char *to, const char *from, size_t size);
+size_t strlcat(char *to, const char *from, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

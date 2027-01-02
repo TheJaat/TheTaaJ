@@ -29,12 +29,12 @@ pub static __stack_chk_guard: AtomicUsize = AtomicUsize::new(0x595e_9fbd_94fd_a7
 
 /// Makes the guard: called first by `_start`, before any C function runs
 /// (one that started under the old guard would fail as it returned). If
-/// the kernel had no random bytes to give, the fixed one stays.
+/// the kernel cannot give random bytes, the process ends (exit status
+/// 127): it never runs with the fixed, known guard.
 pub(crate) fn init() {
     let mut bytes = [0u8; core::mem::size_of::<usize>()];
-    if taaj::random(&mut bytes).is_ok() {
-        __stack_chk_guard.store(usize::from_ne_bytes(bytes) & !0xff, Ordering::Relaxed);
-    }
+    crate::random::fill_at_start(&mut bytes);
+    __stack_chk_guard.store(usize::from_ne_bytes(bytes) & !0xff, Ordering::Relaxed);
     // s390x (k172-4): the code reads the guard from the TCB (threads.rs's
     // STACK_GUARD_WORD), which threads::init has made with the guard as
     // it was: the main thread's copy made again. Threads made later copy

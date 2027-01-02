@@ -20,7 +20,7 @@
  * closed, when fflush is called, and when the program ends by exit or
  * by returning from main - but not if it ends by _exit, or is stopped.
  *
- * Not here: scanf and its family, tmpfile, and wide characters.
+ * Not here: the wide scanf family (fwscanf, swscanf, ...).
  *
  * printf
  * ------
@@ -33,6 +33,9 @@
  *                x X  in hex                o  in octal
  *                c    one byte              s  a string
  *                p    an address            %  a percent sign
+ *                f F e E g G a A  a floating-point number (a A in hex)
+ *                n    stores how many bytes so far, through an int *
+ *                     (or the length's type)
  *   flags        -  to the left of the width     0  zeros, not spaces
  *                +  a sign always                space  or a space
  *                #  0x before hex, 0 before octal
@@ -40,9 +43,9 @@
  *   precision    the least digits of a number, the most bytes of a
  *                string; * takes it from an argument
  *   length       hh h l ll z j t: the argument is a char, short, long,
- *                long long, size_t, intmax_t, ptrdiff_t
+ *                long long, size_t, intmax_t, ptrdiff_t; L a long double
  *
- * Not here: the floating-point conversions (f e g a), and n. */
+ * Not here: the numbered arguments (%1$d). */
 #ifndef _STDIO_H
 #define _STDIO_H
 
@@ -69,6 +72,21 @@ extern "C" {
 
 /* A stream. What is inside is the library's business. */
 typedef struct _FILE FILE;
+
+/* off_t (sys/types.h's) for fseeko and ftello, as POSIX has stdio.h
+ * give it. */
+#ifndef __TAAJ_OFF_T
+#define __TAAJ_OFF_T
+#if __SIZEOF_LONG__ == 4
+typedef long long off_t;
+#else
+typedef long off_t;
+#endif
+#endif
+
+/* Where a stream is, for fgetpos and fsetpos: its offset (streams keep
+ * no shift state: TheTaaJ's multibyte text is UTF-8, which has none). */
+typedef struct { long long __offset; } fpos_t;
 
 extern FILE *stdin;
 extern FILE *stdout;
@@ -119,6 +137,30 @@ FILE *freopen(const char *path, const char *mode, FILE *stream);
 /* A file of its own, removed already (J86): it goes when it is closed, or
  * when the program ends. In /tmp, which is in memory. */
 FILE *tmpfile(void);
+/* The older ways to a temporary file's name, XSI's (libc/c/temp.c):
+ * names no file has now, which another program may take before this
+ * one uses them - tmpfile and mkstemp have none of that trouble.
+ * tmpnam(s): the name in s (L_tmpnam bytes), or static storage for
+ * NULL; tempnam(dir, prefix): in memory from malloc, in $TMPDIR, `dir`
+ * or P_tmpdir, starting with up to five bytes of `prefix`. At least
+ * TMP_MAX different names. */
+#define P_tmpdir "/tmp"
+#define L_tmpnam 20
+#define TMP_MAX 10000
+char *tmpnam(char *s);
+char *tempnam(const char *dir, const char *prefix);
+
+/* A stream on `size` bytes of memory (POSIX 2008): the caller's buffer,
+ * or one made and freed with the stream for NULL. Mode as fopen's: "r"
+ * reads all `size` bytes, "w" starts empty, "a" after the first zero;
+ * writes stop at `size`, and a zero follows them while there is room.
+ * fileno says EBADF. (stdio.c) */
+FILE *fmemopen(void *__restrict buffer, size_t size, const char *__restrict mode);
+
+/* The name of the program's terminal, "/dev/tty" (unistd.h): into s,
+ * L_ctermid bytes, or static storage for NULL. */
+#define L_ctermid 9
+char *ctermid(char *s);
 
 /* Sends what waits, and gives the stream up. 0, or EOF if what waited
  * could not be written: for a file being written, this is the call
@@ -184,13 +226,12 @@ long ftell(FILE *stream);
 /* The same with an off_t (POSIX): a long on the 64-bit machines, where
  * files of any size fit either way; long long on i686 (K175), where
  * stdio still keeps its place in a long (an offset beyond is EOVERFLOW). */
-#if __SIZEOF_LONG__ == 4
-int fseeko(FILE *stream, long long offset, int whence);
-long long ftello(FILE *stream);
-#else
-int fseeko(FILE *stream, long offset, int whence);
-long ftello(FILE *stream);
-#endif
+int fseeko(FILE *stream, off_t offset, int whence);
+off_t ftello(FILE *stream);
+/* ftello and fseeko(SEEK_SET) by way of an fpos_t (C): 0, or -1 with
+ * errno. */
+int fgetpos(FILE *__restrict stream, fpos_t *__restrict place);
+int fsetpos(FILE *stream, const fpos_t *place);
 void rewind(FILE *stream);
 
 /* Whether a read has met the end; whether anything has failed. Both
@@ -255,6 +296,10 @@ int vsprintf(char *to, const char *format, va_list arguments) __attribute__((for
  * *to is then not set) if there was no memory. (format.c) */
 int asprintf(char **to, const char *format, ...) __attribute__((format(printf, 2, 3)));
 int vasprintf(char **to, const char *format, va_list arguments) __attribute__((format(printf, 2, 0)));
+/* The same written to a descriptor (POSIX 2008): the length, or a
+ * negative number with errno. (libc/c/posix.c) */
+int dprintf(int fd, const char *format, ...) __attribute__((format(printf, 2, 3)));
+int vdprintf(int fd, const char *format, va_list arguments) __attribute__((format(printf, 2, 0)));
 
 /* Numbers and words read out of a string, by a format like printf's;
  * returns how many were stored, or EOF if the string ended before the

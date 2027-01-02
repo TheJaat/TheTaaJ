@@ -132,6 +132,8 @@ typedef struct {
 #define SI_QUEUE (-1)
 #define SI_TIMER (-2)
 #define SI_TKILL (-6)
+/* An asynchronous I/O request done (aio.h; aio.c). */
+#define SI_ASYNCIO (-4)
 
 /* si_code for SIGCHLD and waitid: the child exited, or a signal ended
  * it (CLD_DUMPED is never said: nothing is dumped); and, for waitid

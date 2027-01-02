@@ -77,6 +77,20 @@ int getnameinfo(const struct sockaddr *address, socklen_t length, char *host, so
 void freeaddrinfo(struct addrinfo *res);
 const char *gai_strerror(int code);
 
+/* A service's port (POSIX): getservbyname knows the names getaddrinfo
+ * knows (above), each for "tcp" and "udp" (NULL: "tcp"), and no others:
+ * there is no /etc/services. The entries are this library's, shared by
+ * every caller and never changed by it (a caller must not write to
+ * one), so it is thread-safe; s_port is in network order, s_aliases
+ * an empty list. NULL for any other name or protocol. */
+struct servent {
+    char *s_name;
+    char **s_aliases;
+    int s_port;
+    char *s_proto;
+};
+struct servent *getservbyname(const char *name, const char *proto);
+
 /* POSIX's older calls (dns6-1): IPv4 only, as POSIX has them. The
  * answer is in this library's storage, overwritten by the next call (they
  * are not thread-safe); NULL, and why in h_errno, if there is none. */

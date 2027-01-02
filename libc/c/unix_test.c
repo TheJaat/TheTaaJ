@@ -26,7 +26,13 @@
  *   sendmsg, recvmsg    a datagram to this machine over the host's own
  *                       UDP: gathered from two buffers, spread over two;
  *                       control data refused (socketpair is sockets.rs's
- *                       since k264-4: clib.c checks it on TheTaaJ)
+ *                       since k264-4: clib.c checks it on TheTaaJ). The
+ *                       control data's parts unix.c makes itself
+ *                       (webkit-1): the descriptors an SCM_RIGHTS gives
+ *                       sockets.rs, what is not well formed, and the
+ *                       SCM_RIGHTS message recvmsg writes - with
+ *                       sockets.rs's __taaj_sendmsg and __taaj_recvmsg
+ *                       played below
  *   setenv and the rest set, replaced, kept, removed, and listed
  *
  * Built and run by `make libc-test`. */
@@ -62,6 +68,47 @@ int taaj_getopt_long(int argc, char *const argv[], const char *optstring, const 
 int taaj_getloadavg(double loads[], int n);
 ssize_t taaj_sendmsg(int socket, const struct msghdr *message, int flags);
 ssize_t taaj_recvmsg(int socket, struct msghdr *message, int flags);
+
+/* sockets.rs's halves of sendmsg and recvmsg, played here (webkit-1):
+ * no host socket is one of TheTaaJ's SOCK_SEQPACKET pairs, so control
+ * data is EOPNOTSUPP and receiving is recvfrom's - as sockets.rs does.
+ * What unix.c handed over is kept to be looked at, and a receive can be
+ * told to say descriptors and flags. */
+static struct {
+    int fds[8];
+    size_t fd_count;
+    int bad;
+    int calls;
+} handed;
+static int receive_fds[8];
+static size_t receive_count;
+static int receive_said;
+
+ssize_t __taaj_sendmsg(int socket, const void *buffer, size_t count, int flags, const void *address, socklen_t length,
+                       const int *fds, size_t fd_count, int bad)
+{
+    (void)socket, (void)buffer, (void)count, (void)flags, (void)address, (void)length;
+    handed.calls++;
+    handed.fd_count = fd_count;
+    handed.bad = bad;
+    memset(handed.fds, -1, sizeof handed.fds);
+    memcpy(handed.fds, fds, (fd_count < 8 ? fd_count : 8) * sizeof(int));
+    taaj_errno = EOPNOTSUPP;
+    return -1;
+}
+
+ssize_t __taaj_recvmsg(int socket, void *buffer, size_t count, int flags, void *address, socklen_t *length,
+                       int *fds, size_t room, size_t *received, int *said)
+{
+    ssize_t got = recvfrom(socket, buffer, count, flags & MSG_DONTWAIT, address, length);
+    if (got < 0)
+        taaj_errno = errno;
+    size_t given = receive_count < room ? receive_count : room;
+    memcpy(fds, receive_fds, given * sizeof(int));
+    *received = got < 0 ? 0 : given;
+    *said = got < 0 ? 0 : receive_said;
+    return got;
+}
 #include <dirent.h>
 int taaj_scandir(const char *path, struct dirent ***list, int (*keep)(const struct dirent *),
                  int (*order)(const struct dirent **, const struct dirent **));
@@ -154,6 +201,11 @@ static void patterns(void)
         {"\\[a]", "[a]"}, {"[\\]]", "]"}, {"*/*", "a/b"}, {"*", "a/b"}, {"a/*", "a/.b"}, {"a?b", "a/b"},
         {"a[/]b", "a/b"}, {"src/*.c", "src/x.c"}, {"*.[ch]", "x.h"}, {"*.[ch]", "x.o"}, {"x*y*z", "xyz"},
         {"*x", "xxxx"}, {"*?*", "ab"}, {"a*", "a"},
+        /* Character classes (libc-conf-1). */
+        {"[[:alpha:]]", "a"}, {"[[:alpha:]]", "1"}, {"[[:digit:]x]", "x"}, {"[![:digit:]]", "7"},
+        {"*[[:alpha:]]/*[[:alnum:]]", "a/b"}, {"[[:upper:][:punct:]]", "!"}, {"[[:space:]]", " "},
+        {"[[:xdigit:]]", "G"}, {"[[:nope:]]", "n"}, {"[[:alpha:]", "a"}, {"[[:alpha]", "a"},
+        {"[a[:digit:]]", "5"}, {"[[:nope:]]", "[[:nope:]]"}, {"[[:]a[:alpha:]", "a"}, {"[[:Alpha:]]", "a"}, {"[[:blank:]]", "\t"}, {"[[:lower:]]", "A"},
     };
     int flags[] = {0, T_PATHNAME, T_PERIOD, T_PATHNAME | T_PERIOD, T_NOESCAPE};
     int host[] = {0, FNM_PATHNAME, FNM_PERIOD, FNM_PATHNAME | FNM_PERIOD, FNM_NOESCAPE};
@@ -442,6 +494,55 @@ int main(void)
         sent.msg_controllen = CMSG_SPACE(sizeof(int));
         taaj_errno = 0;
         check(taaj_sendmsg(udp, &sent, 0) == -1 && taaj_errno == EOPNOTSUPP, "sendmsg with control data: EOPNOTSUPP");
+        /* The control data unix.c reads (webkit-1): an SCM_RIGHTS's
+         * descriptors handed on in order, over two headers; more than 8
+         * counted, 8 kept; what is not well formed said as `bad`; bytes
+         * too few for a header after the last not looked at. */
+        union {
+            struct cmsghdr header;
+            char bytes[CMSG_SPACE(10 * sizeof(int)) + CMSG_SPACE(sizeof(int)) + 8];
+        } rights;
+        memset(&rights, 0, sizeof rights);
+        struct cmsghdr *one = &rights.header;
+        one->cmsg_level = SOL_SOCKET;
+        one->cmsg_type = SCM_RIGHTS;
+        one->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        int two[2] = {7, 9};
+        memcpy(CMSG_DATA(one), two, sizeof two);
+        struct cmsghdr *next = (struct cmsghdr *)(rights.bytes + CMSG_SPACE(2 * sizeof(int)));
+        next->cmsg_level = SOL_SOCKET;
+        next->cmsg_type = SCM_RIGHTS;
+        next->cmsg_len = CMSG_LEN(sizeof(int));
+        int three = 11;
+        memcpy(CMSG_DATA(next), &three, sizeof three);
+        sent.msg_control = rights.bytes;
+        sent.msg_controllen = CMSG_SPACE(2 * sizeof(int)) + CMSG_SPACE(sizeof(int)) + 4;
+        handed.calls = 0;
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.calls == 1 && handed.bad == 0 && handed.fd_count == 3 && handed.fds[0] == 7 && handed.fds[1] == 9 && handed.fds[2] == 11,
+              "sendmsg: two SCM_RIGHTS headers' descriptors handed on in order, 4 bytes after them passed over");
+        memset(&rights, 0, sizeof rights);
+        one->cmsg_level = SOL_SOCKET;
+        one->cmsg_type = SCM_RIGHTS;
+        one->cmsg_len = CMSG_LEN(10 * sizeof(int));
+        for (int i = 0; i < 10; i++)
+            memcpy(CMSG_DATA(one) + i * sizeof(int), &i, sizeof i);
+        sent.msg_controllen = CMSG_SPACE(10 * sizeof(int));
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.bad == 0 && handed.fd_count == 10 && handed.fds[0] == 0 && handed.fds[7] == 7, "sendmsg: 10 descriptors counted, 8 handed on");
+        one->cmsg_level = SOL_SOCKET + 1;
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.bad == EINVAL, "sendmsg: control data of another level: EINVAL, for sockets.rs to say on a pair");
+        one->cmsg_level = SOL_SOCKET;
+        one->cmsg_len = sent.msg_controllen + 1;
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.bad == EINVAL, "sendmsg: a header longer than the control data: EINVAL");
+        one->cmsg_len = sizeof(struct cmsghdr) - 1;
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.bad == EINVAL, "sendmsg: a header shorter than itself: EINVAL");
+        sent.msg_control = NULL;
+        taaj_sendmsg(udp, &sent, 0);
+        check(handed.bad == EFAULT, "sendmsg: a length of control data and none there: EFAULT");
         sent.msg_controllen = 0;
         sent.msg_iovlen = 1;
         check(taaj_sendmsg(udp, &sent, 0) == 2, "sendmsg of one buffer");
@@ -449,6 +550,31 @@ int main(void)
         got.msg_iov[0].iov_len = 3;
         memset(first, 0, sizeof first);
         check(taaj_recvmsg(udp, &got, 0) == 2 && memcmp(first, "ab", 2) == 0, "recvmsg into one buffer");
+        /* The SCM_RIGHTS message recvmsg writes (webkit-1): room as
+         * Linux counts it, msg_controllen the bytes used, msg_flags as
+         * said. */
+        receive_fds[0] = 5, receive_fds[1] = 6, receive_fds[2] = 8;
+        receive_count = 3;
+        receive_said = 0x8; /* MSG_CTRUNC */
+        sent.msg_iovlen = 1;
+        check(taaj_sendmsg(udp, &sent, 0) == 2, "sendmsg of one buffer, again");
+        memset(control, 0, sizeof control);
+        got.msg_control = control;
+        got.msg_controllen = CMSG_LEN(2 * sizeof(int));
+        check(taaj_recvmsg(udp, &got, 0) == 2, "recvmsg with room for two descriptors");
+        struct cmsghdr *header = CMSG_FIRSTHDR(&got);
+        int fds_got[2] = {0, 0};
+        if (header != NULL)
+            memcpy(fds_got, CMSG_DATA(header), sizeof fds_got);
+        check(header != NULL && header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && header->cmsg_len == CMSG_LEN(2 * sizeof(int)) &&
+                  fds_got[0] == 5 && fds_got[1] == 6 && got.msg_controllen == CMSG_LEN(2 * sizeof(int)) && got.msg_flags == 0x8,
+              "recvmsg: one SCM_RIGHTS message of the two that fit, msg_controllen within the buffer, MSG_CTRUNC said");
+        receive_count = 0;
+        receive_said = 0;
+        got.msg_control = NULL;
+        got.msg_controllen = 4;
+        taaj_errno = 0;
+        check(taaj_recvmsg(udp, &got, 0) == -1 && taaj_errno == EFAULT, "recvmsg: a length of control data and none there: EFAULT");
         close(udp);
     }
     {

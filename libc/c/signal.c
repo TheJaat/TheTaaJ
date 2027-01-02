@@ -948,6 +948,24 @@ void __taaj_signal_inherit(uint64_t mask, uint64_t ignored)
         tell_kernel();
 }
 
+/* How many threads the process has now - the slots in use, the first
+ * thread's from the start - and the most it has had at once
+ * (taaj_threads_peak, pthread.h; webkit-1's jsc thread check). */
+static uint32_t threads_now = 1, threads_most = 1;
+
+static void thread_counted(void)
+{
+    uint32_t now = __atomic_fetch_add(&threads_now, 1, __ATOMIC_SEQ_CST) + 1;
+    uint32_t most = load32(&threads_most);
+    while (now > most && !__atomic_compare_exchange_n(&threads_most, &most, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        ;
+}
+
+unsigned taaj_threads_peak(void)
+{
+    return load32(&threads_most);
+}
+
 /* pthread_create, before the thread starts: a slot for it, with the
  * creating thread's mask (POSIX). -1 if every slot is taken.
  *
@@ -992,6 +1010,7 @@ int __taaj_signal_thread_new(sigset_t *hold)
         forget_infos(i);
         forget_infos(WHERE_DEFERRED(i));
         __atomic_store_n(&slot->used, 1, __ATOMIC_SEQ_CST);
+        thread_counted();
         return i;
     }
     return -1;
@@ -1012,6 +1031,7 @@ void __taaj_signal_thread_free(int slot)
 {
     if (slot >= 0 && slot < SLOTS) {
         __atomic_store_n(&slots[slot].used, 0, __ATOMIC_SEQ_CST);
+        __atomic_fetch_sub(&threads_now, 1, __ATOMIC_SEQ_CST);
         tell_kernel();
     }
 }
@@ -1035,6 +1055,7 @@ void __taaj_signal_thread_end(void)
     forget_infos(slot);
     forget_infos(WHERE_DEFERRED(slot));
     __atomic_store_n(&self->used, 0, __ATOMIC_SEQ_CST);
+    __atomic_fetch_sub(&threads_now, 1, __ATOMIC_SEQ_CST);
     tell_kernel();
 }
 
@@ -2833,6 +2854,22 @@ int sigqueue(pid_t process, int signal, const union sigval value)
         return -1;
     }
     return 0;
+}
+
+/* `__taaj_signal_notify(signal, value, code)`: as sigqueue to this
+ * program, with si_code `code` in place of SI_QUEUE - aio.c's
+ * SI_ASYNCIO, for a request's notification. 0 or an errno. */
+int __taaj_signal_notify(int signal, union sigval value, int code)
+{
+    if (signal <= 0 || signal >= NSIG)
+        return EINVAL;
+    struct taaj_info info = {0};
+    info.signal = (uint32_t)signal;
+    info.code = code;
+    info.pid = (uint32_t)getpid();
+    info.uid = (uint32_t)getuid();
+    info.value = (uint64_t)(uintptr_t)value.sival_ptr;
+    return __taaj_signal_queue_self(&info);
 }
 
 int sigemptyset(sigset_t *set)

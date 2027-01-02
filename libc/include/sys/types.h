@@ -21,15 +21,21 @@ typedef long ssize_t;
 
 /* A place in a file, or a distance between two: bytes, with a sign.
  * 64 bits on every machine (long long on i686), as the file protocol's
- * sizes are. */
+ * sizes are. (stdio.h has it too.) */
+#ifndef __TAAJ_OFF_T
+#define __TAAJ_OFF_T
 #if __SIZEOF_LONG__ == 4
 typedef long long off_t;
 #else
 typedef long off_t;
 #endif
+#endif
 
-/* A process's number (getpid). */
+/* A process's number (getpid; time.h has it too). */
+#ifndef __TAAJ_PID_T
+#define __TAAJ_PID_T
 typedef int pid_t;
+#endif
 
 /* Any of a process's, a user's or a group's number: waitid's (POSIX
  * puts it here, where programs look for it; sys/wait.h had it before
@@ -73,6 +79,35 @@ typedef long time_t;
 #define _CLOCK_T_DEFINED
 typedef long clock_t;
 #endif
+
+/* A clock's and a timer's name (time.h's clock_gettime and
+ * timer_create; time.h has them too). */
+#ifndef __TAAJ_CLOCKID_T
+#define __TAAJ_CLOCKID_T
+typedef int clockid_t;
+typedef void *timer_t;
+#endif
+
+/* Microseconds, with a sign: struct timeval's tv_usec (sys/time.h). */
+typedef long suseconds_t;
+
+/* A file system's block and file counts (sys/statvfs.h has them too). */
+#ifndef __TAAJ_FSBLKCNT_T
+#define __TAAJ_FSBLKCNT_T
+#if __SIZEOF_LONG__ == 4
+typedef unsigned long long fsblkcnt_t;
+typedef unsigned long long fsfilcnt_t;
+#else
+typedef unsigned long fsblkcnt_t;
+typedef unsigned long fsfilcnt_t;
+#endif
+#endif
+
+/* The key of XSI's interprocess objects (sys/ipc.h's ftok). */
+typedef int key_t;
+
+/* The threads' types, as POSIX has sys/types.h give them. */
+#include <bits/pthread_types.h>
 
 #ifdef __cplusplus
 }

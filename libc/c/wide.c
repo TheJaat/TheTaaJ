@@ -13,6 +13,8 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,7 +129,10 @@ wint_t putwchar(wchar_t c)
 
 /* One character back: its bytes, pushed back last first. A stream takes
  * back as many bytes as its ungetc does (stdio.c: one is all C
- * promises); a character of several may not fit, and that is WEOF. */
+ * promises, more where the buffer has room already read); a character
+ * of several may not fit, and that is WEOF - with the bytes already
+ * pushed read off again, so a failed ungetwc leaves the stream as it
+ * was (libc-conf-1). */
 wint_t ungetwc(wint_t c, FILE *stream)
 {
     if (c == WEOF)
@@ -139,8 +144,11 @@ wint_t ungetwc(wint_t c, FILE *stream)
     if (length == (size_t)-1)
         return WEOF;
     for (size_t i = length; i > 0; i--)
-        if (ungetc((unsigned char)bytes[i - 1], stream) == EOF)
+        if (ungetc((unsigned char)bytes[i - 1], stream) == EOF) {
+            for (size_t pushed = length - i; pushed > 0; pushed--)
+                getc(stream);
             return WEOF;
+        }
     return c;
 }
 
@@ -370,7 +378,9 @@ static int wide_format(struct wide_out *out, const wchar_t *format, va_list *arg
             case HH: *(signed char *)to = (signed char)out->count; break;
             case H: *(short *)to = (short)out->count; break;
             case L: *(long *)to = (long)out->count; break;
-            case LL: *(long long *)to = (long long)out->count; break;
+            case LL: case BIG_L: *(long long *)to = (long long)out->count; break;
+            case J: *(intmax_t *)to = (intmax_t)out->count; break; /* these two stored an int (libc-conf-1's review) */
+            case T: *(ptrdiff_t *)to = (ptrdiff_t)out->count; break;
             case Z: *(size_t *)to = out->count; break;
             default: *(int *)to = (int)out->count; break;
             }

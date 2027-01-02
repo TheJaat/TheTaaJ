@@ -250,9 +250,17 @@ impl<D: Sectors> Store for ExFatStore<D> {
         Err(self.refuse_existing(path))
     }
 
-    fn set_times(&mut self, path: &str, _accessed: Option<u64>, _modified: Option<u64>) -> Result<(), Status> {
+    /// The volume's own time stamps are not written here yet, so a time
+    /// given is NotSupported (libc-conf-1): never a yes that changes
+    /// nothing, which a program would read back as a lie. Nothing given:
+    /// yes. Read-only: refused as every change is.
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
         if self.writable() {
-            return self.stat(path).map(|_| ());
+            self.stat(path)?;
+            if accessed.is_none() && modified.is_none() {
+                return Ok(());
+            }
+            return Err(Status::NotSupported);
         }
         Err(self.refuse_existing(path))
     }
@@ -602,7 +610,8 @@ mod tests {
         s.set_mode("notes", 0o600).unwrap();
         assert_eq!(s.set_mode("missing", 0o600), Err(Status::NotFound));
         s.set_owner("notes", 1, 1).unwrap();
-        s.set_times("notes", None, Some(1)).unwrap();
+        assert_eq!(s.set_times("notes", None, Some(1)), Err(Status::NotSupported), "no time written: not a quiet yes");
+        s.set_times("notes", None, None).unwrap();
         s.remove("made/b").unwrap();
         s.remove("made").unwrap();
         // Read back from the disk, mounted again.

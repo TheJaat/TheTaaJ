@@ -737,7 +737,11 @@ fn main() -> i64 {
                 fileserver::ram::FILE_MAX / 1024,
                 fileserver::ram::BYTES_MAX >> 20
             );
-            serve::serve_extra("fs", &mut Marked::new(RamStore::new(), changes_table(hold.as_ref())), requests, look, None, Some(&mut plain), test_requests())
+            // Real times for /tmp's files (libc-conf-1): utimensat's and
+            // every change's, so they order rightly.
+            let mut memory = RamStore::new();
+            memory.set_clock(taaj::realtime_ns);
+            serve::serve_extra("fs", &mut Marked::new(memory, changes_table(hold.as_ref())), requests, look, None, Some(&mut plain), test_requests())
         }
         // Not knowing is not the same as there being no disk: to go on
         // with files in memory would hide every file there is, and say

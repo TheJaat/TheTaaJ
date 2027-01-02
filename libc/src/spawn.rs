@@ -613,13 +613,18 @@ pub unsafe extern "C" fn posix_spawn_file_actions_adddup2(actions: *mut FileActi
 ///
 /// It is a sandbox because of what the program is given, not because of
 /// what it is asked not to do: the directory's channel, mounted at "/"
-/// (J62), and a registry without "files", "files.look", /tmp's "tmp", /dev's "dev", /proc's "proc" or /system's "packages" in it, so it
-/// holds no channel to anything outside that directory, whatever it
-/// does - a program written without libc included. The service lets no
-/// name on a directory's channel out of it (".." is refused there). The
-/// directory is mounted to change, if this program may change it, and
-/// to read otherwise. Its other services and its descriptors it gets as
-/// any program would: what it is handed, it has.
+/// (J62), and a registry of only the names `BOX_KEEPS` lists (init,
+/// imaged, swap, net, jit: no file service, disk or handle on other
+/// processes), so it holds no channel to any file outside that
+/// directory, whatever it does - a program written without libc
+/// included. The service lets no name on a directory's channel out of
+/// it (".." is refused there). The directory is mounted to change, if
+/// this program may change it, and to read otherwise. Its descriptors
+/// it gets as any program would: what it is handed, it has - so a
+/// descriptor from 3 up left without close-on-exec (a directory's
+/// above all, which `openat` names files under) is a way out the
+/// starter gives it; a starter that means a box closes them
+/// (posix_spawn_file_actions_addclosefrom_np).
 ///
 /// # Safety
 /// `actions` made by posix_spawn_file_actions_init; `path` a string.
@@ -1056,6 +1061,12 @@ enum Source {
     /// A file: its channel (with the descriptors that share it), the
     /// name it was opened by, the place, open's flags.
     File { file: crate::descriptors::SharedFile, offset: u64, flags: c_int },
+    /// A socket or a shared memory object (webkit-1): handed on at 3
+    /// and up as passing.rs describes it - a socket pair's end, an
+    /// object sized. `asked`: an action put it there (dup2); if it
+    /// cannot travel the spawn fails with why. Merely inherited, it is
+    /// dropped instead, as every socket and object was before.
+    Travels { open: crate::descriptors::Open, asked: bool },
 }
 
 /// One of the new program's descriptors beyond 0, 1 and 2, as it is
@@ -1069,6 +1080,9 @@ enum Given {
     /// A directory mounted in this program's namespace (J62): a copy of
     /// its channel, and where.
     Mount { handle: Handle, path: String },
+    /// A socket pair's end or a shared memory object (webkit-1), as
+    /// passing.rs describes it: its copy closed when this is dropped.
+    Passed(crate::passing::Described),
 }
 
 /// The new program's descriptors: its standard input, output and error,
@@ -1098,8 +1112,13 @@ impl Standard {
             let _ = taaj::close(handle);
         }
         for (_, given) in self.rest {
-            let (Given::Read(handle) | Given::Write(handle) | Given::File { handle, .. } | Given::Mount { handle, .. }) = given;
-            let _ = taaj::close(handle);
+            match given {
+                Given::Read(handle) | Given::Write(handle) | Given::File { handle, .. } | Given::Mount { handle, .. } => {
+                    let _ = taaj::close(handle);
+                }
+                // Its copy closed as it is dropped.
+                Given::Passed(_) => {}
+            }
         }
     }
 }
@@ -1114,8 +1133,12 @@ impl Standard {
 /// asked for, by an action, or when this program's 0 was redirected).
 /// Descriptors marked close-on-exec are there while the actions run -
 /// a dup2 from one is how a pipe this library made for itself (pipes.rs
-/// `private_pipe`) reaches the program - and are dropped after. So are
-/// sockets, which cannot be handed on yet.
+/// `private_pipe`) reaches the program - and are dropped after. A
+/// socket pair's end and a shared memory object go at 3 and up
+/// (webkit-1, passing.rs). One that cannot travel - another socket, an
+/// object not sized - fails the spawn with why when an action asks for
+/// it, and is dropped when merely inherited; at 0, 1 or 2, EBADF when an
+/// action puts one there, dropped when merely inherited.
 fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
     use crate::descriptors::Open;
     use taaj::rights::{DUPLICATE, RECEIVE, SEND, TRANSFER};
@@ -1141,14 +1164,15 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     };
                     Some(Source::File { file: shared.clone(), offset, flags })
                 }
+                // A socket or a shared memory object: at 3 and up, if
+                // it can travel (webkit-1, passing.rs).
+                Some(open @ (Open::Socket(_) | Open::Shm(_))) => Some(Source::Travels { open: open.clone(), asked: false }),
                 // The keyboard is not handed down, as standard input
                 // is not when it is the keyboard (above): a child has
-                // its own way to the keyboard and the screen. A shared
-                // memory object (J59) neither: the child opens the name
-                // again with shm_open.
-                // Nor a window's channel (taaj_window_fd): the window
-                // is this program's.
-                Some(Open::Socket(_) | Open::Terminal | Open::Shm(_) | Open::Watch(_)) | None => None,
+                // its own way to the keyboard and the screen. Nor a
+                // window's channel (taaj_window_fd): the window is this
+                // program's.
+                Some(Open::Terminal | Open::Watch(_)) | None => None,
             };
             if let Some(source) = source {
                 table.push((fd as c_int, source, state.is_cloexec(fd)));
@@ -1171,6 +1195,11 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     // This program's own input, which the table leaves
                     // out: given when asked for by number.
                     let source = match source {
+                        // A socket or an object is not handed on at 0, 1
+                        // or 2: asked for there, EBADF, as before it
+                        // could travel at all.
+                        Some(Source::Travels { .. }) if (0..=2).contains(to) => return Err(EBADF),
+                        Some(Source::Travels { open, .. }) => Source::Travels { open, asked: true },
                         Some(source) => source,
                         None if *from == 0 && matches!(state.table.first(), Some(Some(Open::Input))) => Source::Input,
                         None => return Err(EBADF),
@@ -1319,7 +1348,7 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     return forwarded(held, reader.channel.0, Some(reader.clone())).map(|handle| Some((handle, true))).map_err(|_| EPERM);
                 }
                 Source::Channel { handle, reads, .. } => (Some(*handle), *reads),
-                Source::File { .. } => return Ok(None),
+                Source::File { .. } | Source::Travels { .. } => return Ok(None),
             };
             // A standard handle this program was not given: the new one
             // does not get it either. One that cannot be handed on (a
@@ -1382,6 +1411,22 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                         }
                     }
                 }
+                // Described here, with no lock of the table held (a
+                // socket's or an object's own lock is taken). Asked for
+                // by an action and refused: the spawn fails with why
+                // (EOPNOTSUPP, EINVAL, the file service's reason for a
+                // named object), never half done. Merely inherited, it
+                // is dropped, as every socket and object was before -
+                // unless this library ran out of handles or memory
+                // making the copy, which fails the spawn as for a file.
+                (fd @ 3.., None, Source::Travels { open, asked }) => match crate::passing::describe(open) {
+                    Ok(described) => standard.rest.push((fd as u8, Given::Passed(described))),
+                    Err(code) if !*asked && code != crate::errno::EMFILE && code != ENOMEM => {}
+                    Err(code) => {
+                        standard.close();
+                        return Err(code);
+                    }
+                },
                 (_, None, _) => {}
             }
         }
@@ -1461,57 +1506,114 @@ fn forwarded(held: Vec<u8>, channel: Handle, end: Option<crate::pipes::ReadEnd>)
 }
 
 /// The new program's descriptors beyond 0, 1 and 2 as a channel to hand
-/// down (abi::startup::DESCRIPTORS): one message each, the handles in
-/// them; the far end closed, so that the program reads them all and
-/// does not wait. None if there are none. The handles in `rest` go
-/// with the messages, or are closed.
+/// down (abi::startup::DESCRIPTORS), the handles in its messages; the
+/// far end closed, so that the program reads them all and does not
+/// wait. None if there are none. The handles in `rest` go with the
+/// messages, or are closed.
+///
+/// The channel holds CHANNEL_QUEUE_MAX (32) messages, all sent before
+/// the program starts - an exec or a program started stopped has no one
+/// to send later. So (webkit-1) the umask goes first, alone (no handle),
+/// then the mounts in the order they were made and the descriptors,
+/// each alone while they fit (`abi::descriptors::Plan`) and the overflow
+/// in BATCH messages of up to 8: 256 entries in all, mounts included
+/// (OPEN_MAX), or 248 with a umask sent. A child whose
+/// library is from before BATCH reads the singles and stops at the
+/// first batch, losing only the overflow - which failed the spawn with
+/// EMFILE before. More than fits: EMFILE, and nothing sent.
 fn descriptors_channel(rest: Vec<(u8, Given)>, mounts: Vec<(String, Handle)>, mask: Option<u16>) -> Result<Option<Handle>, c_int> {
-    use abi::descriptors::Entry;
+    use abi::descriptors::{Batch, Entry, Plan};
     if rest.is_empty() && mounts.is_empty() && mask.is_none() {
         return Ok(None);
-    }
-    let channel = taaj::channel_create();
-    let mut message = [0u8; abi::MESSAGE_MAX as usize];
-    let mut failed = channel.is_err();
-    // The umask (J122), first, if it is not the default the child
-    // starts with anyway (`mask::handed_down`): no handle with it.
-    if let (Ok((tx, _)), Some(mask)) = (&channel, mask) {
-        let sent = Entry::Mask { mask }.encode(&mut message).is_some_and(|length| taaj::send(*tx, &message[..length], &[]).is_ok());
-        failed |= !sent;
     }
     // The mounts first, in the order they were made (a later one at the
     // same place, or deeper, is seen over an earlier one): the namespace
     // (J62, namespace.rs).
-    let mounts = mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path }));
-    for (descriptor, given) in mounts.chain(rest) {
-        let (entry, handle) = match &given {
-            Given::File { handle, path, offset, flags } => (Entry::File { descriptor, flags: *flags, offset: *offset, path }, Some(*handle)),
-            Given::Read(handle) => (Entry::Read { descriptor }, Some(*handle)),
-            Given::Write(handle) => (Entry::Write { descriptor }, Some(*handle)),
-            Given::Mount { handle, path } => (Entry::Mount { path }, Some(*handle)),
-        };
-        let sent = match (&channel, entry.encode(&mut message)) {
-            (Ok((tx, _)), Some(length)) if !failed => taaj::send(*tx, &message[..length], handle.as_slice()).is_ok(),
-            _ => false,
-        };
-        if !sent {
-            failed = true;
-            if let Some(handle) = handle {
-                let _ = taaj::close(handle);
-            }
+    let handle_of = |given: &Given| match given {
+        Given::File { handle, .. } | Given::Read(handle) | Given::Write(handle) | Given::Mount { handle, .. } => *handle,
+        Given::Passed(described) => described.handle.handle(),
+    };
+    let sound = |descriptor: u8, given: &Given| -> bool {
+        match given {
+            Given::File { path, .. } => Entry::File { descriptor, flags: 0, offset: 0, path }.is_sound(),
+            Given::Mount { path, .. } => Entry::Mount { path }.is_sound(),
+            Given::Passed(described) => described.entry(descriptor).is_sound(),
+            Given::Read(_) | Given::Write(_) => true,
+        }
+    };
+    // What the child would drop, dropped here, its handle closed: a file
+    // opened by no path of this program's (a chosen file's "chooser:")
+    // goes in no batch, and alone it would be refused there anyway.
+    let mut givens: Vec<(u8, Given)> = Vec::new();
+    for (descriptor, given) in mounts.into_iter().map(|(path, handle)| (0u8, Given::Mount { handle, path })).chain(rest) {
+        if sound(descriptor, &given) {
+            givens.push((descriptor, given));
+        } else if !matches!(given, Given::Passed(_)) {
+            let _ = taaj::close(handle_of(&given));
         }
     }
-    match channel {
-        Ok((tx, rx)) => {
-            let _ = taaj::close(tx);
-            if failed {
+    let mut sent = alloc::vec![false; givens.len()];
+    let result = (|| {
+        let entries: Vec<Entry<'_>> = givens
+            .iter()
+            .map(|(descriptor, given)| match given {
+                Given::File { path, offset, flags, .. } => Entry::File { descriptor: *descriptor, flags: *flags, offset: *offset, path },
+                Given::Read(_) => Entry::Read { descriptor: *descriptor },
+                Given::Write(_) => Entry::Write { descriptor: *descriptor },
+                Given::Mount { path, .. } => Entry::Mount { path },
+                Given::Passed(described) => described.entry(*descriptor),
+            })
+            .collect();
+        let room = abi::CHANNEL_QUEUE_MAX - usize::from(mask.is_some());
+        let plan = Plan::new(&entries, room).ok_or(crate::errno::EMFILE)?;
+        let (tx, rx) = taaj::channel_create().map_err(|_| ENOMEM)?;
+        let filled = (|| {
+            let mut message = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            // The umask (J122), first, if it is not the default the
+            // child starts with anyway (`mask::handed_down`).
+            if let Some(mask) = mask {
+                let length = Entry::Mask { mask }.encode(&mut message).ok_or(crate::errno::EMFILE)?;
+                taaj::send(tx, &message[..length], &[]).map_err(|_| crate::errno::EMFILE)?;
+            }
+            for at in 0..plan.singles {
+                let length = entries[at].encode(&mut message).ok_or(crate::errno::EMFILE)?;
+                taaj::send(tx, &message[..length], &[handle_of(&givens[at].1)]).map_err(|_| crate::errno::EMFILE)?;
+                sent[at] = true;
+            }
+            for batch in plan.batches() {
+                let length = Batch::encode(&entries[batch.clone()], &mut message).ok_or(crate::errno::EMFILE)?;
+                let handles: Vec<Handle> = givens[batch.clone()].iter().map(|(_, given)| handle_of(given)).collect();
+                taaj::send(tx, &message[..length], &handles).map_err(|_| crate::errno::EMFILE)?;
+                sent[batch].fill(true);
+            }
+            Ok(())
+        })();
+        let _ = taaj::close(tx);
+        match filled {
+            Ok(()) => Ok(rx),
+            // The child never gets the channel: what was sent is closed
+            // with it.
+            Err(code) => {
                 let _ = taaj::close(rx);
-                return Err(crate::errno::EMFILE);
+                Err(code)
             }
-            Ok(Some(rx))
         }
-        Err(_) => Err(ENOMEM),
+    })();
+    // Every handle sent went with its message; the rest are closed.
+    for ((_, given), sent) in givens.into_iter().zip(sent) {
+        match given {
+            Given::Passed(described) if sent => {
+                described.handle.release();
+            }
+            // Its copy closed as it is dropped.
+            Given::Passed(_) => {}
+            _ if sent => {}
+            given => {
+                let _ = taaj::close(handle_of(&given));
+            }
+        }
     }
+    result.map(Some)
 }
 
 /// Reads the program and asks init to start it: the new process, or an
@@ -2023,13 +2125,49 @@ fn registry_label(name: &str) -> String {
     if label.is_empty() { String::from("program") } else { label }
 }
 
-/// A registry for a program in a tree of its own: this program's names,
-/// each meaning what it means here, but the file services - "files",
-/// "files.look", /tmp's "tmp" and "tmp.look" (J64), /dev's "dev" (J65)
-/// /proc's "proc" (J66) and /system's "packages" (J99): every file service, so every way out of
-/// the tree - and /dev and /proc too, though nothing there leads out: a
-/// box is what it was given, and it was given one directory. None if
-/// nothing is left.
+/// The only names a program in a tree of its own keeps of its
+/// starter's (box-allowlist-1): those that reach no file, disk or other
+/// process's memory - an allow-list, so that a service added later is
+/// not handed into a box until someone decides it may be.
+///
+/// - "init": to start programs; init hands a program only the registry
+///   its starter sends, so a box's children are boxed as it is, with its
+///   mounts (its "/" alone);
+/// - "imaged": the images of dynamic programs, from /system/lib alone,
+///   read-only (its file handover is asked only on build-code's
+///   channel, never a box's);
+/// - "swap": its heap's pages;
+/// - "net": the network, which is not the files (a Web browser's
+///   network process, boxed, needs it). It reaches this machine's
+///   loopback too: a service listening on 127.0.0.1 is reachable from
+///   a box (debugserver, while it runs, gives whoever connects the
+///   program it debugs), so such a service must check its client;
+/// - "jit": code pages made one way, writable then executable.
+///
+/// Until box-allowlist-1 a box kept every name but a written-out list of file
+/// services, which missed /mnt's and /efi's ("mnt", "mnt.look", "efi",
+/// "efi.look") and never named the raw disks, "system", "trace" or
+/// "files.slots" or "windows": each a way out of the tree (found by the
+/// review of WebKit's process design, and by this fix's own).
+///
+/// A name is matched as the starter holds it, not by the service behind
+/// it: a program whose manifest says `uses net from net.admin` would
+/// hand net.admin's powers into a box as "net". None of the manifests
+/// that do so today (httpd, netfilter, route, timesync, tcpecho,
+/// udpecho, netsurvive) holds "init", so none can start a box.
+pub(crate) const BOX_KEEPS: [&str; 5] = ["init", "imaged", "swap", "net", "jit"];
+
+/// Whether a program in a tree of its own may be given `name`
+/// (`BOX_KEEPS`).
+pub(crate) fn box_keeps(name: &str) -> bool {
+    BOX_KEEPS.contains(&name)
+}
+
+/// A registry for a program in a tree of its own: of this program's
+/// names, each meaning what it means here, only those `BOX_KEEPS` lists
+/// - no file service, disk, or handle on other processes: a box is what
+/// it was given, and it was given one directory. None if nothing is
+/// left.
 fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<Option<Handle>, c_int> {
     let names = services.list().map_err(|_| EPERM)?;
     // Nor a carried name (k261-cargo-1), nor build-code (k261-cargo-2):
@@ -2037,7 +2175,7 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
     let kept: Vec<(&str, &str)> = names
         .iter()
         .map(String::as_str)
-        .filter(|name| !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages") && !crate::imaged::withheld(name))
+        .filter(|name| box_keeps(name) && !crate::imaged::withheld(name))
         .map(|name| (name, name))
         .collect();
     if kept.is_empty() {
@@ -2049,7 +2187,7 @@ fn sandbox_registry(services: &taaj::services::Services, name: &str) -> Result<O
 /// A registry for a package's program (J99, j99-system-2): of `uses` -
 /// its package's names, as `taaj::signed::package` checked them - those
 /// this program has (`command::granted`); in a tree of its own
-/// (`confined`), not the file services, as `sandbox_registry`. None if
+/// (`confined`), only those `BOX_KEEPS` lists, as `sandbox_registry`. None if
 /// nothing is left: no names, no channel - an unsigned one's (`uses`
 /// empty) included.
 ///
@@ -2076,7 +2214,7 @@ fn package_registry(services: &taaj::services::Services, name: &str, uses: &[(&'
     let has: Vec<&str> = listed
         .iter()
         .map(String::as_str)
-        .filter(|name| !confined || !matches!(*name, "files" | "files.look" | "tmp" | "tmp.look" | "dev" | "proc" | "packages"))
+        .filter(|name| !confined || box_keeps(name))
         .filter(|name| crate::imaged::handed_on(name).is_some())
         .collect();
     let given = crate::command::granted(uses, &has);
@@ -2174,8 +2312,8 @@ fn ask_init(
                 return Err(code);
             }
         },
-        // In a tree of its own: every name this program has, but the
-        // files. None at all if those were all.
+        // In a tree of its own: of this program's names, only those
+        // BOX_KEEPS lists. None at all if it has none of them.
         (Some(_), None) => match sandbox_registry(&services, name) {
             Ok(registry) => registry,
             Err(code) => {
@@ -2185,7 +2323,7 @@ fn ask_init(
             }
         },
         // A package's program (j99-system-2): its package's names that
-        // this program has - in a tree of its own, but the files.
+        // this program has - in a tree of its own, only BOX_KEEPS's.
         (root, Some(uses)) => match package_registry(&services, name, uses, root.is_some(), listed) {
             Ok(registry) => registry,
             Err(code) => {

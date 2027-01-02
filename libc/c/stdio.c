@@ -81,6 +81,7 @@
 #define ALLOCATED  0x100u /* made by fopen: fclose gives the memory back */
 #define APPENDING  0x200u /* "a": every write goes to the end of the file */
 #define MEMORY     0x400u /* open_memstream's: written into memory, no descriptor */
+#define FIXED      0x800u /* fmemopen's: read and written in a buffer of one size, no descriptor */
 
 /* Where an open_memstream stream's bytes go: `data`, `capacity` bytes
  * of the heap, `length` of them written - always followed by a zero, so
@@ -98,6 +99,18 @@ struct memory {
     size_t place;
 };
 
+/* fmemopen's buffer (POSIX 2008): `data`, `size` bytes - the caller's,
+ * or made with the stream and gone with it - of which `length` are the
+ * stream's contents, and the stream at `place` (0 to `size`). Reading
+ * stops at `length`; writing at `size`, and moves `length` on, with a
+ * zero after it while one fits (POSIX). */
+struct fixed {
+    unsigned char *data;
+    size_t size;
+    size_t length;
+    size_t place;
+};
+
 struct _FILE {
     int descriptor;
     unsigned flags;
@@ -107,7 +120,8 @@ struct _FILE {
     size_t filled;
     /* The byte ungetc put back, or EOF for none. It has a place of its
      * own so that there is always room for one, wherever in the buffer
-     * the reading has got to. */
+     * the reading has got to; a second one moves it into the part of
+     * the buffer already read, if there is any (libc-conf-1). */
     int pushed;
     /* The buffer the stream came with (setvbuf may point it at
      * another, and back), and how big. */
@@ -123,6 +137,8 @@ struct _FILE {
     pthread_mutex_t lock;
     /* An open_memstream stream's memory (MEMORY), else NULL. */
     struct memory *memory;
+    /* An fmemopen stream's buffer (FIXED), else NULL. */
+    struct fixed *fixed;
 };
 
 static unsigned char input_buffer[BUFSIZ];
@@ -255,11 +271,38 @@ static int memory_write(FILE *stream, const unsigned char *bytes, size_t count)
     return 0;
 }
 
+/* `count` bytes into an fmemopen stream's buffer: at its place, or at
+ * the end of its contents for "a". What does not fit is not written:
+ * ENOSPC, and the stream has failed. */
+static int fixed_write(FILE *stream, const unsigned char *bytes, size_t count)
+{
+    struct fixed *fixed = stream->fixed;
+    if (stream->flags & APPENDING)
+        fixed->place = fixed->length;
+    size_t room = fixed->size - fixed->place;
+    size_t fits = count < room ? count : room;
+    memcpy(fixed->data + fixed->place, bytes, fits);
+    fixed->place += fits;
+    if (fixed->place > fixed->length) {
+        fixed->length = fixed->place;
+        if (fixed->length < fixed->size)
+            fixed->data[fixed->length] = 0;
+    }
+    if (fits < count) {
+        errno = ENOSPC;
+        stream->flags |= FAILED;
+        return -1;
+    }
+    return 0;
+}
+
 /* Writes all of it, however many writes that takes. */
 static int send(FILE *stream, const unsigned char *bytes, size_t count)
 {
     if (stream->flags & MEMORY)
         return memory_write(stream, bytes, count);
+    if (stream->flags & FIXED)
+        return fixed_write(stream, bytes, count);
     while (count > 0) {
         ssize_t written = write(stream->descriptor, bytes, count);
         if (written <= 0) {
@@ -301,7 +344,11 @@ static void drop_read_ahead(FILE *stream)
     stream->position = 0;
     stream->filled = 0;
     stream->pushed = EOF;
-    if (ahead > 0) {
+    if (ahead > 0 && (stream->flags & FIXED)) {
+        /* A byte pushed back at the start (ungetc at 0) is ahead of
+         * nothing: the place stays at 0, never below. */
+        stream->fixed->place -= ahead < stream->fixed->place ? ahead : stream->fixed->place;
+    } else if (ahead > 0) {
         int reason = errno; /* failing to go back is not the caller's failure */
         lseek(stream->descriptor, -(off_t)ahead, SEEK_CUR);
         errno = reason;
@@ -354,6 +401,16 @@ static size_t fetch(FILE *stream, unsigned char *to, size_t room)
 {
     if (stream->flags & AT_END)
         return 0;
+    if (stream->flags & FIXED) {
+        struct fixed *fixed = stream->fixed;
+        size_t left = fixed->place < fixed->length ? fixed->length - fixed->place : 0;
+        size_t count = room < left ? room : left;
+        memcpy(to, fixed->data + fixed->place, count);
+        fixed->place += count;
+        if (count == 0)
+            stream->flags |= AT_END;
+        return count;
+    }
     /* A program that prints "name? " and then reads means the question
      * to be seen before the answer is waited for - though it did not
      * end in a new line. */
@@ -666,6 +723,61 @@ FILE *open_memstream(char **pointer, size_t *size)
     return stream;
 }
 
+/* A stream on `size` bytes of memory (POSIX 2008): the caller's
+ * `buffer`, or, for NULL, a buffer of zeros the stream makes and fclose
+ * frees. The mode is fopen's: "r" reads all `size` bytes; "w" starts
+ * with none (a zero at the start); "a" starts after the buffer's first
+ * zero (or at `size`) and writes there; "+" adds the other way. Writes
+ * stop at `size` (ENOSPC); a zero follows the contents while there is
+ * room. fseek and ftell work within 0 to `size`; fileno says EBADF.
+ * NULL with EINVAL for a size of 0 or a bad mode. Weak, as posix.c's
+ * functions are (and ctermid below): a program that carries its own
+ * fallback fmemopen keeps it rather than clashing with this file, which
+ * every program using printf links. */
+__attribute__((__weak__)) FILE *fmemopen(void *restrict buffer, size_t size, const char *restrict mode)
+{
+    unsigned flags;
+    if (size == 0 || parse_mode(mode, &flags) < 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t extra = buffer == NULL ? size : 0;
+    if (extra > SIZE_MAX - sizeof(FILE) - sizeof(struct fixed) - BUFSIZ) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    FILE *stream = malloc(sizeof *stream + sizeof(struct fixed) + BUFSIZ + extra);
+    if (stream == NULL)
+        return NULL;
+    memset(stream, 0, sizeof *stream);
+    struct fixed *fixed = (struct fixed *)(stream + 1);
+    unsigned char *data = buffer;
+    if (data == NULL) {
+        data = (unsigned char *)(fixed + 1) + BUFSIZ;
+        memset(data, 0, size);
+    }
+    *fixed = (struct fixed){.data = data, .size = size};
+    if (mode[0] == 'r') {
+        fixed->length = size;
+    } else if (mode[0] == 'w') {
+        data[0] = 0;
+    } else {
+        fixed->length = strnlen((const char *)data, size);
+        fixed->place = fixed->length;
+    }
+    stream->fixed = fixed;
+    stream->descriptor = -1;
+    stream->flags = flags | FIXED | ALLOCATED;
+    stream->own = (unsigned char *)(fixed + 1);
+    stream->own_size = BUFSIZ;
+    stream->buffer = stream->own;
+    stream->size = stream->own_size;
+    stream->pushed = EOF;
+    new_lock(stream);
+    add_opened(stream);
+    return stream;
+}
+
 /* What assert says when its condition is false, before it ends the
  * program the way abort does. Here, beside fprintf, to say it with. */
 _Noreturn void __taaj_assert_failed(const char *condition, const char *file, int line, const char *function)
@@ -681,6 +793,8 @@ int fclose(FILE *stream)
     int result = flush_waiting(stream) < 0 ? EOF : 0;
     if (stream->flags & MEMORY)
         memory_tell(stream->memory); /* its memory is the caller's now */
+    else if (stream->flags & FIXED)
+        ; /* no descriptor; a buffer of its own goes with the stream */
     else if (close(stream->descriptor) < 0)
         result = EOF;
     int allocated = (stream->flags & ALLOCATED) != 0;
@@ -762,8 +876,19 @@ int getchar(void)
 
 static int ungetc_unlocked(int byte, FILE *stream)
 {
-    if (byte == EOF || begin_reading(stream) < 0 || stream->pushed != EOF)
+    if (byte == EOF || begin_reading(stream) < 0)
         return EOF;
+    if (stream->pushed != EOF) {
+        /* A second byte back (libc-conf-1): C promises one, but scanf
+         * gives back the character it read too far with ungetc, and the
+         * program's own ungetc after it must still work (libc-test's
+         * ungetc). The byte pushed before goes into the buffer's room
+         * already read, in front of the bytes still to come; with no
+         * such room (nothing read from this buffer yet) it fails. */
+        if (stream->buffer == NULL || stream->position == 0)
+            return EOF;
+        stream->buffer[--stream->position] = (unsigned char)stream->pushed;
+    }
     stream->pushed = (unsigned char)byte;
     stream->flags &= ~AT_END; /* there is something to read again */
     return stream->pushed;
@@ -1028,6 +1153,21 @@ static int memory_seek(struct memory *memory, long offset, int whence)
     return 0;
 }
 
+/* An fmemopen stream's move: from its start, its place or the end of
+ * its contents, to anywhere from 0 to the buffer's size - else EINVAL
+ * (musl's and glibc's bounds). */
+static int fixed_seek(struct fixed *fixed, long offset, int whence)
+{
+    size_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? fixed->place : fixed->length;
+    if ((whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)
+        || (offset < 0 && (size_t)-(offset + 1) + 1 > base) || (offset > 0 && (size_t)offset > fixed->size - base)) {
+        errno = EINVAL;
+        return -1;
+    }
+    fixed->place = offset < 0 ? base - ((size_t)-(offset + 1) + 1) : base + (size_t)offset;
+    return 0;
+}
+
 static int fseek_unlocked(FILE *stream, long offset, int whence)
 {
     if (stream->flags & WRITING) {
@@ -1040,6 +1180,9 @@ static int fseek_unlocked(FILE *stream, long offset, int whence)
     }
     if (stream->flags & MEMORY) {
         if (memory_seek(stream->memory, offset, whence) < 0)
+            return -1;
+    } else if (stream->flags & FIXED) {
+        if (fixed_seek(stream->fixed, offset, whence) < 0)
             return -1;
     } else if (lseek(stream->descriptor, offset, whence) < 0)
         return -1;
@@ -1056,6 +1199,13 @@ static long ftell_unlocked(FILE *stream)
 {
     if (stream->flags & MEMORY)
         return (long)stream->memory->place + (long)((stream->flags & WRITING) ? stream->filled : 0);
+    if (stream->flags & FIXED) {
+        const struct fixed *fixed = stream->fixed;
+        if (stream->flags & WRITING)
+            return (long)((stream->flags & APPENDING) ? fixed->length : fixed->place) + (long)stream->filled;
+        size_t ahead = unread(stream);
+        return (long)(ahead < fixed->place ? fixed->place - ahead : 0);
+    }
     /* Appending, with bytes not yet written: they will go to the end,
      * wherever the descriptor is now. */
     off_t place = lseek(stream->descriptor, 0, (stream->flags & (APPENDING | WRITING)) == (APPENDING | WRITING) ? SEEK_END : SEEK_CUR);
@@ -1099,9 +1249,14 @@ int fileno(FILE *stream)
     return stream->descriptor;
 }
 
+/* POSIX: unlink for a file, rmdir for a directory (unlink says EISDIR). */
 int remove(const char *path)
 {
-    return unlink(path);
+    if (unlink(path) == 0)
+        return 0;
+    if (errno != EISDIR)
+        return -1;
+    return rmdir(path);
 }
 
 /* ---- the same, with the stream's lock held (see the top) ---- */
@@ -1228,6 +1383,32 @@ int fseeko(FILE *stream, off_t offset, int whence)
 off_t ftello(FILE *stream)
 {
     return ftell(stream);
+}
+
+/* fgetpos and fsetpos (C): ftello and fseeko(SEEK_SET) by way of an
+ * fpos_t - a stream has no shift state to keep with the offset. */
+int fgetpos(FILE *restrict stream, fpos_t *restrict place)
+{
+    off_t offset = ftello(stream);
+    if (offset < 0)
+        return -1;
+    place->__offset = offset;
+    return 0;
+}
+
+int fsetpos(FILE *stream, const fpos_t *place)
+{
+    return fseeko(stream, (off_t)place->__offset, SEEK_SET);
+}
+
+/* ctermid: the name of the program's terminal - "/dev/tty" (libc's
+ * descriptors.rs opens it), which needs 9 bytes (L_ctermid). */
+__attribute__((__weak__)) char *ctermid(char *s)
+{
+    static char own[L_ctermid];
+    char *to = s != NULL ? s : own;
+    memcpy(to, "/dev/tty", sizeof "/dev/tty");
+    return to;
 }
 
 int feof(FILE *stream)

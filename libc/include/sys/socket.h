@@ -52,6 +52,8 @@ struct sockaddr_storage {
 #define PF_UNSPEC AF_UNSPEC
 #define PF_INET AF_INET
 #define PF_INET6 AF_INET6
+#define PF_UNIX AF_UNIX
+#define PF_LOCAL AF_LOCAL
 #define SOCK_STREAM 1  /* a connection: TCP */
 #define SOCK_DGRAM 2   /* datagrams: UDP */
 /* The other types, named for programs that ask for them (Rust's socket2,
@@ -91,6 +93,8 @@ struct sockaddr_storage {
  * always 0: each call already says its own) and the socket's type. */
 #define SO_ERROR 4
 #define SO_TYPE 3
+/* Whether the socket is listening (1) or not (0); getsockopt only. */
+#define SO_ACCEPTCONN 30
 /* Named for Rust's std and POSIX programs; refused by setsockopt and
  * getsockopt (ENOPROTOOPT): broadcasts, keepalives (the stack's own,
  * K35, are not asked for per socket), timeouts on a socket's reads and
@@ -161,7 +165,8 @@ int shutdown(int socket, int how);
 
 /* Socket options: SO_REUSEADDR (always so), TCP_NODELAY (only on: no
  * write is ever delayed), IPV6_V6ONLY (only off). getsockopt also says
- * SO_ERROR (0) and SO_TYPE. Any other: -1 with ENOPROTOOPT. */
+ * SO_ERROR (0), SO_TYPE and SO_ACCEPTCONN (1 once listen() was called
+ * on it, else 0). Any other: -1 with ENOPROTOOPT. */
 int setsockopt(int socket, int level, int option, const void *value, socklen_t length);
 int getsockopt(int socket, int level, int option, void *value, socklen_t *length);
 
@@ -179,9 +184,17 @@ struct linger {
 /* sendmsg and recvmsg: send and recv with the bytes in several places
  * (msg_iov, sys/uio.h's struct iovec) and the address beside them -
  * as Linux lays the message out. Control data (msg_control) carries
- * descriptors or credentials on Unix (SCM_RIGHTS): TheTaaJ's sockets are
- * TCP and UDP, which carry none - sendmsg with any is -1 and
- * EOPNOTSUPP, and recvmsg never gives any (msg_controllen 0). */
+ * descriptors (SCM_RIGHTS) on a SOCK_SEQPACKET socket pair's end or a
+ * named SOCK_SEQPACKET connection's (webkit-1): socket pairs' ends,
+ * pipes' ends, shared memory objects and files, at most 8 in one
+ * message (more: ETOOMANYREFS). A receiver takes no file from a peer,
+ * and no memory object that is not plain memory: such a descriptor is
+ * closed and MSG_CTRUNC said. What travels is a copy, not a shared
+ * open file description: O_NONBLOCK and a file's offset go their own
+ * way after. Control data on any other socket is EOPNOTSUPP;
+ * credentials (SCM_CREDENTIALS) are not carried. A receiver whose
+ * handle table is full gets EMFILE, and the message stays to be read
+ * again once descriptors are closed. */
 #include <sys/uio.h>
 
 struct msghdr {
@@ -189,9 +202,9 @@ struct msghdr {
     socklen_t msg_namelen;
     struct iovec *msg_iov; /* the bytes, in order */
     size_t msg_iovlen;
-    void *msg_control;     /* control data: none here */
+    void *msg_control;     /* control data: SCM_RIGHTS */
     size_t msg_controllen;
-    int msg_flags;         /* what recvmsg says: MSG_TRUNC */
+    int msg_flags;         /* what recvmsg says: MSG_TRUNC, MSG_CTRUNC */
 };
 
 struct cmsghdr {
@@ -201,8 +214,13 @@ struct cmsghdr {
 };
 
 #define SCM_RIGHTS 1
+/* recvmsg's msg_flags: descriptors were not all given (no room in the
+ * control buffer or the table, or refused); the record's data did not
+ * all fit, and the rest is dropped. */
 #define MSG_CTRUNC 0x8
 #define MSG_TRUNC 0x20
+/* recvmsg's flag: the descriptors received are close-on-exec. */
+#define MSG_CMSG_CLOEXEC 0x40000000
 
 #define CMSG_ALIGN(length) (((length) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
 #define CMSG_DATA(header) ((unsigned char *)((struct cmsghdr *)(header) + 1))

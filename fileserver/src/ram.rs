@@ -43,6 +43,16 @@ pub struct RamStore {
     /// Each file's attributes (J111), by name: as many as fit TaajFS's
     /// one block, so that a file copied either way keeps them all.
     attributes: BTreeMap<String, Vec<Attribute>>,
+    /// Each file's times (libc-conf-1), by name: (last read, last
+    /// modified, last changed - ctime), nanoseconds since 1970, 0 for
+    /// not known. Set by UTIMES; with a clock (`set_clock`, /tmp's fs),
+    /// a change makes the modified and changed times now.
+    times: BTreeMap<String, (u64, u64, u64)>,
+    /// Where the time comes from: nanoseconds since 1970. None (the
+    /// kernel's self-test, the unit tests): a change forgets the
+    /// modified time set - the stamp says it then - rather than keep one
+    /// older than the change (times never go back).
+    time_source: Option<fn() -> u64>,
 }
 
 /// The one spelling of a path that the map uses: its names, joined by
@@ -61,6 +71,13 @@ fn key(path: &str) -> String {
 impl RamStore {
     pub fn new() -> RamStore {
         RamStore::default()
+    }
+
+    /// Where the time comes from (libc-conf-1): every change then gives
+    /// its file a real modified time, so /tmp's times are all of one kind
+    /// and order rightly (libc's `time_of`).
+    pub fn set_clock(&mut self, clock: fn() -> u64) {
+        self.time_source = Some(clock);
     }
 
     /// How many files and directories there are.
@@ -145,6 +162,22 @@ impl RamStore {
     /// The file at `key` changed: a new stamp.
     fn changed(&mut self, key: String) {
         self.clock += 1;
+        match self.time_source {
+            Some(now) => {
+                let now = now();
+                let times = self.times.entry(key.clone()).or_insert((0, 0, 0));
+                times.1 = now;
+                times.2 = now;
+            }
+            None => {
+                if let Some(times) = self.times.get_mut(&key) {
+                    times.1 = 0;
+                    if times.0 == 0 && times.2 == 0 {
+                        self.times.remove(&key);
+                    }
+                }
+            }
+        }
         self.stamps.insert(key, self.clock);
     }
 }
@@ -221,6 +254,49 @@ impl Store for RamStore {
         Ok(())
     }
 
+    /// The modified time (libc-conf-1): UTIMES's or the clock's at the
+    /// last change; else 0, not known.
+    fn time(&mut self, path: &str) -> Result<u64, Status> {
+        self.stat(path)?;
+        Ok(self.times.get(&key(path)).map_or(0, |times| times.1))
+    }
+
+    fn metadata(&mut self, path: &str) -> Result<protocol::FileMeta, Status> {
+        let mut meta = protocol::FileMeta::default_for(self.stat(path)?.0);
+        if let Some(times) = self.times.get(&key(path)) {
+            meta.accessed = times.0;
+            meta.changed = times.2;
+        }
+        Ok(meta)
+    }
+
+    /// Kept (libc-conf-1), so a program reads back what it set. A time
+    /// of 0 - the first nanosecond of 1970 - is STAT's "not known", so
+    /// it cannot be kept and told apart: NotSupported, never a quiet yes.
+    fn set_times(&mut self, path: &str, accessed: Option<u64>, modified: Option<u64>) -> Result<(), Status> {
+        self.stat(path)?;
+        if accessed.is_none() && modified.is_none() {
+            return Ok(());
+        }
+        if accessed == Some(0) || modified == Some(0) {
+            return Err(Status::NotSupported);
+        }
+        let now = self.time_source.map_or(0, |now| now());
+        let times = self.times.entry(key(path)).or_insert((0, 0, 0));
+        // Setting times is a change of the file's status: ctime now,
+        // where there is a clock.
+        if now != 0 {
+            times.2 = now;
+        }
+        if let Some(accessed) = accessed {
+            times.0 = accessed;
+        }
+        if let Some(modified) = modified {
+            times.1 = modified;
+        }
+        Ok(())
+    }
+
     /// A socket's name (unix-named-1): counted as a file is, with a stamp
     /// of its own (unix-named-2). No mode is kept here (none is for any
     /// node in memory): it says 0o755.
@@ -294,6 +370,7 @@ impl Store for RamStore {
         }
         self.stamps.remove(&key);
         self.attributes.remove(&key);
+        self.times.remove(&key);
         Ok(())
     }
 
@@ -391,6 +468,7 @@ impl Store for RamStore {
                 }
                 self.stamps.remove(&new);
                 self.attributes.remove(&new);
+                self.times.remove(&new);
             }
         }
         // There is no tree to re-hang: every key under the old path is
@@ -420,6 +498,9 @@ impl Store for RamStore {
                 }
                 if let Some(list) = self.attributes.remove(&path) {
                     self.attributes.insert(moved.clone(), list);
+                }
+                if let Some(times) = self.times.remove(&path) {
+                    self.times.insert(moved.clone(), times);
                 }
                 self.nodes.insert(moved, node);
             }
@@ -451,6 +532,40 @@ mod tests {
         let mut reply = [0u8; MESSAGE_MAX];
         let n = serve(files, Access::ReadOnly, &message[..length], &mut reply);
         (Status::from_u8(reply[0]), reply[1..n].to_vec())
+    }
+
+    #[test]
+    fn times_set_are_kept_until_the_file_changes() {
+        let mut files = RamStore::new();
+        assert_eq!(write(&mut files, "a", 0, b"kept").0, Status::Ok);
+        assert_eq!(files.set_times("a", Some(5), Some(7)), Ok(()));
+        assert_eq!((files.metadata("a").unwrap().accessed, files.time("a").unwrap()), (5, 7));
+        assert_eq!(files.set_times("a", None, Some(9)), Ok(()), "one left as it is");
+        assert_eq!((files.metadata("a").unwrap().accessed, files.time("a").unwrap()), (5, 9));
+        assert_eq!(files.set_times("a", Some(0), None), Err(Status::NotSupported), "0 is STAT's not known");
+        assert_eq!(files.set_times("missing", Some(1), None), Err(Status::NotFound));
+        files.rename("a", "b").unwrap();
+        assert_eq!(files.time("b").unwrap(), 9, "moved with its name");
+        assert_eq!(write(&mut files, "b", 4, b"!").0, Status::Ok);
+        assert_eq!((files.metadata("b").unwrap().accessed, files.time("b").unwrap()), (5, 0), "a change forgets the changed time");
+        files.remove("b").unwrap();
+        assert_eq!(write(&mut files, "b", 0, b"new").0, Status::Ok);
+        assert_eq!((files.metadata("b").unwrap().accessed, files.time("b").unwrap()), (0, 0), "a new file under the name has none");
+    }
+
+    #[test]
+    fn with_a_clock_a_change_is_now_and_times_never_go_back() {
+        fn now() -> u64 {
+            1_700_000_000_000_000_000
+        }
+        let mut files = RamStore::new();
+        files.set_clock(now);
+        assert_eq!(write(&mut files, "a", 0, b"x").0, Status::Ok);
+        assert_eq!((files.time("a").unwrap(), files.metadata("a").unwrap().changed), (now(), now()), "made: now");
+        assert_eq!(files.set_times("a", Some(5), Some(7)), Ok(()));
+        assert_eq!((files.metadata("a").unwrap().accessed, files.time("a").unwrap()), (5, 7));
+        assert_eq!(write(&mut files, "a", 1, b"y").0, Status::Ok);
+        assert_eq!((files.metadata("a").unwrap().accessed, files.time("a").unwrap()), (5, now()), "a change: modified now, read kept");
     }
 
     #[test]

@@ -30,6 +30,10 @@ struct rlimit {
 };
 
 #define RLIM_INFINITY (~0UL)
+/* A limit that cannot be said in an rlim_t (POSIX): none here, every
+ * limit can - so these are RLIM_INFINITY, as on Linux. */
+#define RLIM_SAVED_MAX RLIM_INFINITY
+#define RLIM_SAVED_CUR RLIM_INFINITY
 
 #define RLIMIT_CPU 0
 #define RLIMIT_FSIZE 1
@@ -56,8 +60,10 @@ int setrlimit(int resource, const struct rlimit *limit);
 #define PRIO_PROCESS 0
 #define PRIO_PGRP 1
 #define PRIO_USER 2
-int getpriority(int which, int who);
-int setpriority(int which, int who, int priority);
+/* `who` is POSIX's id_t (sys/types.h): an unsigned int, passed as the
+ * int it was (sched.rs), so a process number reads the same. */
+int getpriority(int which, id_t who);
+int setpriority(int which, id_t who, int priority);
 
 /* What a program has used, as Linux lays it out - and what wait4 says
  * the child it waited for used (its processor time, J122).

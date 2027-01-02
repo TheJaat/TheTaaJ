@@ -19,8 +19,8 @@ reliable.
 | TCP, DNS, TLS 1.2/1.3 | yes | `net`, `tls`, `ports/bearssl`; `tlsget` fetches a page |
 | A C library and compilers | yes, on TheTaaJ itself | `libc`, `ports/tcc`, `ports/llvm` |
 | Rust's std | yes (J15) | `tools/build-std.sh` |
-| Shared libraries | no (K216) | - |
-| OpenGL / a GPU for programs | no (K230) | - |
+| Shared libraries | yes, since this note was written (K216: libc.so, libc++.so, imaged links ahead of time) | `docs/shared-libraries.md` |
+| OpenGL / a GPU for programs | in software since this note was written (K230: Mesa softpipe and llvmpipe, no EGL yet) | `docs/gl.md` |
 | Threads, a monotonic clock, files | yes | `libc`, `taaj` |
 
 ## The choice, in two steps
@@ -61,23 +61,37 @@ is).
 of lines of C++, need shared libraries (K216), a JIT for JavaScript
 (memory written and then run: TheTaaJ's loader refuses a segment both
 writable and executable - W^X - and a JIT would need a way round it
-that keeps that guarantee, a decision of its own),
+that keeps that guarantee, a decision of its own: jit-1's handle since),
 and a GPU (K230). Step 2.
 
-### Step 2, later: Servo's engine, after K216 and K230
+### Step 2: WebKit's WPE port (the user's choice, 2026-12-29)
 
-When JavaScript is wanted: **Servo** (Rust; html5ever, Stylo, WebRender;
-SpiderMonkey for scripts) over a WebKit or Chromium port:
-- **safe:** the parsers and the style system are Rust - the parts of a
-  browser where most of its memory bugs have been;
-- **portable:** it builds wherever Rust's std does, which TheTaaJ has on
-  both of its CPUs (J15);
-- **modular:** it is a library (`libservo`) embedded by a small shell,
-  as a TheTaaJ program would;
-- it needs: K216 (shared libraries: SpiderMonkey alone is large), K230
-  (WebRender draws with OpenGL; Mesa's software renderer first), and a
-  decision on JIT memory (SpiderMonkey has an interpreter-only mode:
-  that first, so W^X stays).
+This note first named **Servo** here. The user chose **WebKit, its WPE
+port**, on 2026-12-29: pages drawn without the JIT first, then the JIT,
+then video (docs/items/era-19.md, K235). The design is
+**docs/design/webkit.md** (webkit-1, 2026-12-31: phase 0, no code). In
+short (the note's recommendations, each waiting on the user's
+decisions it lists):
+- **WPE WebKit 2.54.6**, the current stable series, built with CMake
+  and Ninja from the host (static first is recommended). Skia paints on
+  the CPU, and a TheTaaJ platform for WPEPlatform replaces Wayland,
+  libwpe and wpebackend-fdo.
+- **Three programs, each with its own manifest.** The UI process has
+  the window. The Network process has `net` and the profile's files.
+  The Web processes have no net, no windows and no writable files. They
+  talk over socket pairs: libc must learn to pass descriptors
+  (SCM_RIGHTS), to hand sockets to a child, and to make anonymous
+  shared memory.
+- **JavaScriptCore on its LLInt interpreter first**, with no executable
+  memory ever made, so W^X holds unchanged. JSC's JIT patches code
+  after it has run, so it cannot run under jit-1's one-way rule. How it
+  may run is the user's decision.
+- **About twenty library ports** (GLib, libsoup, ICU, HarfBuzz,
+  FreeType, Fontconfig, SQLite, libgcrypt and others), and HTTPS
+  through TheTaaJ's own `tls` behind a GIO TLS backend of our own
+  (recommended; `tls` needs TLS 1.2 and ALPN first).
+
+Servo stays a possible later engine. It is not planned.
 
 ## How it fits the microkernel
 
@@ -96,6 +110,11 @@ TheTaaJ's capabilities make its sandbox the ordinary case, not an add-on:
 - **Image and font decoding** in the browser's own process for step 1
   (the decoders are Rust and fuzzed); a separate decoder process only if
   measurements say a decoder bug is worth the copy.
+- **Step 2 (WebKit) differs:** each top-level site's Web process is a
+  program of its own with no net, windows or writable files, and it
+  decodes images and fonts there with C libraries. Cross-origin iframes
+  share their page's process until WebKit's site isolation is stable
+  (docs/design/webkit.md, section 3).
 - **Downloads** are written only to a directory the user's file
   manager hands it (a capability), never to a path the page names.
 

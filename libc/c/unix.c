@@ -3,6 +3,7 @@
  * getopt (unistd.h), the environment (stdlib.h), fnmatch (fnmatch.h)
  * and glob (glob.h); and popen and pclose (stdio.h), around spawn.rs. */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -315,22 +316,74 @@ static long message_length(const struct msghdr *message)
     return (long)total;
 }
 
+/* libc/src/sockets.rs: a record carrying descriptors, sent; one
+ * received with its descriptors numbered (webkit-1, design webkit.md
+ * §10). */
+ssize_t __taaj_sendmsg(int socket, const void *buffer, size_t count, int flags, const void *address,
+                       socklen_t length, const int *fds, size_t fd_count, int bad);
+ssize_t __taaj_recvmsg(int socket, void *buffer, size_t count, int flags, void *address, socklen_t *length,
+                       int *fds, size_t room, size_t *received, int *said);
+
+/* The most descriptors one message carries (abi::MESSAGE_HANDLES_MAX). */
+#define RIGHTS_MAX 8
+
+/* The descriptors of a message's control data, SCM_RIGHTS's, in fds (up
+ * to RIGHTS_MAX of them) and how many in all in *count - past RIGHTS_MAX
+ * too, so that sockets.rs says ETOOMANYREFS. 0, or EINVAL for control
+ * data that is not well formed: a header past the buffer's end or
+ * shorter than itself, or one that is not SOL_SOCKET's SCM_RIGHTS (no
+ * credentials: the kernel does not say who sent a message). Bytes after
+ * the last header too few for one are not looked at, as on Linux. */
+static int rights_of(const struct msghdr *message, int fds[RIGHTS_MAX], size_t *count)
+{
+    *count = 0;
+    if (message->msg_control == NULL)
+        return EFAULT;
+    const unsigned char *control = message->msg_control;
+    size_t at = 0;
+    while (message->msg_controllen - at >= sizeof(struct cmsghdr)) {
+        struct cmsghdr header;
+        memcpy(&header, control + at, sizeof header);
+        if (header.cmsg_len < CMSG_LEN(0) || header.cmsg_len > message->msg_controllen - at)
+            return EINVAL;
+        if (header.cmsg_level != SOL_SOCKET || header.cmsg_type != SCM_RIGHTS)
+            return EINVAL;
+        size_t here = (header.cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < here; i++, (*count)++)
+            if (*count < RIGHTS_MAX)
+                memcpy(&fds[*count], control + at + CMSG_LEN(0) + i * sizeof(int), sizeof(int));
+        size_t step = CMSG_ALIGN(header.cmsg_len);
+        if (step > message->msg_controllen - at)
+            break;
+        at += step;
+    }
+    return 0;
+}
+
 /* sendto with the bytes gathered from the iovecs: one datagram, or one
- * write to a stream. Control data cannot be carried (EOPNOTSUPP). */
+ * write to a stream. With control data - SCM_RIGHTS, on a
+ * SOCK_SEQPACKET pair's end - one record carrying the descriptors
+ * (sockets.rs's __taaj_sendmsg); control data on any other socket is
+ * EOPNOTSUPP, even when it is not well formed (sockets.rs decides which:
+ * `bad`, rights_of's errno, says only on a SOCK_SEQPACKET pair's end). */
 ssize_t sendmsg(int socket, const struct msghdr *message, int flags)
 {
-    if (message->msg_controllen != 0) {
-        errno = EOPNOTSUPP;
-        return -1;
-    }
     long total = message_length(message);
     if (total < 0 || message->msg_iovlen > IOV_MAX) {
         errno = EINVAL;
         return -1;
     }
-    if (message->msg_iovlen == 1)
-        return sendto(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
-                      message->msg_name, message->msg_namelen);
+    int fds[RIGHTS_MAX];
+    size_t fd_count = 0;
+    int rights = message->msg_controllen != 0;
+    int bad = rights ? rights_of(message, fds, &fd_count) : 0;
+    if (message->msg_iovlen <= 1) {
+        const void *bytes = message->msg_iovlen ? message->msg_iov[0].iov_base : "";
+        size_t count = message->msg_iovlen ? message->msg_iov[0].iov_len : 0;
+        if (rights)
+            return __taaj_sendmsg(socket, bytes, count, flags, message->msg_name, message->msg_namelen, fds, fd_count, bad);
+        return sendto(socket, bytes, count, flags, message->msg_name, message->msg_namelen);
+    }
     char *all = malloc(total ? (size_t)total : 1);
     if (all == NULL) {
         errno = ENOMEM;
@@ -342,14 +395,21 @@ ssize_t sendmsg(int socket, const struct msghdr *message, int flags)
             memcpy(all + at, message->msg_iov[i].iov_base, message->msg_iov[i].iov_len);
         at += message->msg_iov[i].iov_len;
     }
-    ssize_t sent = sendto(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen);
+    ssize_t sent = rights ? __taaj_sendmsg(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen, fds, fd_count, bad)
+                          : sendto(socket, all, (size_t)total, flags, message->msg_name, message->msg_namelen);
+    int error = errno;
     free(all);
+    errno = error;
     return sent;
 }
 
-/* recvfrom into one buffer, then spread over the iovecs in turn; never
- * any control data (msg_controllen 0). A datagram longer than the
- * iovecs is cut, and MSG_TRUNC said in msg_flags. */
+/* recvfrom into one buffer, then spread over the iovecs in turn. On a
+ * SOCK_SEQPACKET pair's end, one record and its descriptors, given as
+ * one SCM_RIGHTS message in the control buffer - as many as it holds
+ * (Linux's count: what follows a struct cmsghdr), the rest closed and
+ * MSG_CTRUNC said; msg_controllen then the bytes used, 0 for none. A
+ * record longer than the iovecs is cut, MSG_TRUNC. Flags: MSG_DONTWAIT,
+ * MSG_NOSIGNAL (nothing on a receive) and MSG_CMSG_CLOEXEC. */
 ssize_t recvmsg(int socket, struct msghdr *message, int flags)
 {
     long total = message_length(message);
@@ -357,28 +417,58 @@ ssize_t recvmsg(int socket, struct msghdr *message, int flags)
         errno = EINVAL;
         return -1;
     }
-    socklen_t *name_length = message->msg_name ? &message->msg_namelen : NULL;
-    message->msg_controllen = 0;
-    message->msg_flags = 0;
-    if (message->msg_iovlen == 1)
-        return recvfrom(socket, message->msg_iov[0].iov_base, message->msg_iov[0].iov_len, flags,
-                        message->msg_name, name_length);
-    char *all = malloc(total ? (size_t)total : 1);
-    if (all == NULL) {
-        errno = ENOMEM;
+    if (message->msg_control == NULL && message->msg_controllen != 0) {
+        errno = EFAULT;
         return -1;
     }
-    ssize_t got = recvfrom(socket, all, (size_t)total, flags, message->msg_name, name_length);
-    size_t at = 0;
-    for (size_t i = 0; got > 0 && i < message->msg_iovlen && at < (size_t)got; i++) {
-        size_t part = message->msg_iov[i].iov_len;
-        if (part > (size_t)got - at)
-            part = (size_t)got - at;
-        if (part)
-            memcpy(message->msg_iov[i].iov_base, all + at, part);
-        at += part;
+    size_t room = 0;
+    if (message->msg_controllen > sizeof(struct cmsghdr))
+        room = (message->msg_controllen - sizeof(struct cmsghdr)) / sizeof(int);
+    if (room > RIGHTS_MAX)
+        room = RIGHTS_MAX;
+    socklen_t *name_length = message->msg_name ? &message->msg_namelen : NULL;
+    int fds[RIGHTS_MAX];
+    size_t received = 0;
+    int said = 0;
+    ssize_t got;
+    char *all = NULL;
+    if (message->msg_iovlen <= 1) {
+        void *bytes = message->msg_iovlen ? message->msg_iov[0].iov_base : NULL;
+        size_t count = message->msg_iovlen ? message->msg_iov[0].iov_len : 0;
+        got = __taaj_recvmsg(socket, bytes, count, flags, message->msg_name, name_length, fds, room, &received, &said);
+    } else {
+        all = malloc(total ? (size_t)total : 1);
+        if (all == NULL) {
+            errno = ENOMEM;
+            return -1;
+        }
+        got = __taaj_recvmsg(socket, all, (size_t)total, flags, message->msg_name, name_length, fds, room, &received, &said);
+        size_t at = 0;
+        for (size_t i = 0; got > 0 && i < message->msg_iovlen && at < (size_t)got; i++) {
+            size_t part = message->msg_iov[i].iov_len;
+            if (part > (size_t)got - at)
+                part = (size_t)got - at;
+            if (part)
+                memcpy(message->msg_iov[i].iov_base, all + at, part);
+            at += part;
+        }
+        int error = errno;
+        free(all);
+        errno = error;
     }
-    free(all);
+    if (got < 0)
+        return got;
+    message->msg_flags = said;
+    if (received == 0) {
+        message->msg_controllen = 0;
+        return got;
+    }
+    struct cmsghdr header = {.cmsg_len = CMSG_LEN(received * sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+    unsigned char *control = message->msg_control;
+    memcpy(control, &header, sizeof header);
+    memcpy(control + CMSG_LEN(0), fds, received * sizeof(int));
+    size_t used = CMSG_SPACE(received * sizeof(int));
+    message->msg_controllen = used < message->msg_controllen ? used : message->msg_controllen;
     return got;
 }
 
@@ -520,6 +610,24 @@ int putenv(char *entry)
 
 /* ---- fnmatch -------------------------------------------------------- */
 
+/* Whether c is in the class named by the `length` bytes at name
+ * ("alpha" of "[:alpha:]"); -1 for a name POSIX does not give. */
+static int in_class(const char *name, size_t length, char c)
+{
+    static const struct {
+        const char *name;
+        int (*test)(int);
+    } classes[] = {
+        {"alnum", isalnum}, {"alpha", isalpha}, {"blank", isblank}, {"cntrl", iscntrl},
+        {"digit", isdigit}, {"graph", isgraph}, {"lower", islower}, {"print", isprint},
+        {"punct", ispunct}, {"space", isspace}, {"upper", isupper}, {"xdigit", isxdigit},
+    };
+    for (size_t n = 0; n < sizeof classes / sizeof classes[0]; n++)
+        if (strlen(classes[n].name) == length && memcmp(classes[n].name, name, length) == 0)
+            return classes[n].test((unsigned char)c) != 0;
+    return -1;
+}
+
 /* Whether c is in the bracket expression at *pattern (just past '['),
  * and where it ends: *pattern is left past its ']'. -1 if it does not
  * end - then '[' is taken as itself. */
@@ -534,6 +642,22 @@ static int bracket(const char **pattern, char c, int flags)
     while (*p != ']' || first) {
         if (*p == '\0')
             return -1;
+        /* A character class, "[:alpha:]" (libc-conf-1), as glibc reads
+         * one: "[:", letters, ":]". A name not among POSIX's twelve is
+         * a class of nothing; "[:" not so followed is no class, and its
+         * '[' a character like any other. */
+        if (p[0] == '[' && p[1] == ':') {
+            const char *name = p + 2, *end = name;
+            while (*end >= 'a' && *end <= 'z')
+                end++;
+            if (end[0] == ':' && end[1] == ']') {
+                if (in_class(name, (size_t)(end - name), c) > 0)
+                    found = 1;
+                p = end + 2;
+                first = 0;
+                continue;
+            }
+        }
         char low = *p++;
         if (low == '\\' && !(flags & FNM_NOESCAPE) && *p != '\0')
             low = *p++;
@@ -615,8 +739,9 @@ static int match(const char *pattern, const char *string, const char *start, int
 }
 
 /* Whether string matches the shell wildcard pattern: 0, or FNM_NOMATCH.
- * FNM_PATHNAME, FNM_PERIOD and FNM_NOESCAPE as POSIX says; no
- * character classes ("[[:digit:]]"). */
+ * FNM_PATHNAME, FNM_PERIOD and FNM_NOESCAPE as POSIX says; character
+ * classes ("[[:digit:]]") but not collating symbols or equivalence
+ * classes ("[[.a.]]", "[[=a=]]": only the C locale's characters here). */
 int fnmatch(const char *pattern, const char *string, int flags)
 {
     return match(pattern, string, string, flags);
@@ -988,4 +1113,51 @@ int mkfifo(const char *path, mode_t mode)
         return -1;
     errno = ENOSYS;
     return -1;
+}
+
+/* mkfifoat (libc-conf-1): mkfifo, the path from the directory `dirfd`
+ * is open on - the same answers, asked with fstatat. It and mknod are
+ * weak, as posix.c's functions: a program's own wins. */
+__attribute__((__weak__)) int mkfifoat(int dirfd, const char *path, mode_t mode)
+{
+    if (dirfd == AT_FDCWD || (path != NULL && path[0] == '/'))
+        return mkfifo(path, mode);
+    if (path == NULL || *path == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    struct stat status;
+    if (fstatat(dirfd, path, &status, AT_SYMLINK_NOFOLLOW) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT)
+        return -1;
+    char parent[PATH_MAX];
+    size_t length = strlen(path);
+    if (length >= sizeof parent) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(parent, path, length + 1);
+    if (fstatat(dirfd, dirname(parent), &status, 0) != 0)
+        return -1;
+    errno = ENOSYS;
+    return -1;
+}
+
+/* mknod: POSIX's one portable use, a FIFO (mkfifo's answer); the other
+ * kinds - devices, and files made this way - need a privilege no
+ * program has here: EPERM. */
+__attribute__((__weak__)) int mknodat(int dirfd, const char *path, mode_t mode, dev_t device)
+{
+    if ((mode & S_IFMT) == S_IFIFO && device == 0)
+        return mkfifoat(dirfd, path, mode & ~(mode_t)S_IFMT);
+    errno = EPERM;
+    return -1;
+}
+
+__attribute__((__weak__)) int mknod(const char *path, mode_t mode, dev_t device)
+{
+    return mknodat(AT_FDCWD, path, mode, device);
 }

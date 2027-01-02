@@ -80,6 +80,24 @@ extern int daylight;
  * seconds. The string is the library's, overwritten by the next call. */
 char *asctime(const struct tm *t);
 char *ctime(const time_t *when);
+/* The same into `text`, at least 26 bytes (POSIX); NULL with EOVERFLOW
+ * if the year needs more (libc/c/posix.c). */
+char *asctime_r(const struct tm *t, char *text);
+char *ctime_r(const time_t *when, char *text);
+
+/* strftime in a given locale (POSIX 2008): both of TheTaaJ's locales
+ * write dates alike (locale.h; libc/c/locale_l.c). */
+#include <bits/locale_t.h>
+size_t strftime_l(char *to, size_t size, const char *format, const struct tm *t, locale_t locale);
+
+/* getdate (XSI): a date a user wrote, read by the templates in the file
+ * DATEMSK names; NULL and getdate_err (1-8) when it cannot. Static
+ * storage, overwritten by the next call. libc/c/getdate.c says how the
+ * missing fields are filled in. */
+#if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) /* old getdate.y's have another getdate */
+extern int getdate_err;
+struct tm *getdate(const char *text);
+#endif
 
 /* The processor time the program has used, all its threads together,
  * in units of CLOCKS_PER_SEC a second: CLOCK_PROCESS_CPUTIME_ID's time.
@@ -104,7 +122,11 @@ struct timespec {
  * started; or CLOCK_PROCESS_CPUTIME_ID, the CPU time this program has
  * used, all its threads together. None is ever set back. 0, or -1 with
  * errno EINVAL for another clock. (system.rs) */
+#ifndef __TAAJ_CLOCKID_T /* sys/types.h has them too */
+#define __TAAJ_CLOCKID_T
 typedef int clockid_t;
+typedef void *timer_t;
+#endif
 #define CLOCK_REALTIME  0
 #define CLOCK_MONOTONIC 1
 #define CLOCK_PROCESS_CPUTIME_ID 2
@@ -113,6 +135,20 @@ int clock_gettime(clockid_t clock, struct timespec *t);
  * for each of the three (each is counted from the CPU's counter in
  * nanoseconds). `t` may be null. 0, or -1 with EINVAL. (system.rs) */
 int clock_getres(clockid_t clock, struct timespec *t);
+/* clock_settime: setting the time of day is the system handle's (K156:
+ * init's, and the network time service's, with its own call), which
+ * programs are not given - so EPERM for CLOCK_REALTIME, and EINVAL for
+ * the clocks nobody sets (CLOCK_MONOTONIC, CPU time), a bad clock or a
+ * bad time. (libc/c/posix.c) */
+int clock_settime(clockid_t clock, const struct timespec *t);
+/* clock_getcpuclockid(pid, &clock): the clock of a process's CPU time -
+ * this program's (pid 0 or its own), CLOCK_PROCESS_CPUTIME_ID; another
+ * program's is not readable this way (EPERM). (libc/c/posix.c) */
+#ifndef __TAAJ_PID_T
+#define __TAAJ_PID_T
+typedef int pid_t;
+#endif
+int clock_getcpuclockid(pid_t pid, clockid_t *clock);
 
 /* timespec_get(t, TIME_UTC): C11's way to the same time as
  * CLOCK_REALTIME. Returns TIME_UTC, or 0 for another base. */
@@ -137,7 +173,6 @@ int clock_nanosleep(clockid_t clock, int flags, const struct timespec *wanted, s
  * SIGEV_THREAD calls the function on libc's one timer thread, one call
  * at a time; SIGEV_NONE does nothing (timer_gettime counts down).
  * timer_getoverrun: the intervals missed at the last ring. */
-typedef void *timer_t;
 struct sigevent;
 struct itimerspec {
     struct timespec it_interval; /* then every this long; 0: once */

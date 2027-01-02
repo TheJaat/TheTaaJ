@@ -31,7 +31,7 @@ use alloc::sync::Arc;
 use core::ffi::{c_char, c_int};
 
 use crate::descriptors::{fail, reason, text, with};
-use crate::errno::EACCES;
+use crate::errno::{EACCES, EFAULT, EIO, ERANGE};
 use taaj::files::{open, Files};
 
 /// `taaj_mount`'s flag: the directory is mounted to read only. Every
@@ -99,4 +99,56 @@ pub unsafe extern "C" fn taaj_unmount(at: *const c_char) -> c_int {
 fn replace(files: Files) -> c_int {
     with(|state| state.files = Some(Some(Arc::new(files))));
     0
+}
+
+/// Copies `entries`, each followed by a zero byte, into `buffer` (room
+/// for `size` bytes): how many bytes that took; or -1 with ERANGE when
+/// they do not all fit (those that did are in the buffer, but the
+/// answer is -1: no caller takes a part for the whole), EFAULT for a
+/// null buffer with entries to copy. No entry holds a zero byte: a
+/// service's name never does (the registry refuses one).
+///
+/// # Safety
+/// `buffer` null or valid for writing `size` bytes.
+unsafe fn copy_entries<'a>(entries: impl Iterator<Item = &'a [u8]>, buffer: *mut c_char, size: usize) -> isize {
+    let mut at = 0usize;
+    for entry in entries {
+        let end = match at.checked_add(entry.len() + 1) {
+            Some(end) if end <= size => end,
+            _ => return fail::<isize>(ERANGE),
+        };
+        if buffer.is_null() {
+            return fail::<isize>(EFAULT);
+        }
+        // SAFETY: at..end is inside the caller's `size` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(entry.as_ptr(), buffer.add(at).cast::<u8>(), entry.len());
+            buffer.add(end - 1).write(0);
+        }
+        at = end;
+    }
+    at as isize
+}
+
+/// `taaj_names_held(buffer, size)` (taaj.h, box-allowlist-1): the names in
+/// this program's registry - the services it was given - each ending in
+/// a zero byte, in the registry's order. Returns the bytes written: 0
+/// for a program given no registry at all; -1 and errno EIO if the
+/// registry does not answer its list, ERANGE if `size` is too small
+/// (4096 bytes hold any registry's: names are short, and few).
+/// For a program that must check it holds no more than it should (a
+/// boxed Web process, say): every failure is
+/// an answer it can refuse to run on.
+///
+/// # Safety
+/// `buffer` null or valid for writing `size` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn taaj_names_held(buffer: *mut c_char, size: usize) -> isize {
+    let Some(services) = taaj::services() else { return 0 };
+    let names = match services.list() {
+        Ok(names) => names,
+        Err(_) => return fail::<isize>(EIO),
+    };
+    // SAFETY: the caller's promise.
+    unsafe { copy_entries(names.iter().map(|name| name.as_bytes()), buffer, size) }
 }

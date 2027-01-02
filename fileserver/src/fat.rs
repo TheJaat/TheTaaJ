@@ -357,6 +357,19 @@ mod tests {
         }
     }
 
+    /// FAT keeps no times the service writes (libc-conf-1): a time given
+    /// is NotSupported, never a quiet yes; none given is yes.
+    #[test]
+    fn times_given_are_not_supported() {
+        for mut s in all() {
+            s.write("t", 0, b"x").unwrap();
+            assert_eq!(s.set_times("t", Some(1), None), Err(Status::NotSupported));
+            assert_eq!(s.set_times("t", None, Some(1)), Err(Status::NotSupported));
+            assert_eq!(s.set_times("t", None, None), Ok(()));
+            assert_eq!(s.set_times("missing", Some(1), None), Err(Status::NotFound));
+        }
+    }
+
     #[test]
     fn stamps_only_grow() {
         let mut s = fresh(FatKind::Fat16, 40_000);

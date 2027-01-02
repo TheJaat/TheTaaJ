@@ -13,7 +13,14 @@
  * of a file one may read is instead a sealed memory object mapped
  * copy-on-write (K201, map_private below), and a shared mapping of a file
  * on the system disk the file service's one object of the file, mapped
- * by every program that maps it so (j79-shared-1, map_shared below). */
+ * by every program that maps it so (j79-shared-1, map_shared below).
+ * taaj_mmap_aligned is anonymous memory on a boundary the caller
+ * chooses, and taaj_freeze pages made read-only or out of reach for
+ * good (webkit-1): MEMORY_RESERVE's alignment and MEMORY_PROTECT's
+ * FROZEN. A mapping with a frozen page is never unmapped, nor is a
+ * frozen page given back or given more access: munmap, madvise's
+ * MADV_DONTNEED and mprotect fail there (EACCES), and the mapping stays
+ * in the list below, as the kernel keeps it. */
 
 #include <errno.h>
 #include <pthread.h>
@@ -28,6 +35,8 @@
 #define PAGE ((size_t)getpagesize())
 
 void *__taaj_reserve(size_t size);
+void *__taaj_reserve_aligned(size_t size, size_t align);
+int __taaj_freeze(void *start, size_t length, int readable);
 int __taaj_unmap(void *start);
 int __taaj_protect(void *start, size_t length, int access);
 int __taaj_protect_code(void *start, size_t length);
@@ -693,8 +702,13 @@ int munmap(void *address, size_t length)
             write_back(&mappings[i], start, mappings[i].length);
             /* Unmapped before its hold closes: the service writes a
              * shared object's pages to the file when that closes - every
-             * write through this mapping is in them by then. */
-            __taaj_unmap(mappings[i].base != NULL ? mappings[i].base : address);
+             * write through this mapping is in them by then. A mapping
+             * with a frozen page (webkit-1) the kernel keeps: so does
+             * the list, and munmap fails. */
+            if (__taaj_unmap(mappings[i].base != NULL ? mappings[i].base : address) != 0 && errno == EACCES) {
+                pthread_mutex_unlock(&lock);
+                return -1;
+            }
             if (mappings[i].fd >= 0)
                 close(mappings[i].fd);
             if (mappings[i].shared)
@@ -714,7 +728,12 @@ int munmap(void *address, size_t length)
              * is unmapped (sys/mman.h). */
             size_t part = rounded < (size_t)(end - from) ? rounded : (size_t)(end - from);
             write_back(&mappings[i], from, part);
-            __taaj_discard(from, part);
+            /* Frozen pages (webkit-1) keep their bytes and their access:
+             * the kernel refuses the whole part, and so does munmap. */
+            if (__taaj_discard(from, part) != 0 && errno == EACCES) {
+                pthread_mutex_unlock(&lock);
+                return -1;
+            }
             __taaj_protect(from, part, 0);
         }
         break;
@@ -723,6 +742,49 @@ int munmap(void *address, size_t length)
     /* Not a mapping's start: POSIX lets unmapping what is not mapped
      * succeed; but memory mmap never gave is not this one's to free. */
     return 0;
+}
+
+/* Anonymous private read-write memory whose start is a multiple of
+ * `alignment` (webkit-1, sys/mman.h): one reservation of the kernel,
+ * aligned there - no bigger mapping trimmed down. Remembered as mmap's
+ * anonymous memory is, so munmap, mprotect and madvise take it. */
+void *taaj_mmap_aligned(size_t length, size_t alignment)
+{
+    if (length == 0 || alignment < PAGE || (alignment & (alignment - 1)) != 0
+        || (unsigned long long)alignment > TAAJ_MMAP_ALIGN_MAX) {
+        errno = EINVAL;
+        return MAP_FAILED;
+    }
+    size_t rounded = (length + PAGE - 1) / PAGE * PAGE;
+    if (rounded < length) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    char *memory = __taaj_reserve_aligned(rounded, alignment);
+    if (memory == NULL) {
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    if (remember(memory, rounded, -1, 0, 0, 1) != 0) {
+        __taaj_unmap(memory);
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    return memory;
+}
+
+/* The pages of `address..address+length` read-only (PROT_READ) or out of
+ * reach (PROT_NONE) for good (webkit-1, sys/mman.h): MEMORY_PROTECT with
+ * FROZEN. Whole pages only - nothing rounded, so nothing beyond what was
+ * asked is frozen. */
+int taaj_freeze(void *address, size_t length, int protection)
+{
+    if ((protection != PROT_READ && protection != PROT_NONE) || length == 0 || (size_t)address % PAGE != 0
+        || length % PAGE != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return __taaj_freeze(address, length, protection == PROT_READ);
 }
 
 int mprotect(void *address, size_t length, int protection)

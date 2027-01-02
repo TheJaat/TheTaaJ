@@ -2836,6 +2836,31 @@ impl ReadWriteLock {
             let _ = taaj::futex_wait(&self.sequence, sequence, 0);
         }
     }
+
+    /// `take` (try_read or try_write) until it works, sleeping while
+    /// `busy` - but only until `deadline` (a CLOCK_REALTIME time):
+    /// ETIMEDOUT then (libc-conf-1, the timed locks). Taken at once if
+    /// it is free, whatever the deadline, as POSIX says; EINVAL for a
+    /// deadline's nanoseconds outside 0..999999999 when there is
+    /// waiting to do.
+    fn take_until(&self, take: impl Fn(&Self) -> bool, busy: impl Fn(u32) -> bool, deadline: &Timespec) -> c_int {
+        if take(self) {
+            return 0;
+        }
+        let Some(at) = ns_at_realtime(deadline) else { return EINVAL };
+        loop {
+            let sequence = self.sequence.load(Ordering::Acquire);
+            if take(self) {
+                return 0;
+            }
+            if busy(self.state.load(Ordering::Acquire))
+                && matches!(taaj::futex_wait_ns(&self.sequence, sequence, at), Err(taaj::Error::TimedOut))
+            {
+                // One last look: an unlock may have come with the deadline.
+                return if take(self) { 0 } else { ETIMEDOUT };
+            }
+        }
+    }
 }
 
 /// # Safety
@@ -2885,6 +2910,28 @@ pub unsafe extern "C" fn pthread_rwlock_wrlock(lock: *mut ReadWriteLock) -> c_in
         lock.wait_while(|state| state != 0);
     }
     0
+}
+
+/// `pthread_rwlock_timedrdlock(lock, deadline)`: pthread_rwlock_rdlock,
+/// waiting only until `deadline` (CLOCK_REALTIME's): ETIMEDOUT then.
+///
+/// # Safety
+/// `lock` must point to a lock from `PTHREAD_RWLOCK_INITIALIZER` or `pthread_rwlock_init`; `deadline` to a `timespec`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_rwlock_timedrdlock(lock: *mut ReadWriteLock, deadline: *const Timespec) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { (*lock).take_until(ReadWriteLock::try_read, |state| state == WRITER, &*deadline) }
+}
+
+/// `pthread_rwlock_timedwrlock(lock, deadline)`: pthread_rwlock_wrlock,
+/// waiting only until `deadline` (CLOCK_REALTIME's): ETIMEDOUT then.
+///
+/// # Safety
+/// As pthread_rwlock_timedrdlock.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_rwlock_timedwrlock(lock: *mut ReadWriteLock, deadline: *const Timespec) -> c_int {
+    // SAFETY: the caller's promise.
+    unsafe { (*lock).take_until(ReadWriteLock::try_write, |state| state != 0, &*deadline) }
 }
 
 /// # Safety
