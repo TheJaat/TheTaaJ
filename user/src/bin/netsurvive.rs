@@ -189,11 +189,20 @@ fn under_load(net: &Net, checks: &mut Checks) {
         for _ in 0..ASKS {
             let Ok(out) = net.tcp_connect(LOOPBACK, listener.port()) else { break };
             let mut message = [0u8; abi::net::DATAGRAM6_HEADER];
-            let mut handles = [0u64; 1];
-            let handed = matches!(taaj::receive_until(listener.channel(), &mut message, &mut handles, taaj::ticks() + WAIT), Ok((_, 1)));
-            if handed {
-                let _ = taaj::close(handles[0]);
-            }
+            // Two handles since net-fast-4 (mak-hand-1's merge): a
+            // ringed listener - as `tcp_listen` makes - is handed the
+            // stream's channel and its rings' memory at once; a buffer
+            // for one refused every handover ("0 of 128").
+            let mut handles = [0u64; 2];
+            let handed = match taaj::receive_until(listener.channel(), &mut message, &mut handles, taaj::ticks() + WAIT) {
+                Ok((_, count @ 1..=2)) => {
+                    for &handle in &handles[..count] {
+                        let _ = taaj::close(handle);
+                    }
+                    true
+                }
+                _ => false,
+            };
             drop(out);
             if !handed {
                 break;
