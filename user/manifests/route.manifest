@@ -1,3 +1,7 @@
 # route: changes the routing table (K209), which the network service
 # allows only on "net.admin" - given here as its "net".
 uses net from net.admin
+# And the files, to keep an interface's setting in /etc/network
+# (net-keep-1, `--keep`): writable only in an administrator's session,
+# where it may change the network at all.
+uses files

@@ -36,6 +36,14 @@ pub const OP_ROUTES: u8 = 19;
 pub const OP_ROUTE_ADD: u8 = 20;
 pub const OP_ROUTE_REMOVE: u8 = 21;
 pub const OP_GATEWAY_SET: u8 = 22;
+pub const OP_ADDRESS_SET: u8 = 32;
+pub const OP_ADDRESS_CONFIRM: u8 = 33;
+pub const OP_ADDRESSING: u8 = 34;
+pub const OP_FIREWALL_SET: u8 = 40;
+pub const OP_FIREWALL_GET: u8 = 41;
+pub const OP_FIREWALL_STATUS: u8 = 42;
+pub const OP_FIREWALL_FLOWS: u8 = 43;
+pub const OP_KEEP_READY: u8 = 44;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -964,6 +972,262 @@ impl GatewaySet {
     }
 }
 
+/// net.admin's (settings-net-1): interface `interface`'s IPv4 from now on - set by hand (`mode` 1: `address`/`prefix`, the router `gateway` and the name server `dns`, 0.0.0.0 for none; the prefix 1 to 30, checked as net::addressing::Manual::check does) or DHCP's again (`mode` 0, the rest ignored: DHCP asked). A set address is kept over the link's coming back and a Wi-Fi network's joining: DHCP is not asked for it. With `trial` 1 to TRIAL_MAX_SECONDS (300), what was there before is put back by the service itself when the trial ends unless AddressConfirm keeps it - so a setting that cuts the machine off its network comes undone whoever asked; 0: for good at once. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, a setting no machine can have, a trial too long), IN_USE (a trial is running on it). Not kept across a restart of the service or a boot.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressSet {
+    pub interface: u8,
+    pub mode: u8,
+    pub address: u32,
+    pub prefix: u8,
+    pub gateway: u32,
+    pub dns: u32,
+    pub trial: u16,
+}
+
+impl AddressSet {
+    pub const OP: u8 = 32;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.interface)?;
+        put_u8(out, &mut at, self.mode)?;
+        put_u32(out, &mut at, self.address)?;
+        put_u8(out, &mut at, self.prefix)?;
+        put_u32(out, &mut at, self.gateway)?;
+        put_u32(out, &mut at, self.dns)?;
+        put_u16(out, &mut at, self.trial)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let interface = get_u8(message, &mut at)?;
+        let mode = get_u8(message, &mut at)?;
+        let address = get_u32(message, &mut at)?;
+        let prefix = get_u8(message, &mut at)?;
+        let gateway = get_u32(message, &mut at)?;
+        let dns = get_u32(message, &mut at)?;
+        let trial = get_u16(message, &mut at)?;
+        (at == message.len()).then_some(AddressSet { interface, mode, address, prefix, gateway, dns, trial })
+    }
+}
+
+/// net.admin's (settings-net-1): the trial on interface `interface` kept (`keep` 1) or undone now (0). Undone, what was there is put back whole: a `route default` set on the interface while the trial ran goes with it. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, `keep` not 0 or 1), TIMED_OUT (no trial is running: it ran out and what was there before is back, or there never was one).
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressConfirm {
+    pub interface: u8,
+    pub keep: u8,
+}
+
+impl AddressConfirm {
+    pub const OP: u8 = 33;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.interface)?;
+        put_u8(out, &mut at, self.keep)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let interface = get_u8(message, &mut at)?;
+        let keep = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(AddressConfirm { interface, keep })
+    }
+}
+
+/// How each interface has its address (settings-net-1): answered AddressingDescribed.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Addressing;
+
+impl Addressing {
+    pub const OP: u8 = 34;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(Addressing)
+    }
+}
+
+/// The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallSet<'a> {
+    pub policy: u8,
+    pub rules: &'a [u8],
+}
+
+impl<'a> FirewallSet<'a> {
+    pub const OP: u8 = 40;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.policy)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let policy = get_u8(message, &mut at)?;
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallSet { policy, rules })
+    }
+}
+
+/// The firewall's rules in force: answered FirewallRules.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallGet;
+
+impl FirewallGet {
+    pub const OP: u8 = 41;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(FirewallGet)
+    }
+}
+
+/// The firewall's counts: answered FirewallCounts.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallStatus;
+
+impl FirewallStatus {
+    pub const OP: u8 = 42;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(FirewallStatus)
+    }
+}
+
+/// net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED.
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallFlows {
+    pub from: u32,
+}
+
+impl FirewallFlows {
+    pub const OP: u8 = 43;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u32(out, &mut at, self.from)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let from = get_u32(message, &mut at)?;
+        (at == message.len()).then_some(FirewallFlows { from })
+    }
+}
+
+/// Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design/net-keep.md), has been read: net.admin's; a program keeping an interface's setting asks first. Answered Status: OK; TIMED_OUT while it has not been read (the service tries once more, briefly); UNREACHABLE once it was given up on (read again only when the network service starts again); NOT_ALLOWED on "net".
+///
+/// Its handles, in order: answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepReady;
+
+impl KeepReady {
+    pub const OP: u8 = 44;
+    pub const HANDLES: usize = 1;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(KeepReady)
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -1319,6 +1583,33 @@ impl<'a> InterfacesDescribed<'a> {
     }
 }
 
+/// What Addressing is answered: OK, then abi::net::Addressing::SIZE (16) bytes each, in Interfaces' order - the mode (0 DHCP, 1 by hand), the card (0 one found at start, 1 a USB adapter, 2 the Wi-Fi station), the seconds left of a trial (u16, 0 none), the name server (4: set by hand, or the lease's), and the last lease's server (4) and length in seconds (u32) - the lease's two all zeros when set by hand or none was had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddressingDescribed<'a> {
+    pub status: u8,
+    pub interfaces: &'a [u8],
+}
+
+impl<'a> AddressingDescribed<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.interfaces)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let interfaces = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(AddressingDescribed { status, interfaces })
+    }
+}
+
 /// What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoutesDescribed<'a> {
@@ -1507,6 +1798,96 @@ impl<'a> Rules<'a> {
         let status = get_u8(message, &mut at)?;
         let rules = get_bytes(message, &mut at)?;
         (at == message.len()).then_some(Rules { status, rules })
+    }
+}
+
+/// What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallRules<'a> {
+    pub status: u8,
+    pub policy: u8,
+    pub count: u8,
+    pub rules: &'a [u8],
+}
+
+impl<'a> FirewallRules<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u8(out, &mut at, self.policy)?;
+        put_u8(out, &mut at, self.count)?;
+        put_bytes(out, &mut at, self.rules)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let policy = get_u8(message, &mut at)?;
+        let count = get_u8(message, &mut at)?;
+        let rules = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallRules { status, policy, count, rules })
+    }
+}
+
+/// What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallCounts<'a> {
+    pub status: u8,
+    pub counts: &'a [u8],
+}
+
+impl<'a> FirewallCounts<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_bytes(out, &mut at, self.counts)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let counts = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallCounts { status, counts })
+    }
+}
+
+/// What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirewallFlowList<'a> {
+    pub status: u8,
+    pub next: u32,
+    pub flows: &'a [u8],
+}
+
+impl<'a> FirewallFlowList<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.status)?;
+        put_u32(out, &mut at, self.next)?;
+        put_bytes(out, &mut at, self.flows)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let status = get_u8(message, &mut at)?;
+        let next = get_u32(message, &mut at)?;
+        let flows = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(FirewallFlowList { status, next, flows })
     }
 }
 
@@ -1961,6 +2342,14 @@ pub enum Request<'a> {
     RouteAdd(RouteAdd),
     RouteRemove(RouteRemove),
     GatewaySet(GatewaySet),
+    AddressSet(AddressSet),
+    AddressConfirm(AddressConfirm),
+    Addressing(Addressing),
+    FirewallSet(FirewallSet<'a>),
+    FirewallGet(FirewallGet),
+    FirewallStatus(FirewallStatus),
+    FirewallFlows(FirewallFlows),
+    KeepReady(KeepReady),
 }
 
 impl<'a> Request<'a> {
@@ -1996,6 +2385,14 @@ impl<'a> Request<'a> {
             RouteAdd::OP => RouteAdd::decode(message).map(Request::RouteAdd),
             RouteRemove::OP => RouteRemove::decode(message).map(Request::RouteRemove),
             GatewaySet::OP => GatewaySet::decode(message).map(Request::GatewaySet),
+            AddressSet::OP => AddressSet::decode(message).map(Request::AddressSet),
+            AddressConfirm::OP => AddressConfirm::decode(message).map(Request::AddressConfirm),
+            Addressing::OP => Addressing::decode(message).map(Request::Addressing),
+            FirewallSet::OP => FirewallSet::decode(message).map(Request::FirewallSet),
+            FirewallGet::OP => FirewallGet::decode(message).map(Request::FirewallGet),
+            FirewallStatus::OP => FirewallStatus::decode(message).map(Request::FirewallStatus),
+            FirewallFlows::OP => FirewallFlows::decode(message).map(Request::FirewallFlows),
+            KeepReady::OP => KeepReady::decode(message).map(Request::KeepReady),
             _ => None,
         }
     }
@@ -2151,6 +2548,45 @@ mod written_tests {
         assert_eq!(GatewaySet::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::GatewaySet(sent)));
         assert_eq!(GatewaySet::decode(&out[..n + 1]), None);
+        let sent = AddressSet { interface: 7, mode: 7, address: 0x1234_5678, prefix: 7, gateway: 0x1234_5678, dns: 0x1234_5678, trial: 0x1234 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AddressSet(sent)));
+        assert_eq!(AddressSet::decode(&out[..n + 1]), None);
+        let sent = AddressConfirm { interface: 7, keep: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressConfirm::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::AddressConfirm(sent)));
+        assert_eq!(AddressConfirm::decode(&out[..n + 1]), None);
+        let sent = Addressing;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Addressing::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Addressing(sent)));
+        assert_eq!(Addressing::decode(&out[..n + 1]), None);
+        let sent = FirewallSet { policy: 7, rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallSet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallSet(sent)));
+        let sent = FirewallGet;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallGet::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallGet(sent)));
+        assert_eq!(FirewallGet::decode(&out[..n + 1]), None);
+        let sent = FirewallStatus;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallStatus::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallStatus(sent)));
+        assert_eq!(FirewallStatus::decode(&out[..n + 1]), None);
+        let sent = FirewallFlows { from: 0x1234_5678 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallFlows::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::FirewallFlows(sent)));
+        assert_eq!(FirewallFlows::decode(&out[..n + 1]), None);
+        let sent = KeepReady;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(KeepReady::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::KeepReady(sent)));
+        assert_eq!(KeepReady::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -2187,6 +2623,9 @@ mod written_tests {
         let sent = InterfacesDescribed { status: 7, interfaces: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(InterfacesDescribed::decode(&out[..n]), Some(sent));
+        let sent = AddressingDescribed { status: 7, interfaces: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(AddressingDescribed::decode(&out[..n]), Some(sent));
         let sent = RoutesDescribed { status: 7, routes: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(RoutesDescribed::decode(&out[..n]), Some(sent));
@@ -2208,6 +2647,15 @@ mod written_tests {
         let sent = Rules { status: 7, rules: b"x" };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Rules::decode(&out[..n]), Some(sent));
+        let sent = FirewallRules { status: 7, policy: 7, count: 7, rules: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallRules::decode(&out[..n]), Some(sent));
+        let sent = FirewallCounts { status: 7, counts: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallCounts::decode(&out[..n]), Some(sent));
+        let sent = FirewallFlowList { status: 7, next: 0x1234_5678, flows: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(FirewallFlowList::decode(&out[..n]), Some(sent));
         let sent = Time { status: 7, now: 0x1234_5678_9abc_def0, moved: -3, stratum: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Time::decode(&out[..n]), Some(sent));

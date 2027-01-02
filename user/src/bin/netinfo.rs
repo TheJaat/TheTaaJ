@@ -1,6 +1,7 @@
 //! netinfo: who this machine is on its network, and what its network
-//! service has counted - a program on the disk. Then each interface and
-//! the routing table (K209).
+//! service has counted - a program on the disk. Then each interface, how
+//! each came by its IPv4 (settings-net-1: `ipv4` lines) and the routing
+//! table (K209).
 //!
 //!   netinfo                 all of it
 //!   netinfo route ...       a route changed (common/routes.rs): refused,
@@ -107,7 +108,12 @@ fn main() -> i64 {
             println!("dns6     {}", Ipv6(six.dns));
         }
     }
-    if let Err(why) = routes::show_interfaces(&net).and_then(|()| routes::show_routes(&net)) {
+    // How each came by its address (settings-net-1): a service before
+    // ADDRESSING answers BAD_REQUEST, and nothing is said.
+    if let Err(why) = routes::show_interfaces(&net).and_then(|()| {
+        let _ = routes::show_addressing(&net);
+        routes::show_routes(&net)
+    }) {
         eprintln!("netinfo: {why}");
         return 1;
     }

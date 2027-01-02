@@ -1117,3 +1117,15 @@ display 1 Shape 37 corners:u8 shadow:u8
 window 1 Accent reply kind:u8 red:u8 green:u8 blue:u8
 display 1 Themes 39 cursor:u8 size:u8 icons:u8
 window 1 ReduceMotion reply kind:u8 on:u8
+net 1 AddressSet 32 interface:u8 mode:u8 address:u32 prefix:u8 gateway:u32 dns:u32 trial:u16 &answer
+net 1 AddressConfirm 33 interface:u8 keep:u8 &answer
+net 1 Addressing 34 &answer
+net 1 AddressingDescribed reply status:u8 interfaces:bytes
+net 1 FirewallSet 40 policy:u8 rules:bytes &answer
+net 1 FirewallGet 41 &answer
+net 1 FirewallStatus 42 &answer
+net 1 FirewallFlows 43 from:u32 &answer
+net 1 FirewallRules reply status:u8 policy:u8 count:u8 rules:bytes
+net 1 FirewallCounts reply status:u8 counts:bytes
+net 1 FirewallFlowList reply status:u8 next:u32 flows:bytes
+net 1 KeepReady 44 &answer

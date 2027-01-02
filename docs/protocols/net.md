@@ -337,6 +337,98 @@ net.admin's (K209): interface `interface`'s router from now on, the default by w
 
 Handles, in order: answer.
 
+## AddressSet (request 32)
+
+net.admin's (settings-net-1): interface `interface`'s IPv4 from now on - set by hand (`mode` 1: `address`/`prefix`, the router `gateway` and the name server `dns`, 0.0.0.0 for none; the prefix 1 to 30, checked as net::addressing::Manual::check does) or DHCP's again (`mode` 0, the rest ignored: DHCP asked). A set address is kept over the link's coming back and a Wi-Fi network's joining: DHCP is not asked for it. With `trial` 1 to TRIAL_MAX_SECONDS (300), what was there before is put back by the service itself when the trial ends unless AddressConfirm keeps it - so a setting that cuts the machine off its network comes undone whoever asked; 0: for good at once. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, a setting no machine can have, a trial too long), IN_USE (a trial is running on it). Not kept across a restart of the service or a boot.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 32 |
+| 1 | interface | u8 |
+| 2 | mode | u8 |
+| 3 | address | u32 |
+| 7 | prefix | u8 |
+| 8 | gateway | u32 |
+| 12 | dns | u32 |
+| 16 | trial | u16 |
+
+Handles, in order: answer.
+
+## AddressConfirm (request 33)
+
+net.admin's (settings-net-1): the trial on interface `interface` kept (`keep` 1) or undone now (0). Undone, what was there is put back whole: a `route default` set on the interface while the trial ran goes with it. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, `keep` not 0 or 1), TIMED_OUT (no trial is running: it ran out and what was there before is back, or there never was one).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 33 |
+| 1 | interface | u8 |
+| 2 | keep | u8 |
+
+Handles, in order: answer.
+
+## Addressing (request 34)
+
+How each interface has its address (settings-net-1): answered AddressingDescribed.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 34 |
+
+Handles, in order: answer.
+
+## FirewallSet (request 40)
+
+The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 40 |
+| 1 | policy | u8 |
+| 2 | rules | bytes |
+
+Handles, in order: answer.
+
+## FirewallGet (request 41)
+
+The firewall's rules in force: answered FirewallRules.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 41 |
+
+Handles, in order: answer.
+
+## FirewallStatus (request 42)
+
+The firewall's counts: answered FirewallCounts.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 42 |
+
+Handles, in order: answer.
+
+## FirewallFlows (request 43)
+
+net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 43 |
+| 1 | from | u32 |
+
+Handles, in order: answer.
+
+## KeepReady (request 44)
+
+Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design/net-keep.md), has been read: net.admin's; a program keeping an interface's setting asks first. Answered Status: OK; TIMED_OUT while it has not been read (the service tries once more, briefly); UNREACHABLE once it was given up on (read again only when the network service starts again); NOT_ALLOWED on "net".
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 44 |
+
+Handles, in order: answer.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
@@ -458,6 +550,15 @@ What Interfaces is answered: OK, then abi::net::Interface::SIZE (34) bytes each 
 | 0 | status | u8 |
 | 1 | interfaces | bytes |
 
+## AddressingDescribed (a reply)
+
+What Addressing is answered: OK, then abi::net::Addressing::SIZE (16) bytes each, in Interfaces' order - the mode (0 DHCP, 1 by hand), the card (0 one found at start, 1 a USB adapter, 2 the Wi-Fi station), the seconds left of a trial (u16, 0 none), the name server (4: set by hand, or the lease's), and the last lease's server (4) and length in seconds (u32) - the lease's two all zeros when set by hand or none was had.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | interfaces | bytes |
+
 ## RoutesDescribed (a reply)
 
 What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease).
@@ -522,6 +623,36 @@ What FilterGet is answered: OK and the rules, 8 bytes each as in FilterSet.
 |---|---|---|
 | 0 | status | u8 |
 | 1 | rules | bytes |
+
+## FirewallRules (a reply)
+
+What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | policy | u8 |
+| 2 | count | u8 |
+| 3 | rules | bytes |
+
+## FirewallCounts (a reply)
+
+What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | counts | bytes |
+
+## FirewallFlowList (a reply)
+
+What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | status | u8 |
+| 1 | next | u32 |
+| 5 | flows | bytes |
 
 ## Time (a reply)
 

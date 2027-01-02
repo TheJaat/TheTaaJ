@@ -40,7 +40,11 @@ use crate::{println, Handle};
 ///   installers; a user with it could hide another disk from /mnt.
 /// - `drivers.admin` (ddk-1): stops and starts the packaged drivers, and
 ///   makes their devices lie - the harness's, an administrator's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin"];
+/// - `net.admin` and `wlan` (settings-net-1): the network's addresses,
+///   routes and filter; which Wi-Fi network the machine joins. Settings'
+///   Network page is read-only without them (K108: users see the system
+///   read-only); listed here so the assertions keep it so.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin", "net.admin", "wlan"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

@@ -6,8 +6,19 @@
 //!   route del NETWORK/PREFIX
 //!   route default ADDRESS|none|dhcp [on N]  interface N's router: one set
 //!                                           is kept over each lease's
+//!   route address N ADDRESS/PREFIX [via ROUTER] [dns SERVER] [trial S]
+//!   route address N dhcp [trial S]          interface N's IPv4 by hand,
+//!   route address N keep|undo               or DHCP's again; a trial put
+//!                                           back unless kept in time
+//!                                           (settings-net-1)
+//!   route address N save                    interface N's setting kept
+//!                                           across a boot (net-keep-1)
+//!   ... --keep                              a change made for good, and
+//!                                           kept (common/routes.rs says
+//!                                           which)
 //!
-//! Its manifest gives it "net.admin" as its "net".
+//! Its manifest gives it "net.admin" as its "net", and the files (to
+//! write /etc/network).
 
 #![no_std]
 #![no_main]
@@ -33,7 +44,10 @@ fn main() -> i64 {
     let arguments = taaj::arguments();
     let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
     if words.is_empty() {
-        return match routes::show_interfaces(&net).and_then(|()| routes::show_routes(&net)) {
+        return match routes::show_interfaces(&net).and_then(|()| {
+            let _ = routes::show_addressing(&net);
+            routes::show_routes(&net)
+        }) {
             Ok(()) => 0,
             Err(why) => {
                 eprintln!("route: {why}");

@@ -6,7 +6,7 @@
 //! DHCP transaction and the client's hardware address are written into
 //! it, so the fuzzer gets past the "not ours" checks into the parsing.
 #![no_main]
-use net::Ip;
+use net::{Ip, Ipv4};
 use net::{dhcp, dns, hosts, ntp};
 
 const ID: u16 = 0x1234;
@@ -37,6 +37,57 @@ fn dhcp_reply(data: &[u8]) {
     }
     let _ = dhcp::parse(&reply, MAC, XID);
     let _ = dhcp::parse(data, MAC, XID);
+    dhcp_client(&reply);
+}
+
+/// The client's state machine (dhcp-renew-1) handed the reply in each
+/// state that takes one - its xid written in, so it is read - then its
+/// clock run: whatever a server says, no panic, and a deadline.
+fn dhcp_client(reply: &[u8]) {
+    let lease = dhcp::Lease {
+        address: Ipv4([10, 0, 2, 15]),
+        prefix: 24,
+        router: None,
+        dns: None,
+        ntp: None,
+        server: Ipv4([10, 0, 2, 2]),
+        seconds: 30,
+        renew: None,
+        rebind: None,
+    };
+    let mut out = [0u8; dhcp::MESSAGE_MAX];
+    let mut selecting = dhcp::Client::new(MAC, 1);
+    let _ = selecting.poll(0, &mut out);
+    // REQUESTING: a well-formed OFFER first.
+    let mut requesting = selecting.clone();
+    let mut offer = [0u8; 250];
+    offer[0] = 2;
+    offer[4..8].copy_from_slice(&requesting.xid().to_be_bytes());
+    offer[16..20].copy_from_slice(&[10, 0, 2, 15]);
+    offer[28..34].copy_from_slice(&MAC);
+    offer[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    offer[240..250].copy_from_slice(&[53, 1, 2, 54, 4, 10, 0, 2, 2, 255]);
+    let _ = requesting.received(&offer, 0);
+    let _ = requesting.poll(0, &mut out);
+    let mut renewing = dhcp::Client::bound(MAC, 2, lease, 0);
+    let _ = renewing.poll(15_000, &mut out);
+    let mut rebinding = dhcp::Client::bound(MAC, 3, lease, 0);
+    let _ = rebinding.poll(27_000, &mut out);
+    let mut rebooting = dhcp::Client::bound(MAC, 4, lease, 0);
+    rebooting.link_up(1_000);
+    let _ = rebooting.poll(1_000, &mut out);
+    for (mut client, now) in [(selecting, 100), (requesting, 100), (renewing, 15_100), (rebinding, 27_100), (rebooting, 1_100)] {
+        let mut mine = reply.to_vec();
+        if mine.len() >= 8 {
+            mine[4..8].copy_from_slice(&client.xid().to_be_bytes());
+        }
+        let _ = client.received(&mine, now);
+        let _ = client.poll(now, &mut out);
+        let deadline = client.deadline();
+        if deadline != u64::MAX {
+            let _ = client.poll(deadline, &mut out);
+        }
+    }
 }
 
 fn ntp_reply(data: &[u8]) {

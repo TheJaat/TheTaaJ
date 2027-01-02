@@ -5975,6 +5975,33 @@ wifi64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/wifi-test.sh $(ISO64_DIR) $(WIFI64_LOG).disk $(WIFI64_LOG)
 	@echo "wifi64-test passed"
 
+# The Settings app's Network page (settings-net-1), from the keyboard,
+# on a wired card and the simulated Wi-Fi radio (`wifisim`): the
+# interfaces as netinfo shows them; an address set by hand on trial, put
+# back by the network service when not kept, then kept; a scan, a join
+# with the passphrase typed in the page, kept and forgotten; the
+# firewall's rules; netinfo refused a change (only "net"), route's
+# `address 0 dhcp` (kernel64/scripts/settings-net-test.sh).
+SETTINGSNET64_LOG = $(BUILD_DIR)/settingsnet64.log
+.PHONY: settingsnet64-test
+settingsnet64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(SETTINGSNET64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/settings-net-test.sh $(ISO64_DIR) $(SETTINGSNET64_LOG).disk $(SETTINGSNET64_LOG)
+	@echo "settingsnet64-test passed"
+
+# Interfaces kept across a boot (net-keep-1, docs/design/net-keep.md):
+# `route ... --keep` writes /etc/network; five boots on one disk - kept
+# by hand, back after the network service's restart and after a boot
+# (pinged, a name resolved, DHCP never asked), the file damaged (DHCP's),
+# back to DHCP kept, and a USB adapter set from a line the host wrote
+# (kernel64/scripts/netkeep-test.sh, its network netkeep-wire.py).
+NETKEEP64_LOG = $(BUILD_DIR)/netkeep64.log
+.PHONY: netkeep64-test
+netkeep64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETKEEP64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netkeep-test.sh $(ISO64_DIR) $(NETKEEP64_LOG).disk $(NETKEEP64_LOG)
+	@echo "netkeep64-test passed"
+
 # Bluetooth LE keyboards end to end without a radio (bt-sim-1): the
 # kernel's `btsim` word starts btsim, a simulated radio with two LE
 # keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
@@ -6729,6 +6756,27 @@ ip64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(IP64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(IP64_LOG).disk $(IP64_LOG)
 	@echo "ip64-test passed"
+
+# The stateful firewall (K305, kernel64/scripts/firewall-test.sh): the
+# machine against a router made by hand (firewall-peer.py) - nothing
+# let in that nobody opened, rules that open, reject and keep out, a SYN
+# flood that leaves a connection working - then started again, its
+# rules read from /etc/firewall.
+FIREWALL64_LOG = $(BUILD_DIR)/firewall64.log
+firewall64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(FIREWALL64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/firewall-test.sh x86_64 $(ISO64_IMG) $(FIREWALL64_LOG).disk $(FIREWALL64_LOG)
+	@echo "firewall64-test passed"
+
+# A DHCP lease's whole life (dhcp-renew-1): the card wired to a DHCP
+# server of 30 s leases on this host (kernel64/scripts/dhcp-wire.py) -
+# renewed at T1 three times, rebound at T2 unanswered, dropped at its
+# end, another address taken (kernel64/scripts/dhcp-renew-test.sh).
+DHCP64_LOG    = $(BUILD_DIR)/dhcp64.log
+dhcp64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DHCP64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/dhcp-renew-test.sh $(ISO64_IMG) $(DHCP64_LOG).disk $(DHCP64_LOG)
+	@echo "dhcp64-test passed"
 
 aarch64-ip-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -11859,6 +11907,8 @@ TEST64_PARTS = \
 	ehci64-test \
 	net-usb64-test \
 	bt-sim64-test \
+	settingsnet64-test \
+	netkeep64-test \
 	manydev64-test \
 	inithang64-test \
 	stick64-test \
@@ -11913,6 +11963,8 @@ TEST64_PARTS = \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \
+	firewall64-test \
+	dhcp64-test \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \

@@ -35,6 +35,14 @@
 #define NET_OP_ROUTE_ADD 20
 #define NET_OP_ROUTE_REMOVE 21
 #define NET_OP_GATEWAY_SET 22
+#define NET_OP_ADDRESS_SET 32
+#define NET_OP_ADDRESS_CONFIRM 33
+#define NET_OP_ADDRESSING 34
+#define NET_OP_FIREWALL_SET 40
+#define NET_OP_FIREWALL_GET 41
+#define NET_OP_FIREWALL_STATUS 42
+#define NET_OP_FIREWALL_FLOWS 43
+#define NET_OP_KEEP_READY 44
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -379,6 +387,102 @@ static inline size_t net_gateway_set_encode(unsigned char *out, size_t room, uin
     return at;
 }
 
+/* net.admin's (settings-net-1): interface `interface`'s IPv4 from now on - set by hand (`mode` 1: `address`/`prefix`, the router `gateway` and the name server `dns`, 0.0.0.0 for none; the prefix 1 to 30, checked as net::addressing::Manual::check does) or DHCP's again (`mode` 0, the rest ignored: DHCP asked). A set address is kept over the link's coming back and a Wi-Fi network's joining: DHCP is not asked for it. With `trial` 1 to TRIAL_MAX_SECONDS (300), what was there before is put back by the service itself when the trial ends unless AddressConfirm keeps it - so a setting that cuts the machine off its network comes undone whoever asked; 0: for good at once. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, a setting no machine can have, a trial too long), IN_USE (a trial is running on it). Not kept across a restart of the service or a boot. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_address_set_encode(unsigned char *out, size_t room, uint8_t interface, uint8_t mode, uint32_t address, uint8_t prefix, uint32_t gateway, uint32_t dns, uint16_t trial)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 32))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, interface))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, mode))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, address))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, prefix))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, gateway))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, dns))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, trial))
+        return 0;
+    return at;
+}
+
+/* net.admin's (settings-net-1): the trial on interface `interface` kept (`keep` 1) or undone now (0). Undone, what was there is put back whole: a `route default` set on the interface while the trial ran goes with it. Answered Status: OK, NOT_ALLOWED, BAD_REQUEST (no such interface, `keep` not 0 or 1), TIMED_OUT (no trial is running: it ran out and what was there before is back, or there never was one). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_address_confirm_encode(unsigned char *out, size_t room, uint8_t interface, uint8_t keep)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 33))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, interface))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, keep))
+        return 0;
+    return at;
+}
+
+/* How each interface has its address (settings-net-1): answered AddressingDescribed. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_addressing_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 34))
+        return 0;
+    return at;
+}
+
+/* The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_set_encode(unsigned char *out, size_t room, uint8_t policy, const void *rules, size_t rules_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 40))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, policy))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* The firewall's rules in force: answered FirewallRules. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_get_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 41))
+        return 0;
+    return at;
+}
+
+/* The firewall's counts: answered FirewallCounts. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_status_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 42))
+        return 0;
+    return at;
+}
+
+/* net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_flows_encode(unsigned char *out, size_t room, uint32_t from)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 43))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, from))
+        return 0;
+    return at;
+}
+
+/* Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design/net-keep.md), has been read: net.admin's; a program keeping an interface's setting asks first. Answered Status: OK; TIMED_OUT while it has not been read (the service tries once more, briefly); UNREACHABLE once it was given up on (read again only when the network service starts again); NOT_ALLOWED on "net". Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_keep_ready_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 44))
+        return 0;
+    return at;
+}
+
 /* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
@@ -543,6 +647,17 @@ static inline size_t net_interfaces_described_encode(unsigned char *out, size_t 
     return at;
 }
 
+/* What Addressing is answered: OK, then abi::net::Addressing::SIZE (16) bytes each, in Interfaces' order - the mode (0 DHCP, 1 by hand), the card (0 one found at start, 1 a USB adapter, 2 the Wi-Fi station), the seconds left of a trial (u16, 0 none), the name server (4: set by hand, or the lease's), and the last lease's server (4) and length in seconds (u32) - the lease's two all zeros when set by hand or none was had. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_addressing_described_encode(unsigned char *out, size_t room, uint8_t status, const void *interfaces, size_t interfaces_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, interfaces, interfaces_length))
+        return 0;
+    return at;
+}
+
 /* What Routes is answered: OK, then abi::net::Route::SIZE (12) bytes each - the network (4), its prefix's length, the router (4, 0 for none), the interface, the kind (abi::net::ROUTE_DEFAULT, ROUTE_NETWORK or ROUTE_SET), and where it came from (ORIGIN_LINK, ORIGIN_DHCP, or ORIGIN_ADMIN: kept over each new lease). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_routes_described_encode(unsigned char *out, size_t room, uint8_t status, const void *routes, size_t routes_length)
 {
@@ -623,6 +738,45 @@ static inline size_t net_rules_encode(unsigned char *out, size_t room, uint8_t s
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_rules_encode(unsigned char *out, size_t room, uint8_t status, uint8_t policy, uint8_t count, const void *rules, size_t rules_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, policy))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_counts_encode(unsigned char *out, size_t room, uint8_t status, const void *counts, size_t counts_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, counts, counts_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_flow_list_encode(unsigned char *out, size_t room, uint8_t status, uint32_t next, const void *flows, size_t flows_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, next))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, flows, flows_length))
         return 0;
     return at;
 }

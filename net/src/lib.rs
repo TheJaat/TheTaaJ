@@ -27,13 +27,20 @@
 
 extern crate alloc;
 
+// settings-net-1: an interface's address by hand or DHCP's, on trial;
+// and the Settings app's Network page as text.
+pub mod addressing;
 pub mod checksum;
 pub mod dhcp;
 pub mod dns;
+// K305 (firewall-1): the stateful firewall, judged inside the stack.
+pub mod firewall;
 pub mod gro;
 pub mod hosts;
 pub mod hotplug;
+pub mod kept;
 pub mod ntp;
+pub mod page;
 pub mod ports;
 pub mod siphash;
 pub mod toeplitz;
