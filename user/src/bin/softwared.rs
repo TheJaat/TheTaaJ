@@ -304,7 +304,17 @@ fn install(files: &Files, index: &str, described: &str, names: &[(String, Versio
     if let Some((name, _)) = names.iter().find(|(name, _)| list.version(name).is_some()) {
         return Err(Failure::Refused(alloc::format!("{name} is in use already: an install does not update it")));
     }
-    let wanted = exactly(&kept, &list, names)?;
+    // The set worked out from the system's packages only, as `pkg fetch`
+    // does (publishers-1: a publisher's package never meets a system
+    // package's need), so that what is checked here is what is fetched
+    // (mak-hand-1, from its review). The window works its set out from
+    // every package in use (pkg::catalog knows nothing of publishers):
+    // where a publisher's package holds a need's name the two differ,
+    // and the install is refused as changed ("look again") - never
+    // fetched unshown. Telling the window which are publishers' is left
+    // to a branch of its own.
+    let system = pkgops::system_only(&list, &pkgops::published_in_use(files, &list));
+    let wanted = exactly(&kept, &system, names)?;
     let details = kept_details(files, &kept, Some(described))?;
     let source = pkgops::source(files, None)?;
     pkgops::fetch_and_add(files, &source, &wanted, false, Some(&|package| holds_to(&details, package)), answer)
@@ -340,7 +350,13 @@ fn update(files: &Files, index: &str, described: &str, from: &[(String, Version)
     if from.iter().any(|(name, _)| !names.iter().any(|(there, _)| there == name)) {
         return Err(Failure::Refused(String::from("an update names a version it replaces, but not the new one")));
     }
-    exactly(&kept, &list, names)?;
+    // From the system's packages only, as pkgops::apply_update works out
+    // what it fetches (publishers-1's `system_only`): else a need a
+    // publisher's package held passed here and apply_update fetched the
+    // system's package of that name unshown (mak-hand-1's review). As at
+    // install, the window's set may then differ, and it is refused.
+    let system = pkgops::system_only(&list, &pkgops::published_in_use(files, &list));
+    exactly(&kept, &system, names)?;
     let details = kept_details(files, &kept, Some(described))?;
     let source = pkgops::source(files, None)?;
     let only: Vec<String> = names.iter().map(|(name, _)| name.clone()).collect();
