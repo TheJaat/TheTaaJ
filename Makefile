@@ -872,7 +872,7 @@ TEST_KEYS    = f12 / see:-$(CRASHED_DRIVER)- shift-h i spc t h e r x backspace e
                s t t y spc r a w spc 3 ret see:reading,3,keys a tab ret ~ \
                f11 / e c h o spc k e y s ret ~ \
                d i s k ret d i s k spc r e a d spc 0 ret \
-               d i s k spc w r i t e spc 5 spc o o p s ret d i s k spc r e a d spc 9 9 9 9 9 ret \
+               d i s k spc w r i t e spc 5 spc o o p s ret d i s k spc r e a d spc 9 9 9 9 9 9 9 ret \
                d i s k spc c h e c k ret t i m e spc l s ret \
                f o r e v e r ret ctrl-c f o r e v e r spc w a i t ret ctrl-c \
                r u n spc f o r e v e r spc s l e e p ret ctrl-c \
@@ -886,7 +886,7 @@ EXPECT_SHELL = \[logind\] ready: logging in over SSH;unknown command: Hi;  PID  
 # (12 directories since users-system-1: /system, the packages in use, which ls is given - m4-all-1's first test64.)
 # (13 since j67-taajfs-1: /efi, the EFI system partition, which ls is given to read - empty on a disk without one.)
 EXPECT_FILES = \[fs\] ready: TaajFS on the disk;^notes: 6 bytes;^notes: 12 bytes;^hello\s*$$;^world\s*$$;^ +12  notes;^ +20  welcome;^ +dir  bin/;^ +dir  dev/;^ +dir  docs/;^ +dir  efi/;^ +dir  etc/;^ +dir  mnt/;^ +dir  packages/;^ +dir  proc/;^ +dir  share/;^ +dir  system/;^ +dir  tmp/;^ +dir  var/;^13 directories, $(ROOT_FILES) files, [0-9]+ bytes;^cat: notes: no such file;^cat exited with code 1;^kept\s*$$;^Hello from the host;^saved: 5 bytes
-EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 99999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
+EXPECT_DISK  = \[blk\] virtio disk.*MSI-X;^disk: $(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 8) sectors of 512 bytes \($(shell expr $(BOOT_TEST_DISK_BLOCKS) \* 4) KiB\);^0000  4a 41 46 53 .*JAFS;^disk: sector 5: the disk is read-only;^disk: sector 9999999: no such sector;^disk check: all 10 checks passed;^took [0-9]+\.[0-9][0-9] s;^line 300 of 300
 # `broken` is primes' first 300 bytes. The kernel sees a program file
 # as its memory object, whole pages: past the file's end it reads zeros.
 # Up to 16 KiB pages primes' segments lie past the cut's last page, and
