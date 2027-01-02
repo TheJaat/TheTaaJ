@@ -2453,6 +2453,16 @@ pub fn kill(process: Handle) -> Result<(), Error> {
     abi::decode(syscall(call::PROCESS_KILL, process, 0, 0)).map(|_| ())
 }
 
+/// A lifeline of `process` (PROCESS_LIFELINE, K300), which needs KILL:
+/// the process is ended when the lifeline is closed - by this program,
+/// or with the rest of its handles when it ends, crashed or killed.
+/// Hold it for a helper that must not outlive this program (a renderer
+/// of untrusted files). `start::start_tied` asks init for one with the
+/// start, so that there is no moment in which the helper runs untied.
+pub fn lifeline(process: Handle) -> Result<Handle, Error> {
+    abi::decode(syscall(call::PROCESS_LIFELINE, process, 0, 0))
+}
+
 /// How this process takes signals (abi::call::SIGNAL_SETUP): libc's
 /// business. A Rust program that never calls it is ended by any signal
 /// not ignored by default - Ctrl+C among them.

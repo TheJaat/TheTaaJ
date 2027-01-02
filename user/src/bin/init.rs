@@ -5494,7 +5494,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
         // GROUP: a group of processes to start it in (K100), its handle
         // after the descriptors'.
         // ERROR_ELSEWHERE (j82-shell-1): no handle, passed on as SCREEN is.
-        let asked = u64::from(abi::init::SHELL | abi::init::CARRY_CODE);
+        let asked = u64::from(abi::init::SHELL | abi::init::CARRY_CODE | abi::init::ENDS_WITH_ASKER);
         flags & !(STDOUT | SERVICES | STDIN | STDERR | KEYBOARD | SCREEN | abi::startup::GROUP | abi::startup::ERROR_ELSEWHERE | asked) == 0
             // build-code is asked for a program's file, started - never
             // a built-in one, nor an exec (k261-cargo-2) - never started
@@ -5566,6 +5566,18 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
             close(&[image]);
         }
         reply(b"error: a program started stopped needs a reply channel of its own", &[]);
+        return;
+    }
+    // Tied to its asker (abi::init::ENDS_WITH_ASKER, K300): the lifeline
+    // goes back on the asker's own channel and nowhere else - on the
+    // shared one another program could take it, and hold the program
+    // alive or end it. Never for an exec, which starts no new program.
+    if run.ends_with_asker() && (apart.0.is_none() || ticket.0.is_some()) {
+        close(passed);
+        if let Some(image) = image {
+            close(&[image]);
+        }
+        reply(b"error: a program tied to its asker needs a reply channel of its own, and is never an exec", &[]);
         return;
     }
     if run.what() == BUILT_IN && !RUNNABLE.contains(&run.name) {
@@ -5662,7 +5674,7 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
     // Without GROUP: it is set again below with the group handed over,
     // the asker's or one of init's choosing - never a bit without its
     // handle. Nor SHELL, which is for the log line below only.
-    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL | abi::init::CARRY_CODE));
+    let mut flags = u64::from(run.flags) & !(abi::startup::GROUP | u64::from(abi::init::SHELL | abi::init::CARRY_CODE | abi::init::ENDS_WITH_ASKER));
     if run.has_descriptors() {
         flags |= DESCRIPTORS;
     }
@@ -5763,18 +5775,44 @@ fn start_program(launcher: Handle, requests: Handle, message: &[u8], handles: &[
                 println!("[init] ended {} for {}: its handle could not be cut down", imaged_decide::Escaped(run.name.as_bytes()), if run.for_shell() { "the shell" } else { "a program" });
                 return;
             };
+            // Tied to its asker (K300): its lifeline made now, before the
+            // answer, and sent with it. None made: ended, not left running
+            // untied.
+            let lifeline = match run.ends_with_asker() {
+                false => None,
+                true => match taaj::lifeline(process) {
+                    Ok(lifeline) => Some(lifeline),
+                    Err(error) => {
+                        let _ = taaj::kill(process);
+                        close(&[process]);
+                        let mut text = Buffer::<96>::new();
+                        let _ = write!(text, "error: no lifeline for it ({error:?}): ended");
+                        reply(text.as_bytes(), &[]);
+                        return;
+                    }
+                },
+            };
             // Not sent (the asker gone): closed here, not kept - a program
-            // started stopped then goes on, as its debugger let go of it.
-            if taaj::send(to, b"ok", &[process]).is_err() {
+            // started stopped then goes on, as its debugger let go of it;
+            // a tied one is ended, its lifeline closed.
+            let sent = match lifeline {
+                None => taaj::send(to, b"ok", &[process]),
+                Some(lifeline) => taaj::send(to, b"ok", &[process, lifeline]),
+            };
+            if sent.is_err() {
                 close(&[process]);
+                if let Some(lifeline) = lifeline {
+                    close(&[lifeline]);
+                }
             }
             let replied = taaj::monotonic_ns();
             let what = if ticket.0.is_some() { "prepared an exec of" } else { "started" };
             println!(
-                "[init] {what} {} for {asker}{}{}",
+                "[init] {what} {} for {asker}{}{}{}",
                 imaged_decide::Escaped(run.name.as_bytes()),
                 if image.is_some() { ", from a file" } else { "" },
-                if run.stopped() { ", stopped at its entry" } else { "" }
+                if run.stopped() { ", stopped at its entry" } else { "" },
+                if run.ends_with_asker() { ", tied to its asker" } else { "" }
             );
             if timed {
                 let logged = taaj::monotonic_ns();

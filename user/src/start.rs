@@ -181,6 +181,51 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
 /// (git-login-1), so that `git -c credential.helper=...` holds there.
 /// None at all is no environment, as `start` gives.
 pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
+    start_from_disk(name, arguments, environment, given, false).map(|started| started.process)
+}
+
+/// A program started tied to this one (`start_tied`): its process
+/// handle, and its lifeline.
+pub struct Tied {
+    /// The process, as `start` returns it (KILL and DEBUG).
+    pub process: Handle,
+    /// Its lifeline (K300, `crate::lifeline`): the program is ended when
+    /// this is closed, or when this program ends - exited, killed or
+    /// crashed - and with it all its handles. Close it to end the
+    /// program; keep it while the program is wanted.
+    pub lifeline: Handle,
+}
+
+/// `start`, the program tied to this one (map-limit-1, K300): it cannot
+/// outlive this program. For a helper this program does not trust - a
+/// renderer of untrusted files, which an attacker may take over: it
+/// goes when its starter goes, however that ends. init makes the
+/// lifeline before it answers (abi::init::ENDS_WITH_ASKER), so there is
+/// no moment in which the program runs untied: a starter that dies
+/// before it reads the answer leaves the lifeline unread in its channel,
+/// and the kernel's burying it ends the program. The handles in `given`
+/// are handed over, started or not.
+pub fn start_tied(name: &str, arguments: &[&str], given: Given) -> Result<Tied, String> {
+    let started = start_from_disk(name, arguments, &[], given, true)?;
+    match started.lifeline {
+        Some(lifeline) => Ok(Tied { process: started.process, lifeline }),
+        // Never: asked tied, `ask_init` gives a lifeline or an error.
+        None => {
+            let _ = crate::kill(started.process);
+            let _ = crate::close(started.process);
+            Err(String::from("started without a lifeline: ended"))
+        }
+    }
+}
+
+/// What `ask_init` started: the process, and its lifeline if asked for.
+struct Started {
+    process: Handle,
+    lifeline: Option<Handle>,
+}
+
+/// `start_with_environment`'s work, `tied` or not (`start_tied`).
+fn start_from_disk(name: &str, arguments: &[&str], environment: &[&str], given: Given, tied: bool) -> Result<Started, String> {
     let close_given = || {
         for handle in [given.output, given.input, given.error].into_iter().flatten() {
             let _ = crate::close(handle);
@@ -234,7 +279,7 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
             return Err(why);
         }
     };
-    ask_init(init, name, &path, Some(image), arguments, environment, given, None, own)
+    ask_init(init, name, &path, Some(image), arguments, environment, given, None, own, tied)
 }
 
 /// Where `name` is, from the root with its '/', and the view of the
@@ -384,7 +429,7 @@ pub fn start_probe(names: &crate::services::Services, arguments: &[&str], given:
     drop(files);
     let _ = crate::close(channel);
     let started = match read {
-        Ok((image, _)) => ask_init(init, "ddkcheck", "/bin/ddkcheck", Some(image), arguments, &[], given, None, Some(None)),
+        Ok((image, _)) => ask_init(init, "ddkcheck", "/bin/ddkcheck", Some(image), arguments, &[], given, None, Some(None), false).map(|started| started.process),
         Err(_) => {
             close_given();
             Err(String::from("/bin/ddkcheck could not be read"))
@@ -481,7 +526,7 @@ pub fn start_driver(names: &crate::services::Services, name: &str, expected: &[u
     })();
     drop(view);
     let started = match result {
-        Ok(image) => ask_init(init, name, &format!("/system/{path}"), Some(image), arguments, &[], given, None, Some(None)),
+        Ok(image) => ask_init(init, name, &format!("/system/{path}"), Some(image), arguments, &[], given, None, Some(None), false).map(|started| started.process),
         Err(why) => refuse(why),
     };
     let _ = crate::close(init);
@@ -502,7 +547,7 @@ pub fn start_built_in(name: &str, arguments: &[&str], environment: &[&str], give
         }
         return Err(String::from("not given init"));
     };
-    ask_init(init, name, "", None, arguments, environment, given, None, None)
+    ask_init(init, name, "", None, arguments, environment, given, None, None, false).map(|started| started.process)
 }
 
 /// What a program started for a user's session is given that its starter
@@ -530,11 +575,11 @@ pub struct ForSession<'a> {
 /// or not.
 pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], environment: &[&str], given: Given, session: ForSession) -> Result<Handle, String> {
     let Some(files) = files else {
-        return ask_init(session.init, name, "", None, arguments, environment, given, Some(&session), None);
+        return ask_init(session.init, name, "", None, arguments, environment, given, Some(&session), None, false).map(|started| started.process);
     };
     let path = [format!("/{name}"), format!("/bin/{name}")].into_iter().find(|path| files.size(path).is_ok()).unwrap_or_else(|| format!("/{name}"));
     match crate::images::image(&IMAGES, files, &path) {
-        Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session), None),
+        Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session), None, false).map(|started| started.process),
         Err(_) => {
             for handle in [given.output, given.input, given.error, Some(session.names)].into_iter().flatten() {
                 let _ = crate::close(handle);
@@ -550,8 +595,10 @@ pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], 
 /// image and the handles in `given` are handed over whatever happens, as
 /// is `own`: a package's program's own names (`package_names`), given in
 /// place of `given.services`'s - `Some(None)` is none at all.
+/// `tied` (K300): init is asked for the program's lifeline too
+/// (abi::init::ENDS_WITH_ASKER), which comes back after the process.
 #[allow(clippy::too_many_arguments)]
-fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>, own: Option<Option<Handle>>) -> Result<Handle, String> {
+fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>, own: Option<Option<Handle>>, tied: bool) -> Result<Started, String> {
     let close_given = || {
         for handle in [given.output, given.input, given.error, session.map(|session| session.names), own.flatten()].into_iter().flatten() {
             let _ = crate::close(handle);
@@ -641,6 +688,9 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
         handles.push(group);
         flags |= abi::startup::GROUP;
     }
+    if tied {
+        flags |= u64::from(abi::init::ENDS_WITH_ASKER);
+    }
     let request = abi::init::Run {
         // The kernel's log (K111): passed on only if this program may.
         kind: (if image.is_some() { abi::init::IMAGE } else { abi::init::BUILT_IN })
@@ -671,7 +721,8 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     // One call for the request and its answer (spawn-10, as libc's since
     // call-reply-1): init is woken onto this CPU, and the answer back.
     let mut answer = [0u8; 128];
-    let mut process = [0u64; 1];
+    // The process's handle, and its lifeline if `tied`.
+    let mut process = [0u64; 2];
     let mut sent = crate::call_reply(init, &message[..size], &handles, mine, &mut answer, &mut process, None);
     // init's end gone, nothing sent: the init kept has ended - asked once
     // more of the one started in its place. The handles are still ours.
@@ -708,12 +759,18 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     }
     let _ = crate::close(mine);
     match reply {
-        Ok((2, 1)) if &answer[..2] == b"ok" => Ok(process[0]),
+        Ok((2, 1)) if &answer[..2] == b"ok" && !tied => Ok(Started { process: process[0], lifeline: None }),
+        Ok((2, 2)) if &answer[..2] == b"ok" && tied => Ok(Started { process: process[0], lifeline: Some(process[1]) }),
         Ok((n, count)) => {
-            // Not "ok", but a handle came with it: ours to close (as
-            // libc's `count > 0`), never left open.
-            if count > 0 {
-                let _ = crate::close(process[0]);
+            // Not "ok", or not what was asked for, but handles came with
+            // it: ours to close (as libc's `count > 0`), never left open.
+            // A program started without the lifeline asked for is ended
+            // first: a tied start never leaves one running untied.
+            if n == 2 && &answer[..2] == b"ok" && count >= 1 {
+                let _ = crate::kill(process[0]);
+            }
+            for &handle in &process[..count.min(process.len())] {
+                let _ = crate::close(handle);
             }
             Err(String::from(core::str::from_utf8(&answer[..n.min(answer.len())]).unwrap_or("error")))
         }

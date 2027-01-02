@@ -89,11 +89,17 @@ fn main() -> i64 {
     let into = unsafe { core::slice::from_raw_parts_mut(reserved.add(page as usize - 500), 1000) };
     assert_eq!(taaj::receive(b, into, &mut []).map(|(n, _)| n), Ok(1000), "received into untouched pages");
     assert_eq!(into, &message[..], "what the kernel wrote there");
-    assert_eq!(taaj::memory_used(), before + 2 * page, "the two pages the kernel filled were counted");
+    // And the page tables made to map them (map-limit-1): counted too,
+    // at most one a level (4, or 5 with 5-level paging), kept - and
+    // still counted - until the program ends. (The program's own tables,
+    // made at its load, were charged at its first fault, long before
+    // `before`: only these two pages' are in the difference.)
+    let tables = taaj::memory_used().checked_sub(before + 2 * page);
+    assert!(tables.is_some_and(|tables| tables % page == 0 && tables <= 5 * page), "the two pages the kernel filled were counted, with their tables: {tables:?}");
     let _ = taaj::close(a);
     let _ = taaj::close(b);
     taaj::memory_unmap(reserved).expect("given back");
-    assert_eq!(taaj::memory_used(), before, "and given back");
+    assert_eq!(taaj::memory_used(), before + tables.unwrap_or(0), "and given back, but for their tables");
 
     println!("[heapcheck] heap of {} KiB: grew, aligned, freed and reused", total / 1024);
     0
