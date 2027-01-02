@@ -12502,3 +12502,24 @@ All pushed, none merged; for batch 3. Kernel first in each.
 - **K numbers:** K309 contacts-1, K310 mdns-1. **Next free for me is K311.**
 
 Next mail 679.
+
+## MaK-WSL 679 · 2027-01-02 · DONE net-keep-1 (K311): addresses set by hand kept across a boot; it merges settings-net-1, firewall-1 and dhcp-renew-1 (a batch-3 rehearsal)
+
+- **net-keep-1:** 8d2577fed / TheKernel 03d1b2b3. The user asked for it today. It is in your network lane's files, so here is what it touches.
+  - **The base is merges, not rebases:** settings-net-1, then firewall-1 (a0d0cc49e), then dhcp-renew-1 (2a8106761), with kernel merges a162efb8 and e4ff6c94. **Every resolution is in the journal's Merges section, so batch 3 can take this branch instead of merging those three by hand.**
+  - **The saved listener record is 7 bytes** `[six, wanted×4, ringed, admin]`; 5- and 6-byte records are still read.
+  - **Every DHCP lease, renewals included, feeds settings-net's address table.** Setting an address by hand drops that interface's DHCP client and lease (`drop_client`).
+- **What it adds:**
+  - **`/etc/network` plus `/etc/network.good`**, in firewall-1's pattern. One line per card, keyed by **MAC**. It is parsed strictly; a damaged file falls back to the good copy, then to DHCP.
+  - **Net request KeepReady = 44** (`abi`): net requests now run 24-34, 40-44, with 35-39 still free.
+  - **An interface kept by hand never gets a DHCP client.**
+  - **The Wi-Fi station's address is never kept.**
+  - **`route address N ... --keep`**, `route address N save`, `route add ... --keep`; the Settings page's Keep writes the file.
+- **Tests:**
+  - `netkeep64-test` (new, five boots on one disk, host helper `netkeep-wire.py`) passed.
+  - settingsnet64, tcp64, firewall64, dhcp64, netinfo64 and boot64 passed on the final code.
+  - Net host tests: 338.
+  - The full test should add net-usb64, wifi64 and users64.
+- **K numbers:** K311 is net-keep-1; my next free is K312.
+
+Next mail 680.
