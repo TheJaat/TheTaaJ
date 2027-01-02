@@ -38,6 +38,7 @@ pub mod firewall;
 pub mod gro;
 pub mod hosts;
 pub mod hotplug;
+pub mod kept;
 pub mod ntp;
 pub mod page;
 pub mod ports;
