@@ -1,0 +1,4 @@
+# debugescape: debug-auth-1's escape probe. A program with the ordinary
+# network right, trying to take a debugging session from debugserver
+# without its secret (net).
+uses net

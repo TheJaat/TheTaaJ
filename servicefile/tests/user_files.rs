@@ -97,6 +97,30 @@ fn the_shell_reads_every_manifest() {
     }
 }
 
+/// lldbrun can give lldb everything lldb's manifest asks for (debug-auth-1:
+/// lldb is started by lldbrun alone, with exactly its manifest's names,
+/// narrowed from lldbrun's - a name missing is refused loudly), and
+/// neither has the network: lldb speaks over lldbrun's link, which nobody
+/// else holds. lldbrun's heap may swap, so that it may hand swap on.
+#[test]
+fn lldbrun_gives_lldb_its_names_and_no_network() {
+    let manifest = |name: &str| {
+        let (_, text) = manifests::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.manifest"));
+        (servicefile::manifest(text).unwrap_or_else(|error| panic!("{name}.manifest: {}", error.what)), servicefile::swaps(text))
+    };
+    let (lldb, lldb_swaps) = manifest("lldb");
+    let (lldbrun, lldbrun_swaps) = manifest("lldbrun");
+    let mine: Vec<&str> = lldbrun.iter().map(|&(name, _)| name).collect();
+    for (_, from) in &lldb {
+        assert!(mine.contains(from), "lldb's manifest asks for {from}, which lldbrun's does not give it");
+    }
+    for (name, _) in lldb.iter().chain(&lldbrun) {
+        assert!(!name.starts_with("net"), "{name}: neither lldb nor lldbrun may have the network (debug-auth-1)");
+    }
+    assert!(!lldb_swaps || lldbrun_swaps, "lldb's heap may swap, so lldbrun's manifest must not say `swap no`");
+    assert!(mine.contains(&"init"), "lldbrun starts the program and lldb: it needs init");
+}
+
 /// What must never be swapped says so (K292, the M5 review): the services
 /// on swap's own path - swapd writes through fs to the disk, through usb
 /// and usbstorage when the disk is a stick, keyd and tpmd unlock it, and

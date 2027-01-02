@@ -134,9 +134,33 @@ pub struct Given {
     /// it, it gets none (git-login-1: git started for its credentials
     /// needs its files and /dev).
     pub services: bool,
+    /// A registry channel to hand over as the program's names
+    /// (startup::SERVICES) in place of `services`' copy of this
+    /// program's own: a namespace narrowed for it (`Services::narrow`;
+    /// debug-auth-1: lldbrun gives lldb exactly lldb's manifest). Handed
+    /// over whatever happens, as the other handles.
+    pub names: Option<Handle>,
+    /// A channel holding the program's descriptors beyond 0, 1 and 2,
+    /// its mounts and its umask (abi::descriptors), filled and closed at
+    /// this end - what libc's start reads (startup::DESCRIPTORS; asked
+    /// with abi::init::DESCRIPTORS in the request's kind). Handed over
+    /// whatever happens.
+    pub descriptors: Option<Handle>,
+    /// The input is the keyboard (startup::KEYBOARD): the program asks
+    /// for each line (abi::stream::WANT), and init gives it the right to
+    /// send on its input for that. Only with an `input` that may - a copy
+    /// of this program's own keyboard with SEND.
+    pub keyboard: bool,
 }
 
 impl Given {
+    /// Every handle this holds, closed: for a start that never asked.
+    fn close(&self) {
+        for handle in [self.output, self.input, self.error, self.names, self.descriptors].into_iter().flatten() {
+            let _ = crate::close(handle);
+        }
+    }
+
     /// This program's own output and standard error, copied for the
     /// program it starts, said to be the screen if this program's is.
     pub fn inherited() -> Given {
@@ -154,6 +178,9 @@ impl Given {
             no_log: false,
             services: false,
             group: None,
+            names: None,
+            descriptors: None,
+            keyboard: false,
         }
     }
 }
@@ -172,11 +199,7 @@ pub fn start(name: &str, arguments: &[&str], given: Given) -> Result<Handle, Str
 /// (git-login-1), so that `git -c credential.helper=...` holds there.
 /// None at all is no environment, as `start` gives.
 pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
-    let close_given = || {
-        for handle in [given.output, given.input, given.error].into_iter().flatten() {
-            let _ = crate::close(handle);
-        }
-    };
+    let close_given = || given.close();
     if crate::services().is_none() {
         close_given();
         return Err(String::from("given no services"));
@@ -231,12 +254,25 @@ pub fn start_with_environment(name: &str, arguments: &[&str], environment: &[&st
 /// The handles in `given` are handed over, started or not.
 pub fn start_built_in(name: &str, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
     let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else {
-        for handle in [given.output, given.input, given.error].into_iter().flatten() {
-            let _ = crate::close(handle);
-        }
+        given.close();
         return Err(String::from("not given init"));
     };
     ask_init(init, name, "", None, arguments, environment, given, None)
+}
+
+/// Starts the program whose file, `path`, the caller has read into
+/// `image` itself - sealed (J58) and checked, as lldbrun checks lldb's
+/// signature (debug-auth-1): the bytes checked are the bytes run, with
+/// no second read between. `name` is what it is called (its argv[0]).
+/// Needs the service `init`. The image and the handles in `given` are
+/// handed over, started or not.
+pub fn start_image(name: &str, path: &str, image: Handle, arguments: &[&str], environment: &[&str], given: Given) -> Result<Handle, String> {
+    let Some(init) = crate::services().and_then(|_| kept(Kept::Init)) else {
+        let _ = crate::close(image);
+        given.close();
+        return Err(String::from("not given init"));
+    };
+    ask_init(init, name, path, Some(image), arguments, environment, given, None)
 }
 
 /// What a program started for a user's session is given that its starter
@@ -270,9 +306,8 @@ pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], 
     match crate::images::image(&IMAGES, files, &path) {
         Ok((image, _)) => ask_init(session.init, name, &path, Some(image), arguments, environment, given, Some(&session)),
         Err(_) => {
-            for handle in [given.output, given.input, given.error, Some(session.names)].into_iter().flatten() {
-                let _ = crate::close(handle);
-            }
+            given.close();
+            let _ = crate::close(session.names);
             Err(String::from("no such program on the disk"))
         }
     }
@@ -285,8 +320,9 @@ pub fn start_for_session(name: &str, files: Option<&Files>, arguments: &[&str], 
 #[allow(clippy::too_many_arguments)]
 fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, arguments: &[&str], environment: &[&str], given: Given, session: Option<&ForSession>) -> Result<Handle, String> {
     let close_given = || {
-        for handle in [given.output, given.input, given.error, session.map(|session| session.names)].into_iter().flatten() {
-            let _ = crate::close(handle);
+        given.close();
+        if let Some(session) = session {
+            let _ = crate::close(session.names);
         }
     };
     let close_image = || {
@@ -329,6 +365,14 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     if let Some(session) = session {
         flags |= abi::startup::SERVICES;
         handles.push(session.names);
+        // A session's names are its names: any others given are not
+        // handed over, so closed here.
+        if let Some(names) = given.names {
+            let _ = crate::close(names);
+        }
+    } else if let Some(names) = given.names {
+        flags |= abi::startup::SERVICES;
+        handles.push(names);
     } else if given.services {
         let rights = abi::rights::SEND | abi::rights::DUPLICATE | abi::rights::TRANSFER;
         if let Some(registry) = crate::services().and_then(|services| crate::duplicate(services.handle(), rights).ok()) {
@@ -338,6 +382,9 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
     }
     if let Some(input) = given.input {
         flags |= abi::startup::STDIN;
+        if given.keyboard {
+            flags |= abi::startup::KEYBOARD;
+        }
         handles.push(input);
     }
     if let Some(error) = given.error {
@@ -346,6 +393,13 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
             flags |= abi::startup::ERROR_ELSEWHERE;
         }
         handles.push(error);
+    }
+    // Its descriptors' channel (abi::init::DESCRIPTORS, a bit of the
+    // request's kind - init refuses it among the flags): after standard
+    // error's handle and before the group's, as libc's ask_init and
+    // init's serve_request have them.
+    if let Some(descriptors) = given.descriptors {
+        handles.push(descriptors);
     }
     // Its group of processes (K100, startup::GROUP in the request's
     // flags): a new one beside
@@ -372,7 +426,8 @@ fn ask_init(init: Handle, name: &str, path: &str, image: Option<Handle>, argumen
             | abi::init::REPLY
             | if crate::may_log() && !given.no_log { abi::init::LOG } else { 0 }
             | if given.stopped { abi::init::STOPPED } else { 0 }
-            | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT },
+            | if environment.is_empty() { 0 } else { abi::init::ENVIRONMENT }
+            | if given.descriptors.is_some() { abi::init::DESCRIPTORS } else { 0 },
         flags: flags as u16,
         name,
         directory: session.map_or("", |session| session.directory),

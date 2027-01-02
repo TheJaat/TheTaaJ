@@ -5,6 +5,7 @@
 //! | Module | What |
 //! |---|---|
 //! | `packet` | the bytes: `$data#cs` packets, acks, ^C, hex |
+//! | `secret` | the one-time secret a TCP client gives first, compared in constant time (debug-auth-1) |
 //! | `server` | the commands - registers, memory, breakpoints, continue, step, stop replies - over a `Debugee` and a `Link` |
 //! | `x86` | x86-64 instructions: their lengths, and where one goes next |
 //! | `arm` | AArch64's: where one goes next |
@@ -25,5 +26,6 @@ extern crate alloc;
 
 pub mod arm;
 pub mod packet;
+pub mod secret;
 pub mod server;
 pub mod x86;

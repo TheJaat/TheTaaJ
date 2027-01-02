@@ -1,0 +1,15 @@
+# lldbrun (K262, debug-auth-1): lldb debugging a program it starts, over
+# a link only lldb holds - a directory mounted at /debugserver, served by
+# lldbrun - with no network. It starts the program (so holds the handle
+# with DEBUG only a starter has) and /bin/lldb, signed, giving lldb
+# exactly lldb's manifest's names, narrowed from these:
+#   init   the two programs started
+#   files  their files read (the program for its symbols, /bin/lldb) -
+#          and lldb's "files"
+#   tmp    lldb's temporary directory, only handed on
+#   dev    lldb's /dev/null, only handed on
+# No net: nothing listens, and nothing is connected to but the link.
+uses init
+uses files
+uses tmp
+uses dev

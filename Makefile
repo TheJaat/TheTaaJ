@@ -3314,7 +3314,8 @@ debugwait64-test: iso64 cprogs64 tfstool-rs
 
 # The host's gdb debugging a program on the machine (K262, debug-server-1;
 # kernel64/scripts/debugserver-test.sh): debugserver on the machine, gdb
-# here through a forwarded port. The program, debugee.c, is built -O0 -g
+# here through a forwarded port - and tools/debug-connect.py, which sends
+# the session's secret first (debug-auth-1). The program, debugee.c, is built -O0 -g
 # and not stripped (TAAJ_LDFLAGS less -s): gdb reads its lines and
 # variables from this copy, the machine runs the same file.
 DEBUGSERVER64_LOG = $(BUILD_DIR)/debugserver64.log
@@ -3325,8 +3326,34 @@ debugserver64-test: iso64 cprogs64 tfstool-rs
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
 	@$(call put-program,$(DEBUGSERVER64_LOG).disk,debugee,$(C_BIN)/debugee)
 	$(call sign-disk-for,$(DEBUGSERVER64_LOG).disk,debugee=$(C_BIN)/debugee)
-	@$(KERNEL64_DIR)/scripts/debugserver-test.sh $(ISO64_IMG) $(DEBUGSERVER64_LOG).disk $(DEBUGSERVER64_LOG) $(C_BIN)/debugee
+	@DEBUG_CONNECT=tools/debug-connect.py $(KERNEL64_DIR)/scripts/debugserver-test.sh $(ISO64_IMG) $(DEBUGSERVER64_LOG).disk $(DEBUGSERVER64_LOG) $(C_BIN)/debugee
 	@echo "debugserver64-test passed"
+
+# No debugging session without the right to it (debug-auth-1;
+# tools/debugauth-test.sh), on the machine alone: debugserver's one-time
+# secret against debugescape, a program with the network trying to take
+# the session; the secret never on the screen; the program killed when
+# debugserver is stopped. And lldbrun - lldb over a link only it holds,
+# no network - with tools/lldb-stand-in.c as a signed /bin/lldb (the real
+# lldb needs LLVM's objects: lldb64-native-test runs it).
+DEBUGAUTH64_LOG = $(BUILD_DIR)/debugauth64.log
+LLDB_STAND_IN_C = tools/lldb-stand-in.c
+debugauth64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DEBUGAUTH64_LOG).disk)
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_BIN)/debugee.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
+	@clang $(TAAJ_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugloop.o $(LIBC_A) -o $(C_BIN)/debugloop
+	@clang $(TAAJ_CFLAGS) -c $(LLDB_STAND_IN_C) -o $(C_BIN)/lldb-stand-in.o
+	@ld.lld $(TAAJ_LDFLAGS) $(C_BIN)/lldb-stand-in.o $(LIBC_A) -o $(C_BIN)/lldb-stand-in
+	@$(call put-program,$(DEBUGAUTH64_LOG).disk,debugee,$(C_BIN)/debugee)
+	@$(call put-program,$(DEBUGAUTH64_LOG).disk,debugloop,$(C_BIN)/debugloop)
+	@$(call put-program,$(DEBUGAUTH64_LOG).disk,lldb,$(C_BIN)/lldb-stand-in)
+	@$(call put-program,$(DEBUGAUTH64_LOG).disk,lldbrun,$(USER_BIN)/lldbrun)
+	@$(call put-program,$(DEBUGAUTH64_LOG).disk,debugescape,$(USER_BIN)/debugescape)
+	$(call sign-disk-for,$(DEBUGAUTH64_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop lldb=$(C_BIN)/lldb-stand-in lldbrun=$(USER_BIN)/lldbrun debugescape=$(USER_BIN)/debugescape)
+	@tools/debugauth-test.sh x86_64 $(ISO64_IMG) $(DEBUGAUTH64_LOG).disk $(DEBUGAUTH64_LOG)
+	@echo "debugauth64-test passed"
 
 # The host's LLDB debugging the same program through the same debugserver
 # (lldb-1; kernel64/scripts/lldb-test.sh): LLDB's gdb-remote plugin, and
@@ -3344,20 +3371,20 @@ lldb64-test: iso64 cprogs64 tfstool-rs
 	@ld.lld $(filter-out -s,$(TAAJ_LDFLAGS)) $(C_BIN)/debugee.o $(LIBC_A) -o $(C_BIN)/debugee
 	@$(call put-program,$(LLDB64_LOG).disk,debugee,$(C_BIN)/debugee)
 	$(call sign-disk-for,$(LLDB64_LOG).disk,debugee=$(C_BIN)/debugee)
-	@$(KERNEL64_DIR)/scripts/lldb-test.sh x86_64 $(ISO64_IMG) $(LLDB64_LOG).disk $(LLDB64_LOG) $(C_BIN)/debugee
+	@DEBUG_CONNECT=tools/debug-connect.py $(KERNEL64_DIR)/scripts/lldb-test.sh x86_64 $(ISO64_IMG) $(LLDB64_LOG).disk $(LLDB64_LOG) $(C_BIN)/debugee
 	@echo "lldb64-test passed"
 endif
 
 # LLDB on TheTaaJ itself (K262 step 2, k262-2; tools/lldb-native-test.sh):
-# the same session as lldb64-test's, lldb on the machine, through the
-# machine's debugserver on 127.0.0.1. lldb (lldb64, 86 MB) and the
-# program on a disk of 256 MiB, both signed; lldb's manifest is
-# user/manifests/lldb.manifest. Needs lldb64 built (not in test64: an
+# the same session as lldb64-test's, lldb on the machine, started by
+# lldbrun and speaking over its link - no network (debug-auth-1). lldb
+# (lldb64, 86 MB), lldbrun and the program on a disk of 256 MiB, all
+# signed; lldb's manifest is user/manifests/lldb.manifest. Needs lldb64 built (not in test64: an
 # hour of compiling the first time). Then (k262-3) lldb at the prompt
 # breaks into debugloop (tools/debugloop.c, built as debugee is) while it
 # runs: `process interrupt`, and Ctrl+C typed at the terminal. And
 # (k262-4) debugee's source lines from /src, expressions - one run in
-# the program by lldb's JIT, in memory debugserver makes there (the
+# the program by lldb's JIT, in memory lldbrun makes there (the
 # kernel's op::ALLOCATE) - and bt from a signal handler in debugsignal
 # (tools/debugsignal.c, built as debugee is) through the signal's frame.
 DEBUGLOOP_C = tools/debugloop.c
@@ -3375,7 +3402,8 @@ lldb64-native-test: iso64 cprogs64 tfstool-rs lldb64
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugloop,$(C_BIN)/debugloop)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,debugsignal,$(C_BIN)/debugsignal)
 	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,lldb,$(LLVM_X86_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop debugsignal=$(C_BIN)/debugsignal lldb=$(LLVM_X86_DIR)/bin/lldb)
+	@$(call put-program,$(LLDB64_NATIVE_LOG).disk,lldbrun,$(USER_BIN)/lldbrun)
+	$(call sign-disk-for,$(LLDB64_NATIVE_LOG).disk,debugee=$(C_BIN)/debugee debugloop=$(C_BIN)/debugloop debugsignal=$(C_BIN)/debugsignal lldb=$(LLVM_X86_DIR)/bin/lldb lldbrun=$(USER_BIN)/lldbrun)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh x86_64 $(ISO64_IMG) $(LLDB64_NATIVE_LOG).disk $(LLDB64_NATIVE_LOG) $(C_BIN)/debugee
 	@echo "lldb64-native-test passed"
 
@@ -10734,11 +10762,36 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
 	@$(call put-program,$(LLDB_A64_LOG).disk,debugee,$(C_A64_BIN)/debugee)
 	$(call sign-disk-for,$(LLDB_A64_LOG).disk,debugee=$(C_A64_BIN)/debugee)
-	@$(KERNEL64_DIR)/scripts/lldb-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_LOG).disk $(LLDB_A64_LOG) $(C_A64_BIN)/debugee
+	@DEBUG_CONNECT=tools/debug-connect.py $(KERNEL64_DIR)/scripts/lldb-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_LOG).disk $(LLDB_A64_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-test passed"
 else
 	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 lldb boot is not run"
 endif
+endif
+
+# debugauth64-test's on AArch64 (debug-auth-1): a virtio-net card for
+# 127.0.0.1, the terminal serial.
+DEBUGAUTH_A64_LOG = $(BUILD_DIR)/aarch64/debugauth.log
+aarch64-debugauth-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(DEBUGAUTH_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGEE_C) -o $(C_A64_BIN)/debugee.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugee.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugee
+	@clang $(TAAJ_A64_CFLAGS) -O0 -g -c $(DEBUGLOOP_C) -o $(C_A64_BIN)/debugloop.o
+	@ld.lld $(filter-out -s,$(TAAJ_A64_LDFLAGS)) $(C_A64_BIN)/debugloop.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/debugloop
+	@clang $(TAAJ_A64_CFLAGS) -c $(LLDB_STAND_IN_C) -o $(C_A64_BIN)/lldb-stand-in.o
+	@ld.lld $(TAAJ_A64_LDFLAGS) $(C_A64_BIN)/lldb-stand-in.o $(C_A64_BIN)/libc.a -o $(C_A64_BIN)/lldb-stand-in
+	@$(call put-program,$(DEBUGAUTH_A64_LOG).disk,debugee,$(C_A64_BIN)/debugee)
+	@$(call put-program,$(DEBUGAUTH_A64_LOG).disk,debugloop,$(C_A64_BIN)/debugloop)
+	@$(call put-program,$(DEBUGAUTH_A64_LOG).disk,lldb,$(C_A64_BIN)/lldb-stand-in)
+	@$(call put-program,$(DEBUGAUTH_A64_LOG).disk,lldbrun,$(A64_USER_BIN)/lldbrun)
+	@$(call put-program,$(DEBUGAUTH_A64_LOG).disk,debugescape,$(A64_USER_BIN)/debugescape)
+	$(call sign-disk-for,$(DEBUGAUTH_A64_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop lldb=$(C_A64_BIN)/lldb-stand-in lldbrun=$(A64_USER_BIN)/lldbrun debugescape=$(A64_USER_BIN)/debugescape)
+	@tools/debugauth-test.sh aarch64 $(KERNEL_A64_IMAGE) $(DEBUGAUTH_A64_LOG).disk $(DEBUGAUTH_A64_LOG)
+	@echo "aarch64-debugauth-test passed"
+else
+	@echo "qemu-system-aarch64, llvm-objcopy, clang or lld not found: the AArch64 debugauth boot is not run"
 endif
 
 # LLDB on TheTaaJ itself, on AArch64 (K262 step 2, k262-2): as
@@ -10760,7 +10813,8 @@ ifeq ($(HAVE_A64)$(HAVE_CC),yesyes)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugloop,$(C_A64_BIN)/debugloop)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,debugsignal,$(C_A64_BIN)/debugsignal)
 	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldb,$(LLVM_A64_DIR)/bin/lldb)
-	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop debugsignal=$(C_A64_BIN)/debugsignal lldb=$(LLVM_A64_DIR)/bin/lldb)
+	@$(call put-program,$(LLDB_A64_NATIVE_LOG).disk,lldbrun,$(A64_USER_BIN)/lldbrun)
+	$(call sign-disk-for,$(LLDB_A64_NATIVE_LOG).disk,debugee=$(C_A64_BIN)/debugee debugloop=$(C_A64_BIN)/debugloop debugsignal=$(C_A64_BIN)/debugsignal lldb=$(LLVM_A64_DIR)/bin/lldb lldbrun=$(A64_USER_BIN)/lldbrun)
 	@TFSTOOL=$(TFSTOOL_RS) tools/lldb-native-test.sh aarch64 $(KERNEL_A64_IMAGE) $(LLDB_A64_NATIVE_LOG).disk $(LLDB_A64_NATIVE_LOG) $(C_A64_BIN)/debugee
 	@echo "aarch64-lldb-native-test passed"
 else
@@ -11410,6 +11464,8 @@ TEST64_PARTS = \
 	debugwait64-test \
 	aarch64-debugwait-test \
 	debugserver64-test \
+	debugauth64-test \
+	aarch64-debugauth-test \
 	lldb64-test \
 	aarch64-lldb-test \
 	sysrq64-test \
