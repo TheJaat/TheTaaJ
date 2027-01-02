@@ -131,6 +131,11 @@ void taaj_window_pace_by_tick(taaj_window *window, int on);
 
 /* Cut as taaj_window_open's title is. */
 void taaj_window_set_title(taaj_window *window, const char *title);
+/* Every move of the pointer over the window (1), as a POINTER event with
+ * buttons 0 when none is held - or only those from a press to its
+ * release (0), as a window starts (widgets-1: libtaajui's tooltips). The
+ * moves come at most one a frame. */
+void taaj_window_motion(taaj_window *window, int on);
 
 /* What the display says (gui::protocol::Event). Kinds not listed - the
  * terminal's own - come as TAAJ_WINDOW_OTHER, to be skipped: a later
@@ -173,6 +178,9 @@ enum taaj_window_kind {
     /* The accent colour (look-1): draw focus rings, selections and the
      * system's marks in it - taaj_ui's theme already does. */
     TAAJ_WINDOW_ACCENT = 20,     /* u.rgb: 0xRRGGBB; high contrast, when on, still wins */
+    /* Reduce motion (widgets-1): while u.on, move nothing by itself - a
+     * busy bar stands still; taaj_ui's progress bars already do. */
+    TAAJ_WINDOW_REDUCE_MOTION = 21, /* u.on: 1 on, 0 off */
 };
 
 /* u.chosen.status (gui::chooser::Status). */

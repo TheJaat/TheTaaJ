@@ -42,6 +42,8 @@ pub enum RawEvent {
     Light(bool),
     /// The accent colour, 0xRRGGBB (look-1, TAAJ_WINDOW_ACCENT).
     Accent(u32),
+    /// Reduce motion on or off (widgets-1).
+    ReduceMotion(bool),
     /// Ctrl+Shift+C (k275-capi-2): the display asks for what is
     /// selected - answered with `Backend::offer`, once, or not at all.
     Copy,
@@ -57,6 +59,9 @@ pub enum RawEvent {
     /// at once - and its name. A pick whose file libc could not give is
     /// FAILED, with no descriptor (-1).
     Chosen { status: u8, fd: i32, name: String },
+    /// A popup of this library's (widgets-1: a drop-down's list, a
+    /// tooltip) ended by the display (TAAJ_WINDOW_POPUP_DONE): why.
+    PopupDone(u8),
     /// Something this library does not use (the reader, frames' answers).
     Other,
     Gone,
@@ -167,6 +172,18 @@ mod libc_windows {
     const KIND_CHOSEN: c_int = 17;
     /// TAAJ_WINDOW_ACCENT (look-1: 20, after PLACED's 19).
     const KIND_ACCENT: c_int = 20;
+    /// TAAJ_WINDOW_REDUCE_MOTION (widgets-1: 21, after ACCENT's 20).
+    const KIND_REDUCE_MOTION: c_int = 21;
+    /// TAAJ_WINDOW_POPUP_DONE (k233-popup-1).
+    const KIND_POPUP_DONE: c_int = 18;
+    /// poll's POLLIN, and its struct pollfd.
+    const POLLIN: i16 = 1;
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
     /// errno's EBUSY and EINVAL, as taaj_window_choose says them.
     const EBUSY: c_int = 16;
     const EINVAL: c_int = 22;
@@ -176,6 +193,10 @@ mod libc_windows {
 
     extern "C" {
         fn taaj_window_open(title: *const c_char, width: u32, height: u32) -> *mut c_void;
+        fn taaj_window_popup(parent: *mut c_void, kind: c_int, edge: c_int, x: i32, y: i32, anchor_width: u32, anchor_height: u32, width: u32, height: u32, title: *const c_char) -> *mut c_void;
+        fn taaj_window_fd(window: *mut c_void) -> c_int;
+        fn taaj_window_motion(window: *mut c_void, on: c_int);
+        fn poll(fds: *mut PollFd, count: core::ffi::c_ulong, timeout: c_int) -> c_int;
         fn taaj_window_close(window: *mut c_void);
         fn taaj_window_pixels(window: *mut c_void, width: *mut u32, height: *mut u32, stride: *mut usize) -> *mut u32;
         fn taaj_window_format(window: *const c_void, format: *mut WindowFormat);
@@ -235,6 +256,63 @@ mod libc_windows {
             }
             self.windows.push(window);
             Some(self.windows.len() - 1)
+        }
+
+        /// A popup of window `parent` (widgets-1; libc's taaj_window_popup):
+        /// `kind` TAAJ_POPUP_MENU or _TOOLTIP, below the anchor (x, y,
+        /// width, height) of the parent's, `size` big. None if refused.
+        pub fn popup(&mut self, parent: usize, kind: i32, anchor: Rect, size: (u32, u32)) -> Option<usize> {
+            let parent = self.window(parent);
+            if parent.is_null() {
+                return None;
+            }
+            // Safety: a handle of ours, a title ended by 0; libc checks the rest.
+            let window = unsafe { taaj_window_popup(parent, kind, 0, anchor.x, anchor.y, anchor.width, anchor.height, size.0, size.1, c"popup".as_ptr()) };
+            if window.is_null() {
+                return None;
+            }
+            if let Some(place) = self.windows.iter().position(|w| w.is_null()) {
+                self.windows[place] = window;
+                return Some(place);
+            }
+            self.windows.push(window);
+            Some(self.windows.len() - 1)
+        }
+
+        /// Every move of the pointer told (the window has tooltips), or
+        /// only those with a button held.
+        pub fn motion(&mut self, id: usize, on: bool) {
+            // Safety: a handle of ours (or NULL, which libc refuses).
+            unsafe { taaj_window_motion(self.window(id), c_int::from(on)) };
+        }
+
+        /// The first of `ids` with an event, waiting at most `timeout_ms`
+        /// (-1: as long as it takes) for one: poll on libc's descriptors,
+        /// so that a window and its popups are waited on together.
+        pub fn wait_any(&mut self, ids: &[usize], timeout_ms: i32) -> Option<usize> {
+            // A long key's later pieces are in libc already: no descriptor
+            // says them.
+            for &id in ids {
+                if self.wait(id, 0) != Wait::Timeout {
+                    return Some(id);
+                }
+            }
+            if timeout_ms == 0 {
+                return None;
+            }
+            let mut fds: [PollFd; 24] = core::array::from_fn(|_| PollFd { fd: -1, events: POLLIN, revents: 0 });
+            for (slot, &id) in fds.iter_mut().zip(ids) {
+                let window = self.window(id);
+                // Safety: a handle of ours (NULL: libc says -1, skipped).
+                slot.fd = if window.is_null() { -1 } else { unsafe { taaj_window_fd(window) } };
+            }
+            let count = ids.len().min(fds.len());
+            // Safety: `count` pollfds of ours.
+            let ready = unsafe { poll(fds.as_mut_ptr(), count as core::ffi::c_ulong, timeout_ms) };
+            if ready <= 0 {
+                return None;
+            }
+            fds[..count].iter().zip(ids).find(|(fd, _)| fd.revents != 0).map(|(_, &id)| id)
         }
 
         pub fn close(&mut self, id: usize) {
@@ -332,6 +410,8 @@ mod libc_windows {
                     9 => RawEvent::Contrast(event.u.on != 0),
                     10 => RawEvent::Light(event.u.on != 0),
                     KIND_ACCENT => RawEvent::Accent(event.u.rgb),
+                    KIND_REDUCE_MOTION => RawEvent::ReduceMotion(event.u.on != 0),
+                    KIND_POPUP_DONE => RawEvent::PopupDone(u8::try_from(event.u.on).unwrap_or(0)),
                     KIND_COPY => RawEvent::Copy,
                     KIND_CUT => RawEvent::Cut,
                     KIND_PASTE => {
@@ -446,6 +526,8 @@ pub mod memory {
         pub open: bool,
         /// The display has gone: every wait says so.
         pub gone: bool,
+        /// A popup (widgets-1): (parent, kind, anchor).
+        pub popup: Option<(usize, i32, Rect)>,
     }
 
     #[derive(Default)]
@@ -469,6 +551,10 @@ pub mod memory {
         pub dones: Vec<(usize, bool)>,
         /// Descriptors this library closed itself.
         pub closed: Vec<i32>,
+        /// The display refuses popups (the window without the focus).
+        pub refuse_popups: bool,
+        /// Each window's hover reports asked on or off, in order.
+        pub motions: Vec<(usize, bool)>,
     }
 
     impl Backend {
@@ -480,8 +566,34 @@ pub mod memory {
             if self.refuse {
                 return None;
             }
-            self.windows.push(Window { title: String::from(title), width, height, pixels: vec![0; width as usize * height as usize], events: VecDeque::new(), damaged: 0, open: true, gone: false });
+            self.windows.push(Window { title: String::from(title), width, height, pixels: vec![0; width as usize * height as usize], events: VecDeque::new(), damaged: 0, open: true, gone: false, popup: None });
             Some(self.windows.len() - 1)
+        }
+
+        pub fn popup(&mut self, parent: usize, kind: i32, anchor: Rect, size: (u32, u32)) -> Option<usize> {
+            if self.refuse_popups || !self.windows.get(parent).is_some_and(|w| w.open) {
+                return None;
+            }
+            let (width, height) = size;
+            self.windows.push(Window { title: String::from("popup"), width, height, pixels: vec![0; width as usize * height as usize], events: VecDeque::new(), damaged: 0, open: true, gone: false, popup: Some((parent, kind, anchor)) });
+            Some(self.windows.len() - 1)
+        }
+
+        pub fn motion(&mut self, id: usize, on: bool) {
+            self.motions.push((id, on));
+        }
+
+        /// The first of `ids` with an event queued; else the clock moves
+        /// on by the time asked, as `wait`.
+        pub fn wait_any(&mut self, ids: &[usize], timeout_ms: i32) -> Option<usize> {
+            if let Some(&id) = ids.iter().find(|&&id| self.windows.get(id).is_some_and(|w| w.open && (w.gone || !w.events.is_empty()))) {
+                return Some(id);
+            }
+            if timeout_ms > 0 {
+                self.now += timeout_ms as u64;
+            }
+            self.timeouts += 1;
+            None
         }
 
         pub fn close(&mut self, id: usize) {

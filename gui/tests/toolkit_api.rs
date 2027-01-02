@@ -38,8 +38,23 @@ enum Part {
 }
 
 /// The files, by the module an application names them by.
-const FILES: [(&str, &str, Part); 4] = [
+const FILES: [(&str, &str, Part); 17] = [
     ("widgets", include_str!("../src/widgets.rs"), Part::All),
+    // The elements of toolkit 3.3 (widgets-1): files of their own,
+    // re-exported as gui::widgets.
+    ("widgets", include_str!("../src/widgets/combo.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/radio.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/tabs.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/check.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/textarea.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/scroll.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/split.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/progress.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/slider.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/spin.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/toolbar.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/date.rs"), Part::All),
+    ("widgets", include_str!("../src/widgets/colour.rs"), Part::All),
     (
         "toolkit",
         include_str!("../src/toolkit.rs"),
@@ -323,6 +338,24 @@ fn the_toolkit_is_as_its_lock_says() {
     }
 }
 
+/// Every file of `gui/src/widgets/` (widgets-1) is in FILES: one left
+/// out would be public, and unlocked.
+#[test]
+fn every_widgets_file_is_read() {
+    let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let listed = include_str!("toolkit_api.rs");
+    let mut count = 0;
+    for entry in std::fs::read_dir(here.join("src/widgets")).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if name.ends_with(".rs") {
+            count += 1;
+            let wanted = format!("include_str!(\"../src/widgets/{name}\")");
+            assert!(listed.contains(&wanted), "gui/src/widgets/{name} is not in FILES: its interface would not be locked");
+        }
+    }
+    assert!(count >= 1);
+}
+
 #[test]
 fn the_interface_is_read_whole() {
     let items = current();
@@ -344,6 +377,13 @@ fn the_interface_is_read_whole() {
         "toolkit: Theme::pub fn role(&self, role: Role) -> u32",
         "toolkit: Theme::pub fn metric(&self, metric: Metric) -> u32",
         "toolkit: Theme::pub fn of(format: Format, looks: Looks) -> Theme",
+        // toolkit 3.3 (widgets-1): the elements' own files, and what
+        // the form and the App gained.
+        "widgets: ComboBox::pub fn new(rect: Rect, items: &[&str]) -> ComboBox",
+        "widgets: #[non_exhaustive] pub enum Control",
+        "widgets: Form::pub fn add(&mut self, control: Control) -> usize",
+        "app: App.pub control: bool",
+        "app: App::pub fn handle(&mut self, form: &mut Form, event: &AppEvent) -> FormEvent",
     ] {
         assert!(items.contains(wanted), "{wanted} is not read; read: {items:#?}");
     }

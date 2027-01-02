@@ -1263,6 +1263,8 @@ APP_PROGRAMS += clock
 APP_PROGRAMS += calendar
 # The app guide's example (K275, toolkit-1): edit-test starts it.
 APP_PROGRAMS += greet
+# The toolkit's elements in one window (widgets-1): gui-test drives it.
+APP_PROGRAMS += widgets
 # A window drawn at its monitor's scale, that takes dropped files
 # (desktop-k232-1): monitors64-test drives it; the app guide's example.
 APP_PROGRAMS += sharp
@@ -7337,7 +7339,7 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# here (languages64-test has them): kana converts a word at a time.
 	@# wallcheck: the sealed-wallpaper check (desktop-basics-1 round 2).
 	@# Its own size, GUI64_DISK_BLOCKS (stack-batch-2): 48 MiB.
-	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
+	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck widgets)
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
@@ -7368,7 +7370,8 @@ browse64-test: iso64 cprogs64 tfstool-rs
 aarch64-gui-test: kernel-aarch64 user-aarch64 cprogs-aarch64 taajui-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@# widgets (widgets-1): the toolkit's elements, gui-test's last boot.
+	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),,widgets)
 	$(call put-menu-package,$(GUI_A64_LOG).disk,$(A64_USER_BIN))
 	$(call put-notes,$(GUI_A64_LOG).disk,$(C_A64_BIN)/notes)
 	$(call put-open-files,$(GUI_A64_LOG).disk)

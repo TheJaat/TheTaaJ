@@ -1881,6 +1881,33 @@ impl Accent {
     }
 }
 
+/// Server to program: kind 31 (REDUCE_MOTION, widgets-1, K231), reduce motion 1 on, 0 off: while on, the program moves nothing by itself (a busy progress bar stands still, striped). Sent as Accent is: to every window when it changes, and to a new one after Opened while it is on; to every kept window after the display restarts. A program that does not know it moves as before. (30 is ACCENT; provisional.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReduceMotion {
+    pub kind: u8,
+    pub on: u8,
+}
+
+impl ReduceMotion {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.kind)?;
+        put_u8(out, &mut at, self.on)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        let kind = get_u8(message, &mut at)?;
+        let on = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(ReduceMotion { kind, on })
+    }
+}
+
 /// Server to program, on a popup's channel: kind 28 (POPUP_DONE, k233-popup-1) - the popup ended: `why` 1 a press outside its chain, 2 its parent changed (closed, moved, resized, put away, lost the focus; the screens changed, a system screen came up), 3 another took its place. It is off the screen already; the server closes its end of the channel next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupDone {
@@ -2453,6 +2480,10 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Accent::decode(&out[..n]), Some(sent));
         assert_eq!(Accent::decode(&out[..n + 1]), None);
+        let sent = ReduceMotion { kind: 7, on: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(ReduceMotion::decode(&out[..n]), Some(sent));
+        assert_eq!(ReduceMotion::decode(&out[..n + 1]), None);
         let sent = PopupDone { kind: 7, why: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(PopupDone::decode(&out[..n]), Some(sent));

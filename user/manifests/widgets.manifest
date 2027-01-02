@@ -1,0 +1,3 @@
+# widgets (widgets-1): the toolkit's elements in one window - a window, and
+# nothing else.
+uses windows

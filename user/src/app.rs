@@ -9,10 +9,11 @@ use alloc::vec::Vec;
 use gfx::{Format, Rect, Surface};
 use image::{Limits, Picture};
 use gui::glyphs::Glyphs;
-use gui::protocol::{Event, SHIFT};
+use gui::protocol::{Event, PopupAsk, CONTROL, SHIFT};
 use gui::text::{Key, Keys};
 use gui::toolkit::{Looks, Theme};
-use gui::widgets::Form;
+use gui::tooltip::Tooltips;
+use gui::widgets::{Form, FormEvent, OpenList};
 
 use crate::app_wait::{self, Woke};
 use crate::window::{Window, WindowError, MESSAGE};
@@ -90,6 +91,9 @@ pub struct App {
     keys: Keys,
     /// Shift held, as last told.
     pub shift: bool,
+    /// Ctrl held, as last told (toolkit 3.3): for `Form::key_with` -
+    /// Ctrl+Tab and Ctrl+Page Up/Down turn a form's tabs.
+    pub control: bool,
     /// The screen reader is on (K127): what the application shows as it
     /// changes may be said, through `say`.
     pub reader: bool,
@@ -99,6 +103,8 @@ pub struct App {
     /// The accent colour, 0xRRGGBB, as last told (look-1,
     /// `Event::Accent`): `theme` is made with it.
     accent: u32,
+    /// Reduce motion, as last told (widgets-1, `Event::ReduceMotion`).
+    reduce_motion: bool,
     /// How text is drawn, as last told (K231, m8-small-1): put on the
     /// glyphs before each draw, as they may be made (by the widgets, or
     /// the program's own with the disk's fonts) after the display said.
@@ -106,13 +112,64 @@ pub struct App {
     /// Drops taken (K233, small-power-1: `take_drops`), and of which
     /// kinds (empty: any file); None, not taken.
     drops: Option<String>,
+    /// A form's drop-down list and tooltips, in popups of the display's
+    /// (widgets-1).
+    popups: Popups,
+}
+
+/// What `App` keeps of a form's popups (widgets-1): the open drop-down's
+/// list and the tooltip, each a popup window of the display's (K233).
+#[derive(Default)]
+struct Popups {
+    /// The list's popup and the list it shows (its place and size: a
+    /// popup cannot be moved or resized, so another is another popup).
+    list: Option<(Window, OpenList)>,
+    /// The list the display refused a popup for (the window without the
+    /// focus, too wide): drawn over the window instead, and not asked
+    /// again while it stays so.
+    refused: Option<OpenList>,
+    /// The form had an open list at the last draw: Escape closes it.
+    list_open: bool,
+    /// Escape or the display ended the list: the form is told at the
+    /// next draw (`Form::end_list`).
+    end_list: bool,
+    /// The tooltip's popup.
+    tip: Option<Window>,
+    /// When tooltips show (gui::tooltip).
+    tips: Tooltips,
+    /// The display was asked for the pointer's every move (the form has
+    /// tooltips).
+    motion: bool,
+    /// Tab came since the last draw: a focus moved is the keys' (its
+    /// tooltip shows), not a press's or the program's.
+    tabbed: bool,
+    /// The left button at the last pointer report: a press is its going
+    /// down.
+    buttons: u8,
+    /// `App::show_tip`, set by the first form drawn (widgets-1): reached
+    /// from `next` only through this, so a program that draws no form
+    /// links neither the tooltip's drawing nor the text it pulls in -
+    /// about 420 KB that filled the boot tests' disks.
+    show_tip: Option<fn(&mut App)>,
+}
+
+impl Popups {
+    /// Whether `next` must wait on more than the window.
+    fn busy(&self) -> bool {
+        self.list.is_some() || self.tip.is_some() || self.tips.due().is_some()
+    }
+}
+
+/// Milliseconds of the monotonic clock: the tooltips' time.
+fn now_ms() -> u64 {
+    crate::monotonic_ns() / 1_000_000
 }
 
 impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -167,7 +224,7 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
     }
 
     /// The theme for what the program was told: its looks and the
@@ -244,10 +301,14 @@ impl App {
         let theme = self.theme;
         let format = self.format;
         self.subpixel_glyphs();
+        let inline = self.before_form(form);
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         form.draw(&mut surface, &theme, &mut self.glyphs, &format);
         also(&mut surface, &theme, &mut self.glyphs, &format);
+        if inline {
+            form.draw_popup(&mut surface, &theme, &mut self.glyphs, &format, None);
+        }
         self.window.damage(bounds);
     }
 
@@ -280,6 +341,16 @@ impl App {
             if !self.pending.is_empty() {
                 return self.pending.remove(0);
             }
+            // A drop-down's list or a tooltip open, or a tooltip waiting
+            // for its moment (widgets-1): their channels and the
+            // tooltip's time are waited on with the window's.
+            if self.popups.busy() {
+                match self.next_or(&[], None) {
+                    Next::Event(event) => return event,
+                    Next::Failed(_) => return AppEvent::Gone,
+                    Next::Ready(_) | Next::Timeout => continue,
+                }
+            }
             let mut buffer = [0u8; MESSAGE];
             let event = match self.window.event(&mut buffer) {
                 Ok(event) => event,
@@ -311,13 +382,43 @@ impl App {
     /// window's channel takes one of the kernel's places.
     pub fn next_or(&mut self, extra: &[crate::Handle], until: Option<u64>) -> Next {
         assert!(extra.len() <= app_wait::extra_max(abi::WAIT_HANDLES_MAX as usize), "App::next_or: more handles than one wait takes");
-        // Made once per call, not per message: a wait that goes on reuses it.
-        let handles = app_wait::handles(extra, self.window.handle());
+        // Made once per call, not per message: a wait that goes on reuses
+        // it. The popups' channels (widgets-1) go after the window's, so
+        // the extra handles' indices are as the program gave them - and
+        // only if there is room: with the kernel's every place taken by
+        // the program's handles, a popup's keys wait for the window's
+        // next message.
+        let mut handles = app_wait::handles(extra, self.window.handle());
+        let base = handles.len();
+        let room = abi::WAIT_HANDLES_MAX as usize - base;
         loop {
             if !self.pending.is_empty() {
                 return Next::Event(self.pending.remove(0));
             }
-            let ready = match until {
+            handles.truncate(base);
+            let mut list_at = None;
+            let mut tip_at = None;
+            if let Some((popup, _)) = &self.popups.list {
+                if handles.len() - base < room {
+                    list_at = Some(handles.len());
+                    handles.push(popup.handle());
+                }
+            }
+            if let Some(popup) = &self.popups.tip {
+                if handles.len() - base < room {
+                    tip_at = Some(handles.len());
+                    handles.push(popup.handle());
+                }
+            }
+            // A tooltip waiting: the wait ends when it is due (in ticks,
+            // rounded up), or at `until`, whichever is first.
+            let tip_due = self.popups.tips.due();
+            let tip_tick = tip_due.map(|due| crate::ticks() + due.saturating_sub(now_ms()).div_ceil(1000 / abi::TICKS_PER_SECOND));
+            let deadline = match (until, tip_tick) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let ready = match deadline {
                 Some(at) => crate::object_wait_until(&handles, at),
                 None => crate::object_wait(&handles).map(Some),
             };
@@ -325,25 +426,90 @@ impl App {
                 Ok(ready) => ready,
                 Err(error) => return Next::Failed(error),
             };
-            match app_wait::woke(ready, extra.len()) {
-                Woke::Timeout => return Next::Timeout,
-                Woke::Extra(index) => return Next::Ready(index),
-                Woke::Window => {
-                    // One message only: the channel was ready, so this
-                    // does not wait; another is waited for above.
-                    let mut buffer = [0u8; MESSAGE];
-                    match self.window.event_once(&mut buffer) {
-                        Ok(Some(event)) => {
-                            if let Some(event) = self.turn(event) {
-                                return Next::Event(event);
-                            }
+            match ready {
+                None => {
+                    if tip_due.is_some_and(|due| now_ms() >= due) {
+                        match self.popups.show_tip {
+                            Some(show) => show(self),
+                            None => self.popups.tips.dismiss(),
                         }
-                        // A message this library cannot read: skipped.
-                        Ok(None) => {}
-                        Err(_) => return Next::Event(AppEvent::Gone),
+                        continue;
+                    }
+                    if until.is_some_and(|at| crate::ticks() >= at) {
+                        return Next::Timeout;
                     }
                 }
+                Some(index) if Some(index) == list_at => {
+                    if let Some(event) = self.list_message() {
+                        return Next::Event(event);
+                    }
+                }
+                Some(index) if Some(index) == tip_at => self.tip_message(),
+                Some(index) => match app_wait::woke(Some(index), extra.len()) {
+                    Woke::Timeout => return Next::Timeout,
+                    Woke::Extra(index) => return Next::Ready(index),
+                    Woke::Window => {
+                        // One message only: the channel was ready, so this
+                        // does not wait; another is waited for above.
+                        let mut buffer = [0u8; MESSAGE];
+                        match self.window.event_once(&mut buffer) {
+                            Ok(Some(event)) => {
+                                if let Some(event) = self.turn(event) {
+                                    return Next::Event(event);
+                                }
+                            }
+                            // A message this library cannot read: skipped.
+                            Ok(None) => {}
+                            Err(_) => return Next::Event(AppEvent::Gone),
+                        }
+                    }
+                },
             }
+        }
+    }
+
+    /// One message of the drop-down list's popup (widgets-1): its keys
+    /// are the window's (the display sends a window's keys to its open
+    /// menu); its pointer is given as if on the list over the window,
+    /// where the form looks for it (`ComboBox::list_rect`); its end - a
+    /// press outside, the window moved or without the focus - ends the
+    /// list (`AppEvent::Theme`: draw again).
+    fn list_message(&mut self) -> Option<AppEvent> {
+        let mut buffer = [0u8; MESSAGE];
+        let (result, at) = match &self.popups.list {
+            Some((popup, open)) => (popup.event_once(&mut buffer), open.rect),
+            None => return None,
+        };
+        match result {
+            Ok(Some(event @ (Event::Key(_) | Event::KeyCode { .. }))) => self.turn(event),
+            Ok(Some(Event::Pointer { x, y, buttons })) => Some(AppEvent::Pointer { x: at.x + x, y: at.y + y, buttons }),
+            Ok(Some(Event::Wheel { x, y, clicks })) => Some(AppEvent::Wheel { x: at.x + x, y: at.y + y, clicks }),
+            Ok(Some(Event::PopupDone(_))) | Err(_) => self.end_list(b"[app] list ended by the display\n"),
+            Ok(_) => None,
+        }
+    }
+
+    /// The open list ended by the App itself: its popup closed, the form
+    /// told at the next draw, the program told to draw.
+    fn end_list(&mut self, why: &[u8]) -> Option<AppEvent> {
+        self.popups.list = None;
+        self.popups.refused = None;
+        if !core::mem::take(&mut self.popups.list_open) {
+            return None;
+        }
+        let _ = crate::debug_write(why);
+        self.popups.end_list = true;
+        Some(AppEvent::Theme)
+    }
+
+    /// One message of the tooltip's popup: its end (any press, the
+    /// window changed) sends the tooltip away; nothing else matters.
+    fn tip_message(&mut self) {
+        let mut buffer = [0u8; MESSAGE];
+        let Some(popup) = &self.popups.tip else { return };
+        if matches!(popup.event_once(&mut buffer), Ok(Some(Event::PopupDone(_))) | Err(_)) {
+            self.popups.tip = None;
+            self.popups.tips.dismiss();
         }
     }
 
@@ -354,20 +520,42 @@ impl App {
     fn turn(&mut self, event: Event<'_>) -> Option<AppEvent> {
         match event {
             Event::Key(bytes) => {
+                if self.popups.tips.key() {
+                    self.popups.tip = None;
+                }
                 let bytes: Vec<u8> = bytes.to_vec();
                 for byte in bytes {
                     if let Some(key) = self.keys.feed(byte) {
+                        self.popups.tabbed |= key == Key::Tab;
                         self.pending.push(AppEvent::Key(key));
                     }
                 }
             }
             Event::KeyCode { code, down, modifiers } => {
                 self.shift = modifiers & SHIFT != 0;
+                self.control = modifiers & CONTROL != 0;
                 if code == ESCAPE && down {
+                    // An open drop-down's list or a shown tooltip takes
+                    // Escape (widgets-1): the program's own Escape (often
+                    // "close") is not run for it.
+                    if self.popups.list_open {
+                        return self.end_list(b"[app] list closed by Escape\n");
+                    }
+                    if self.popups.tips.escape() {
+                        self.popups.tip = None;
+                        return None;
+                    }
                     return Some(AppEvent::Escape);
                 }
             }
-            Event::Pointer { x, y, buttons } => return Some(AppEvent::Pointer { x, y, buttons }),
+            Event::Pointer { x, y, buttons } => {
+                let pressed = buttons & gui::desktop::LEFT != 0 && self.popups.buttons & gui::desktop::LEFT == 0;
+                self.popups.buttons = buttons;
+                if self.popups.tips.pointer(x, y, pressed, now_ms()) {
+                    self.popups.tip = None;
+                }
+                return Some(AppEvent::Pointer { x, y, buttons });
+            }
             Event::Wheel { x, y, clicks } => return Some(AppEvent::Wheel { x, y, clicks }),
             Event::Focus(focused) => return Some(AppEvent::Focus(focused)),
             Event::Close => return Some(AppEvent::Close),
@@ -383,6 +571,14 @@ impl App {
             Event::Contrast(on) if on == self.looks.contrast => {}
             Event::Light(on) if on == self.looks.light => {}
             Event::Accent(rgb) if rgb == self.accent => {}
+            Event::ReduceMotion(on) if on == self.reduce_motion => {}
+            // Reduce motion (widgets-1): what moves by itself stands still
+            // - drawn again, for a busy progress bar to show so.
+            Event::ReduceMotion(on) => {
+                self.reduce_motion = on;
+                let _ = crate::debug_write(if on { b"[app] reduce motion on\n" } else { b"[app] reduce motion off\n" });
+                return Some(AppEvent::Theme);
+            }
             Event::Redraw => {
                 let _ = crate::debug_write(b"[app] asked to draw again\n");
                 return Some(AppEvent::Theme);
@@ -480,10 +676,144 @@ impl App {
         let theme = self.theme;
         let format = self.format;
         self.subpixel_glyphs();
+        let inline = self.before_form(form);
         let mut surface = self.window.surface();
         surface.fill(bounds, theme.panel);
         form.draw(&mut surface, &theme, &mut self.glyphs, &format);
+        if inline {
+            form.draw_popup(&mut surface, &theme, &mut self.glyphs, &format, None);
+        }
         self.window.damage(bounds);
+    }
+
+    /// Control `index` of `form` drawn again alone, and only its place
+    /// shown (toolkit 3.3): a busy bar's frame, 20 times a second, without
+    /// drawing the window. With a drop-down's list open over the form, all
+    /// of it (`draw`): the list may lie over the control.
+    pub fn draw_control(&mut self, form: &Form, index: usize) {
+        if form.popup().is_some() {
+            self.draw(form);
+            return;
+        }
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = self.window.surface();
+        if let Some(rect) = form.draw_control(index, &mut surface, &theme, &mut self.glyphs, &format) {
+            self.window.damage(rect);
+        }
+    }
+
+    /// Whether what moves by itself - a busy progress bar's band, an
+    /// animation of the program's - should stand still (toolkit 3.3,
+    /// widgets-1): the user asked for reduce motion, or high contrast is
+    /// on (a moving band is hard to follow there). `ProgressBar::set_still`
+    /// takes it.
+    pub fn still(&self) -> bool {
+        self.reduce_motion || self.looks.contrast
+    }
+
+    /// A key, the pointer, the wheel or Escape given to `form` (toolkit
+    /// 3.3), as the guide's loop does by hand - with Shift and Ctrl as
+    /// held: what the form says happened. Any other event: `Redraw` for
+    /// `Theme`, else `Nothing`.
+    pub fn handle(&mut self, form: &mut Form, event: &AppEvent) -> FormEvent {
+        match *event {
+            AppEvent::Key(key) => form.key_with(key, self.shift, self.control),
+            AppEvent::Pointer { x, y, buttons } => form.pointer(x, y, buttons),
+            AppEvent::Wheel { x, y, clicks } => form.wheel(x, y, i32::from(clicks)),
+            AppEvent::Escape => form.escape(),
+            AppEvent::Theme => FormEvent::Redraw,
+            _ => FormEvent::Nothing,
+        }
+    }
+
+    /// Before `form` is drawn (widgets-1): a list Escape or the display
+    /// ended is ended in the form; the open drop-down's list shown in a
+    /// popup of the display's - or, refused, said to be drawn over the
+    /// window (true); the tooltips taken as the form has them now.
+    fn before_form(&mut self, form: &Form) -> bool {
+        self.popups.show_tip = Some(App::show_tip);
+        if core::mem::take(&mut self.popups.end_list) {
+            form.end_list();
+        }
+        let now = now_ms();
+        let tips = &mut self.popups.tips;
+        tips.set(form.tooltips().map(|tip| (tip.index as u64, tip.anchor, tip.text)));
+        tips.focus(form.focus().map(|focus| focus as u64), core::mem::take(&mut self.popups.tabbed), now);
+        if tips.any() != self.popups.motion {
+            self.popups.motion = tips.any();
+            self.window.motion(self.popups.motion);
+        }
+        if !tips.shown() {
+            self.popups.tip = None;
+        }
+        let open = form.popup();
+        let was_open = core::mem::replace(&mut self.popups.list_open, open.is_some());
+        let Some(open) = open else {
+            if was_open {
+                let _ = crate::debug_write(b"[app] list closed\n");
+            }
+            self.popups.list = None;
+            self.popups.refused = None;
+            return false;
+        };
+        if self.popups.list.as_ref().is_some_and(|(_, shown)| *shown != open) {
+            self.popups.list = None;
+        }
+        if self.popups.list.is_none() && self.popups.refused != Some(open) {
+            let ask = PopupAsk { kind: gui::popup::Kind::Menu, edge: gui::popup::Edge::Below, x: open.anchor.x, y: open.anchor.y, anchor_width: open.anchor.width, anchor_height: open.anchor.height, width: open.rect.width, height: open.rect.height, title: b"list" };
+            match self.window.popup(&ask) {
+                Ok(popup) => {
+                    let _ = crate::debug_write(b"[app] list shown in a popup\n");
+                    self.popups.list = Some((popup, open));
+                }
+                Err(_) => {
+                    let _ = crate::debug_write(b"[app] list drawn over the window: the display gave no popup\n");
+                    self.popups.refused = Some(open);
+                }
+            }
+        }
+        let (theme, format) = (self.theme, self.format);
+        match self.popups.list.as_mut() {
+            Some((popup, _)) => {
+                let mut surface = popup.surface();
+                form.draw_popup(&mut surface, &theme, &mut self.glyphs, &format, Some((0, 0)));
+                popup.damage(Rect::new(0, 0, open.rect.width, open.rect.height));
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// The tooltip due now shown in a popup under its widget (refused:
+    /// not shown).
+    fn show_tip(&mut self) {
+        // Not over an open list: a second popup of the window would end
+        // the list's (the display keeps one per window: "replaced").
+        if self.popups.list_open {
+            self.popups.tips.dismiss();
+            return;
+        }
+        let Some((anchor, text)) = self.popups.tips.take_due(now_ms()) else { return };
+        let cell = self.theme.metric(gui::toolkit::Metric::CellWidth);
+        let line = self.theme.metric(gui::toolkit::Metric::TextHeight);
+        let (width, height) = Tooltips::size(text, cell, line);
+        let ask = PopupAsk { kind: gui::popup::Kind::Tooltip, edge: gui::popup::Edge::Below, x: anchor.x, y: anchor.y, anchor_width: anchor.width, anchor_height: anchor.height, width, height, title: b"tooltip" };
+        let Ok(mut popup) = self.window.popup(&ask) else {
+            self.popups.tips.dismiss();
+            return;
+        };
+        let theme = self.theme;
+        let format = self.format;
+        let mut surface = popup.surface();
+        let all = Rect::new(0, 0, width, height);
+        surface.fill(all, theme.border);
+        surface.fill(Rect::new(1, 1, width - 2, height - 2), theme.button);
+        let margin = gui::tooltip::MARGIN as i32;
+        gui::widgets::text_line(&mut surface, margin, margin, text, gui::tooltip::CELLS_MAX, theme.button_text, &mut self.glyphs, &format);
+        popup.damage(all);
+        let _ = crate::debug_write(b"[app] tooltip shown\n");
+        self.popups.tip = Some(popup);
     }
 }
 
