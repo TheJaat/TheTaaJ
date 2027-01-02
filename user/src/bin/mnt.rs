@@ -572,6 +572,10 @@ impl Store for Later<'_> {
         self.seen().holds_changes()
     }
 
+    fn streams(&self) -> bool {
+        self.seen().streams()
+    }
+
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.seen().cache_counts()
     }

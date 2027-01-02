@@ -4,5 +4,7 @@ uses windows
 uses files
 uses tmp
 uses mnt
+# SMB shares mounted (smb-1, K302): /mnt/smb.
+uses smb
 uses dev
 uses proc

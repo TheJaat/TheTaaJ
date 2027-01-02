@@ -1208,7 +1208,7 @@ impl Nodes {
             .and_then(|request| self.resolve(id, request.name).map(|(path, access)| (request, path, access)));
         match resolved {
             Ok((request, path, access)) => {
-                let existed = self.watching && store.stat(&path).is_ok();
+                let existed = self.watching && store.streams() && store.stat(&path).is_ok();
                 let opened = crate::open_stream_request(store, access, &Request { name: &path, ..request }, reply);
                 // An output stream's file is made or emptied as it opens.
                 if self.watching && matches!(opened.1, Some(Stream::Out { .. })) {

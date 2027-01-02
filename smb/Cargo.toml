@@ -1,0 +1,10 @@
+[package]
+name = "smb"
+version = "0.1.0"
+edition = "2021"
+description = "An SMB 3.1.1 client (smb-1, K302): the messages, strictly parsed; SPNEGO and NTLMv2; signing, encryption and pre-authentication integrity; a session over any transport - for the smbfs service"
+publish = false
+
+[dependencies]
+# `legacy`: MD4 and MD5 - NTLMv2's NT hash and its HMAC-MD5s (smb-1).
+crypto = { path = "../crypto", features = ["legacy"] }

@@ -131,6 +131,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("sharp", include_str!("sharp.manifest")),
     ("shrinkfs", include_str!("shrinkfs.manifest")),
     ("signcheck", include_str!("signcheck.manifest")),
+    ("smb", include_str!("smb.manifest")),
     ("snap", include_str!("snap.manifest")),
     ("snapcheck", include_str!("snapcheck.manifest")),
     ("sound", include_str!("sound.manifest")),

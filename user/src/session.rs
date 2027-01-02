@@ -47,7 +47,11 @@ use crate::{println, Handle};
 /// - `mdns.publish` (mdns-1): announces a service of this machine's on
 ///   the link, under a name of the caller's choosing - one that may be
 ///   another machine's printer's. `mdns` (asking) is everyone's.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin", "net.admin", "wlan", "mdns.publish"];
+/// - `smb`, `smb.look`, `smb.admin` (smb-1, K302): the SMB shares an
+///   administrator mounted, with the account and password they typed -
+///   another machine's files, reached as that account. A user mounting
+///   or reading them would act as someone else on that server.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin", "net.admin", "wlan", "mdns.publish", "smb", "smb.look", "smb.admin"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

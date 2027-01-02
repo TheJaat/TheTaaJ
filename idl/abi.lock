@@ -1149,3 +1149,8 @@ mdns 1 Service reply status:u8 port:u16 host:text8 addresses:bytes8 txt:bytes
 mdns 1 Published reply status:u8 instance:text
 net 1 MdnsBind 30 &answer &socket
 net 1 MdnsDatagram reply interface:u8 flags:u8 hops:u8 address_first:u64 address_last:u64 port:u16 data:bytes
+smb 1 Version 0 version:u16 &answer
+smb 1 Mount 1 server:text8 port:u16 share:text8 name:text8 user:text8 domain:text8 flags:u8 password:bytes &answer
+smb 1 Unmount 2 name:text8 &answer
+smb 1 Mounts 3 &answer
+smb 1 Answer reply status:u8 text:text

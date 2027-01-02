@@ -96,6 +96,8 @@ wifi = { path = "../wifi", features = ["sim"] }
 # WireGuard (wireguard-1): the protocol, for the `wireguard` service and
 # the `wg` command.
 wireguard = { path = "../wireguard", features = ["audited"] }
+# SMB 3.1.1 shares (smb-1, K302): smbfs.
+smb = { path = "../smb" }
 e1000 = { path = "../e1000" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }

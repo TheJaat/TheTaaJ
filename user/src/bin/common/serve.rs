@@ -2171,6 +2171,20 @@ pub trait Extra<S> {
     /// group of requests and every commit on its own (fs keeps the
     /// disk's key again when a commit moved its generation, k109key-2).
     fn between(&mut self, _store: &mut S) {}
+    /// Called as each piece of clients' work begins: a wake of the loop
+    /// (`serve_one`), a request on a channel or a ring's requests (up to
+    /// TAKE_MAX, whose answers all go after the turn - so one piece),
+    /// each after the output streams are emptied. smbfs, its only user,
+    /// gives each its own time with the server (smb-1); it serves no
+    /// streams (`Store::streams`).
+    fn request(&mut self, _store: &mut S) {}
+}
+
+/// `Extra::request`, where there is an Extra.
+fn request_begins<S: Store>(service: &mut Service<S>) {
+    if let Some(extra) = service.extra.as_mut() {
+        extra.request(service.store);
+    }
 }
 
 impl Times {
@@ -3266,6 +3280,7 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
     // Output streams emptied into their files first, as before any
     // request (`serve_request`).
     empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    request_begins(service);
     let mut took = 0;
     while took < TAKE_MAX {
         match service.rings[index].served.take(&mut service.message) {
@@ -3841,6 +3856,7 @@ fn send_ring_answers<S: Store>(service: &mut Service<S>, refused: Option<Status>
 /// goes once its group is on the disk. The channel is bound again if it
 /// stays.
 fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
+    request_begins(service);
     // (A stream's bytes, or a wake for nothing: OTHER in the times.)
     service.times.op = 0;
     // Changes are noted only while someone watches (J69), or copies are
@@ -4009,6 +4025,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // its file: a program that waited for another to end, and then reads
     // what it wrote, finds all of it there.
     empty_outputs(service.name, service.store, &mut service.nodes, &mut service.shared, &mut service.streams, &mut service.message);
+    request_begins(service);
     service.times.lap(OUTPUTS);
     let node = match from {
         0 => ROOT,

@@ -471,6 +471,8 @@ const DELEGABLE_HANDLES: &[&str] = &[
     "tmp.look.out",
     "mnt.out",
     "mnt.look.out",
+    "smb.out",
+    "smb.look.out",
     "efi.out",
     "efi.look.out",
     "dev.out",
@@ -3443,6 +3445,12 @@ fn main() -> i64 {
     // "nic.wg", and its own requests, as "wireguard", for `wg`.
     let Ok((wireguard_nic_in, wireguard_nic_out)) = keeper.pair("wireguard.nic.in") else { return 2 };
     let Ok((wireguard_in, wireguard_out)) = keeper.pair("wireguard.in") else { return 2 };
+    // smbfs's (smb-1, K302): SMB shares as files, served as "smb" and
+    // "smb.look" (mounted at /mnt/smb), and its mounts' requests, as
+    // "smb.admin", for the `smb` command.
+    let Ok((smb_in, smb_out)) = keeper.pair("smb.in") else { return 2 };
+    let Ok((smb_look_in, smb_look_out)) = keeper.pair("smb.look.in") else { return 2 };
+    let Ok((smb_admin_in, smb_admin_out)) = keeper.pair("smb.admin.in") else { return 2 };
     // And its administration (bt-le-1), served as "bluetooth.admin":
     // pairing and bonds, for what the user runs.
     let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
@@ -3491,7 +3499,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 206] = [
+    let named: [(&str, Handle); 212] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3640,6 +3648,12 @@ fn main() -> i64 {
         ("wireguard.nic.out", wireguard_nic_out),
         ("wireguard.in", wireguard_in),
         ("wireguard.out", wireguard_out),
+        ("smb.in", smb_in),
+        ("smb.out", smb_out),
+        ("smb.look.in", smb_look_in),
+        ("smb.look.out", smb_look_out),
+        ("smb.admin.in", smb_admin_in),
+        ("smb.admin.out", smb_admin_out),
         ("bluetooth.admin.in", bluetooth_admin_in),
         ("bluetooth.admin.out", bluetooth_admin_out),
         ("bluetooth.audio.in", bluetooth_audio_in),

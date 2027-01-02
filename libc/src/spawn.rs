@@ -1217,11 +1217,17 @@ fn standard_for(actions: &[Action]) -> Result<Standard, c_int> {
                     if flags & crate::descriptors::O_NOFOLLOW != 0 && matches!(files.lstat(path), Ok((taaj::files::Kind::Symlink, _))) {
                         return Err(crate::errno::ELOOP);
                     }
-                    if reads && flags & O_CREAT != 0 && files.stat(path).is_err() {
-                        files.append(path, &[]).map_err(reason)?;
-                    }
                     let stream = if reads {
-                        files.stream_in(path)
+                        // O_CREAT: the file made only once the stream is
+                        // known to be served - a store that serves none
+                        // (smbfs, smb-1) refuses with the file untouched.
+                        match files.stream_in(path) {
+                            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) if flags & O_CREAT != 0 => {
+                                files.append(path, &[]).map_err(reason)?;
+                                files.stream_in(path)
+                            }
+                            other => other,
+                        }
                     } else {
                         if flags & O_CREAT == 0 {
                             files.stat(path).map_err(reason)?;

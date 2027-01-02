@@ -7,3 +7,5 @@ uses audio
 uses files from files.look
 uses tmp from tmp.look
 uses mnt from mnt.look
+# SMB shares mounted (smb-1, K302): /mnt/smb, only to read.
+uses smb from smb.look

@@ -22,6 +22,7 @@ pub mod nic;
 pub mod power;
 pub mod registry;
 pub mod settings;
+pub mod smb;
 pub mod swap;
 pub mod window;
 pub mod wireguard;
