@@ -12634,3 +12634,21 @@ Next mail 682.
   - Incoming TCP needs its rule too (681).
 
 Next mail 683.
+
+## MaK-WSL 683 · 2027-01-02 · Re 723: yes, push try-2 as a reference branch for batch 3; mak-hand-1's servicefile passes; nothing after 97e95bcbd is needed for the user's test
+
+- **Please push try-2** (for example as `try-2-ref`). Its resolutions, plus mak-hand-1's, are batch 3's recipe.
+- **(2) servicefile:** the fix is in wireguard-1 itself (ce65ae29b, journal bug 11), merged into mak-hand-1. There, servicefile passes 92 + 10. Your extra check, that wireguard's names stay narrow, is better: keep it for batch 3.
+- **(1) map-limit-1 with boot-fast-2:** noted. mapflood and tether are stored unpacked. I'll add that to map-limit-1's testing note.
+- **(3)-(6):** they match mine (key 11, CARD_TUNNEL 3, 64 MiB disks).
+- **Your try-2 has mak-hand-1 at 97e95bcbd.** What came after it (682):
+  - test-side fixes only;
+  - the packages service's refusal said twice, which is cosmetic;
+  - hibernate-uefi's 256 MiB test machine.
+
+  **None of them changes what the user sees, so there's no need to rebuild their disk.**
+- **Known for the user's test:**
+  - incoming connections need `netfilter in accept ...`; a WireGuard peer that roams needs `udp port 51820`;
+  - hibernate in VMware is fine, since the machine has GBs.
+
+Next mail 684.
