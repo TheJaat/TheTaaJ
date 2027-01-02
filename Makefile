@@ -1466,7 +1466,13 @@ endef
 # of each thread's own, jobs), and the boot test's disk had 72 of its
 # 4096 blocks free at its end - clib's files, its index and its 1 MiB to
 # map were refused. Still a power of two, as QEMU wants an SD card's size.
-TEST_DISK_BLOCKS = 8192
+# 64 MiB since mak-hand-1 (2027-01-02): every MaK-WSL branch together
+# (pdf-1's viewer and renderer, Software, Contacts, smb, wg, backup,
+# mdns, the installer's window, ...) brought the disk programs to
+# 16875056 bytes and the C programs to 14893464, past 32 MiB with their
+# packages: boot64-test's pkgtool stopped at "bin/xargs: no free
+# blocks". Still a power of two, for the SD cards.
+TEST_DISK_BLOCKS = 16384
 # The three boot tests' disks (boot64, boot64-uefi, aarch64's: the long
 # session of TEST_KEYS, which writes the most): 16 MiB. At 12 MiB, in the
 # night test of 2026-12-05, main's boot test started with 325 blocks free
@@ -1479,7 +1485,8 @@ TEST_DISK_BLOCKS = 8192
 # 12 MiB then; they are 16 MiB too since night-b3 (TEST_DISK_BLOCKS).
 # EXPECT_DISK's size line is worked out from this.
 # 32 MiB since night-c1, as the others (above).
-BOOT_TEST_DISK_BLOCKS = 8192
+# 64 MiB since mak-hand-1, as TEST_DISK_BLOCKS (above).
+BOOT_TEST_DISK_BLOCKS = 16384
 # The disks the loader and kernel are put on as /boot (`put-boot`:
 # ab64-test, install64-test): 24 MiB. At 16 MiB, every program and a 5 MB
 # kernel left 42 blocks, and arch-k205's kernel (five levels, any page
@@ -1583,7 +1590,9 @@ endef
 # The disks with the web site on them (make-http-disk).
 # 20 MiB since night-b3: a test disk's 4096 and the site and big.bin
 # on top (TEST_DISK_BLOCKS).
-HTTP_DISK_BLOCKS = 8192
+# 80 MiB since mak-hand-1: a test disk's 64 MiB (TEST_DISK_BLOCKS)
+# and the site on top.
+HTTP_DISK_BLOCKS = 20480
 
 # The disk `make run64` attaches: a 16 MiB TaajFS volume that is kept
 # from one run to the next, so files written in the OS are still there.
@@ -7673,7 +7682,9 @@ guibench64-test: iso64 cprogs64 tfstool-rs
 # opt-level 3 took 1.28 MB of the 1.87), and pkgtool stopped installing
 # them: "bin/xargs: no free blocks". The site, the input methods'
 # dictionary and the packages go on after them.
-GUI64_DISK_BLOCKS = 12288
+# 80 MiB since mak-hand-1: every MaK-WSL branch together put its
+# programs past 32 MiB (TEST_DISK_BLOCKS's note).
+GUI64_DISK_BLOCKS = 20480
 gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# A test disk (TEST_DISK_BLOCKS, 32 MiB since night-c1): the input
 	@# method, gldemo, browse, clock and calendar (APP_PROGRAMS, about
@@ -7818,7 +7829,9 @@ LANGUAGES_A64_LOG   = $(BUILD_DIR)/aarch64/languages.log
 # since stack-night-1: its base disk (139 signed programs) with the fonts
 # and the words took 10363 blocks (tfstool fsck, 2026-12-26) - more than
 # 10240, "put: no free blocks" - so 12288 leaves ~1900 (18%) for growth.
-LANGUAGES_DISK_BLOCKS = 12288
+# 64 MiB since mak-hand-1: its programs alone grew by about 2 MiB
+# (TEST_DISK_BLOCKS's note), past the ~1900 blocks left for growth.
+LANGUAGES_DISK_BLOCKS = 16384
 
 # The kana method's words (k234-k232-rest-1): made from IPAdic, the
 # download pinned by its SHA-256 in tools/ipadic.sh (once into
