@@ -59,6 +59,7 @@ Found by the design's seven review rounds (each item: the evidence is the review
 16. **servicefile's test held the packages service's clean-pages at handle 4** (`make coverage`): `audit.out` is 4 now, clean-pages 5. The test says so, and that audit.out is granted on no condition (else clean-pages would move).
 
 Smaller ones, fixed: a system package's entry name taken by a publisher's entry (round 2); an app hidden by a root file not coming back when the file went (round 2); a manifest marked twice (round 3); a removed publisher's package counted as the system's in `pkg` (round 3); display settings and the desktop's picture (rounds 6, 7); a list that cannot be read audited each publisher as removed; `pkg add`'s advice for a package kept by an update (`pkg confirm`, not `pkg remove`); the shell said `windows` given when no door could be made (the code review).
+17. **A refused package's refusal was said again at every change of keys or policy** (found on 2027-01-02 by mak-hand-1's packages64-test: "broken's refusal was said 2 times"). *Cause:* this branch emptied the packages service's refused list whenever the publisher keys or the policy changed, so every refusal was logged again; packages64-test had not been run on this branch. *Fix* (`user/src/bin/packages.rs`, mak-hand-1's b617dafcd taken here): a refusal is said again only if its reason is new. *Proof:* packages64-test passes on mak-hand-1; it is to run on this branch alone in the batch test.
 
 ## Tests
 

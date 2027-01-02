@@ -323,12 +323,18 @@ fn layer(index: &Index, file: &File, publisher: Option<&str>) -> Result<Layer, S
 /// A package not used, by its file's size and stamp then - and whether
 /// it was for a system name of the disk's (publishers-1): asked again
 /// every round, for / and /bin change outside /packages, and an app a
-/// file there hid comes back when the file goes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// file there hid comes back when the file goes. And why, as said: when
+/// the keys or the policy change every package is checked again (`stale`),
+/// and a refusal for the same reason is not said again (mak-hand-1:
+/// packages64-test's "echo hybrid > /packages/policy" said broken's
+/// refusal a second time, and the test wants it once).
+#[derive(Clone, PartialEq, Eq)]
 struct NotUsed {
     size: u64,
     stamp: u64,
     system_name: bool,
+    why: String,
+    stale: bool,
 }
 
 /// What packages are checked against this round (publishers-1): the
@@ -364,7 +370,7 @@ fn keys(files: &Files) -> Keys {
 
 /// The packages the list names, each checked - or the one checked
 /// before, if its file has not changed since (and the keys have not:
-/// the caller empties `cache` and `refused` when they do). What cannot
+/// the caller empties `cache` and marks `refused` stale when they do). What cannot
 /// be used is said on the log and left out. None if the list cannot be
 /// read at all: the set in use stays.
 ///
@@ -433,8 +439,15 @@ fn check_set(files: &Files, keys: &Keys, cache: &mut BTreeMap<String, Checked>, 
         let refuse_for = |refused: &mut BTreeMap<String, NotUsed>, size: u64, stamp: u64, system_name: bool, why: String| {
             // Said once for each file as it is: a package not used is not
             // read again, nor said again, until its file changes.
-            let was = refused.insert(path.clone(), NotUsed { size, stamp, system_name });
-            if was.is_none_or(|was| (was.size, was.stamp) != (size, stamp)) {
+            let said = match refused.get(&path) {
+                None => false,
+                // Checked again for new keys: said again only if the
+                // reason is new.
+                Some(was) if was.stale => was.why == why,
+                Some(was) => (was.size, was.stamp) == (size, stamp),
+            };
+            refused.insert(path.clone(), NotUsed { size, stamp, system_name, why: why.clone(), stale: false });
+            if !said {
                 println!("[packages] {name} {version}: not used: {why}");
             }
         };
@@ -460,7 +473,7 @@ fn check_set(files: &Files, keys: &Keys, cache: &mut BTreeMap<String, Checked>, 
         }
         if !same {
             cache.remove(&path);
-            if let Some(was) = refused.get(&path).filter(|was| (was.size, was.stamp) == (size, stamp)) {
+            if let Some(was) = refused.get(&path).filter(|was| !was.stale && (was.size, was.stamp) == (size, stamp)) {
                 if !was.system_name || taaj::signed::system_name(files, "", name).is_some() {
                     continue;
                 }
@@ -691,7 +704,7 @@ fn keep_reading(files: Files, live: Arc<Mutex<Shown>>) {
             cache.retain(|_, kept| kept.publisher.is_none());
         }
         if keys_changed {
-            refused.clear();
+            refused.values_mut().for_each(|was| was.stale = true);
         }
         // Laid again until a tree is, once the keys changed.
         relay |= keys_changed;
