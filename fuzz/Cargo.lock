@@ -137,6 +137,7 @@ dependencies = [
  "tpm2",
  "ttf",
  "usb",
+ "vcard",
  "virtio",
  "vorbis",
  "wav",
@@ -291,6 +292,10 @@ dependencies = [
 
 [[package]]
 name = "usb"
+version = "0.1.0"
+
+[[package]]
+name = "vcard"
 version = "0.1.0"
 
 [[package]]

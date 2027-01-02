@@ -1,0 +1,6 @@
+# contacts: the address book (contacts-1, K309) - one of the system's optional
+# menu entries: shown when contacts is installed (gui::apps, OPTIONAL).
+name Contacts
+program contacts
+icon notes
+category office

@@ -33,6 +33,8 @@ aac = { path = "../aac" }
 # MIDI (K242, midi-1).
 midi = { path = "../midi" }
 wav = { path = "../wav" }
+# vCards to import (contacts-1): anyone's file.
+vcard = { path = "../vcard" }
 crypto = { path = "../crypto" }
 ssh = { path = "../ssh" }
 # The SSH session's terminal (pty-1): the client's bytes, the screen's messages.

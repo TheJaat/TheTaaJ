@@ -434,6 +434,7 @@ dependencies = [
  "ttf",
  "usb",
  "users",
+ "vcard",
  "virtio",
  "vorbis",
  "vsound",
@@ -449,6 +450,10 @@ dependencies = [
  "crypto",
  "ssh",
 ]
+
+[[package]]
+name = "vcard"
+version = "0.1.0"
 
 [[package]]
 name = "virtio"

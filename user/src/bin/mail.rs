@@ -15,6 +15,12 @@
 //!   imap mail.example.org:993
 //!   hello taaj.example.org          (optional) the name said in EHLO
 //!
+//! A TO or CC without `@` is a name in the address book, `~/Contacts`
+//! (contacts-1): the one contact whose name is it - or, when none is, the
+//! one with a word of its name starting with it - among those with an
+//! email, gives its first email, if that is a bare address. None or
+//! several is an error, never a guess.
+//!
 //! The password is in a file of its own, so that the settings can be
 //! shown and kept apart from it (keyd, K182, will hold it later).
 
@@ -61,7 +67,7 @@ fn main() -> i64 {
     };
     let network = connect::Network::new(&files);
     let result = match arguments.first().map(String::as_str) {
-        Some("send") => send(&settings, network, &arguments[1..]),
+        Some("send") => send(&settings, network, &files, &arguments[1..]),
         Some("list") if arguments.len() == 1 => list(&settings, network),
         Some("read") if arguments.len() == 2 => match arguments[1].parse() {
             Ok(uid) => read(&settings, network, uid),
@@ -162,7 +168,63 @@ fn now() -> u64 {
 
 const WAIT: u64 = WAIT_SECONDS * abi::TICKS_PER_SECOND;
 
-fn send(settings: &Settings, network: connect::Network, arguments: &[String]) -> Result<(), String> {
+/// `~/Contacts` (`$HOME/Contacts`, `/Contacts` with no home), as the
+/// address book keeps it: every contact of its `*.vcf` files, within the
+/// same caps.
+fn contacts(files: &taaj::files::Files) -> Vec<vcard::Contact> {
+    let home = taaj::command_line().environment.iter().find_map(|entry| entry.strip_prefix("HOME=").map(String::from)).filter(|home| home.starts_with('/') && !home.split('/').any(|part| part == ".."));
+    let folder = format!("{}/Contacts", home.as_deref().unwrap_or("").trim_end_matches('/'));
+    let folder = folder.trim_start_matches('/');
+    let mut names = Vec::new();
+    let _ = files.list(folder, |name, kind, size| {
+        if kind == taaj::files::Kind::File && name.ends_with(".vcf") && size <= vcard::FILE_MAX as u64 {
+            names.push((String::from(name), size));
+        }
+    });
+    names.sort();
+    // The address book's caps: 64 MiB and CARDS_MAX, what it reads.
+    let mut total = 0u64;
+    let mut found = Vec::new();
+    for (name, size) in names {
+        total += size;
+        if total > 64 << 20 {
+            break;
+        }
+        let mut bytes = Vec::new();
+        if files.read(&format!("{folder}/{name}"), |piece| bytes.extend_from_slice(piece)).is_ok() {
+            if let Ok(parsed) = vcard::parse(&bytes, vcard::FILE_MAX) {
+                found.extend(parsed.contacts);
+            }
+        }
+        if found.len() >= vcard::CARDS_MAX {
+            found.truncate(vcard::CARDS_MAX);
+            break;
+        }
+    }
+    found
+}
+
+/// A recipient: an address as it is, a name through the address book.
+fn recipient(book: &mut Option<Vec<vcard::Contact>>, files: &taaj::files::Files, word: &str) -> Result<String, String> {
+    if word.contains('@') {
+        return Ok(String::from(word));
+    }
+    let book = book.get_or_insert_with(|| contacts(files));
+    match vcard::find_by_name(book, word) {
+        Ok(contact) => {
+            let address = &contact.emails[0].value;
+            if !mail::valid_address(address) {
+                return Err(format!("{word:?}: the address book's email for it is not a bare address"));
+            }
+            println!("mail: {word} is {address} (the address book)");
+            Ok(address.clone())
+        }
+        Err(0) => Err(format!("{word:?}: not an address, and no contact with an email has that name (~/Contacts)")),
+        Err(many) => Err(format!("{word:?}: {many} contacts with an email have that name - give the address")),
+    }
+}
+
+fn send(settings: &Settings, network: connect::Network, files: &taaj::files::Files, arguments: &[String]) -> Result<(), String> {
     let (mut subject, mut to, mut cc) = (String::new(), Vec::new(), Vec::new());
     let mut words = arguments.iter();
     while let Some(word) = words.next() {
@@ -170,6 +232,12 @@ fn send(settings: &Settings, network: connect::Network, arguments: &[String]) ->
             "-s" => subject = words.next().cloned().ok_or("-s takes a subject")?,
             "-c" => cc.push(words.next().cloned().ok_or("-c takes an address")?),
             _ => to.push(word.clone()),
+        }
+    }
+    let mut book = None;
+    for list in [&mut to, &mut cc] {
+        for word in list.iter_mut() {
+            *word = recipient(&mut book, files, word)?;
         }
     }
     if to.is_empty() {

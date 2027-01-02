@@ -1,0 +1,6 @@
+# contacts (contacts-1, K309): the address book - a window, and the
+# session's files for ~/Contacts (no grant names one folder yet).
+# Import and export go through the file chooser, which needs nothing
+# here. No network, no devices.
+uses windows
+uses files
