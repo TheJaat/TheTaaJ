@@ -238,6 +238,8 @@ The first two should come first. K301 holds all five.
 - *Fix.* mapflood's 10,000 cycles run first, with room; the flood and the reads after.
 - *Proof.* riscv64-test again (Tests).
 
+8. **abi's own test and lanes-check failed on this branch** (found on 2027-01-02, when mak-hand-1 merged it). *Evidence:* `cd kernel/abi && cargo test` - "a call numbered 119 exists: raise call::LAST to it"; `tools/lanes-check.py` - "K299/K300/K301 is open and in no lane". *Cause:* PROCESS_LIFELINE (119) was added without raising `call::LAST`, which only that test reads (no dispatch uses it, so the boots passed); the rows were added to era-16 but not to a lane. *Fix:* `call::LAST = PROCESS_LIFELINE`; K299-K301 in the `sched` lane. *Proof:* abi's tests pass (166); lanes-check passes.
+
 ## Tests
 
 **Host** (kernel64, `cargo test --lib` for the host, under the build lock):
