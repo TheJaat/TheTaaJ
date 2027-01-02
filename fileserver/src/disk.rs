@@ -291,7 +291,7 @@ impl<D: BlockDevice> DiskStore<D> {
         Ok(&mut self.volume)
     }
 
-    pub fn free_blocks(&self) -> u32 {
+    pub fn free_blocks(&self) -> u64 {
         self.volume.free_blocks()
     }
 
@@ -322,7 +322,7 @@ impl<D: BlockDevice> DiskStore<D> {
         self.volume.device()
     }
 
-    pub fn total_blocks(&self) -> u32 {
+    pub fn total_blocks(&self) -> u64 {
         self.volume.superblock().total_blocks
     }
 
@@ -349,18 +349,45 @@ impl<D: BlockDevice> DiskStore<D> {
         }
     }
 
+    /// STAT's answer from what `Volume::metadata` found at `path` (a
+    /// path `check_directory` took, not `.clones`).
+    fn stat_all_of(&mut self, path: &str, meta: &taajfs::Metadata) -> crate::StatAll {
+        let kind = kind_of(meta.kind);
+        let directory = kind == Kind::Directory;
+        // Which file, from the same walk (`Volume::metadata`'s number):
+        // what `identity` says, without walking the path again.
+        let file = if meta.number == 0 { 0 } else { self.numbered(path, meta.number) };
+        crate::StatAll {
+            file,
+            kind,
+            size: meta.size,
+            stamp: if directory { 0 } else { meta.stamp },
+            time: if directory { 0 } else { meta.modified },
+            meta: protocol::FileMeta {
+                owner: meta.owner,
+                group: meta.group,
+                mode: u32::from(meta.mode),
+                changed: meta.changed,
+                accessed: meta.accessed,
+                links: u32::from(meta.links),
+            },
+        }
+    }
+
     /// `work` done on the tree `path` is in, given the path in that tree
     /// (j114-rest-1): the live tree's, or a clone's - inside
     /// `Volume::in_clone`, so what it reads is the clone's and what it
     /// changes goes to the clone, one commit as any change. `.clones`
     /// itself is no tree: NotPermitted (what it may answer, each caller
     /// says first).
-    fn on<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
-        match place(path) {
-            Place::Live(path) => work(&mut self.volume, path).map_err(status),
-            Place::Clones => Err(Status::NotPermitted),
-            Place::Clone { name, rest } => self.volume.in_clone(name, |v| work(v, &rest)).map_err(status),
-        }
+    fn on<T>(&mut self, path: &str, mut work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+        let mut once = |volume: &mut Volume<D>| match place(path) {
+            Place::Live(path) => Some(work(volume, path)),
+            Place::Clones => None,
+            Place::Clone { name, rest } => Some(volume.in_clone(name, |v| work(v, &rest))),
+        };
+        let Some(result) = once(&mut self.volume) else { return Err(Status::NotPermitted) };
+        roomier(&mut self.volume, result, once).map_err(status)
     }
 
     /// Which file the inode-table number `number` is at `path` (J109,
@@ -380,7 +407,7 @@ impl<D: BlockDevice> DiskStore<D> {
     }
 
     /// `on`, for a change: refused while the disk rests (`changed`).
-    fn on_changed<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+    fn on_changed<T>(&mut self, path: &str, work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         self.changed()?;
         self.on(path, work)
     }
@@ -388,7 +415,7 @@ impl<D: BlockDevice> DiskStore<D> {
     /// `on_changed`, for a change that makes, removes or renames what
     /// `path` names: never `.clones`, nor a clone's root - a clone is
     /// made and deleted with CLONE, by its name.
-    fn on_named<T>(&mut self, path: &str, work: impl FnOnce(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
+    fn on_named<T>(&mut self, path: &str, work: impl FnMut(&mut Volume<D>, &str) -> Result<T, Error>) -> Result<T, Status> {
         match place(path) {
             Place::Clones => Err(Status::NotPermitted),
             Place::Clone { rest, .. } if rest.is_empty() => Err(Status::NotPermitted),
@@ -400,7 +427,7 @@ impl<D: BlockDevice> DiskStore<D> {
     /// tree's or both one clone's. Between trees: CrossMount (EXDEV), as
     /// between volumes - they are different trees, which share blocks
     /// but no names.
-    fn on_two(&mut self, from: &str, to: &str, work: impl FnOnce(&mut Volume<D>, &str, &str) -> Result<(), Error>) -> Result<(), Status> {
+    fn on_two(&mut self, from: &str, to: &str, work: impl FnMut(&mut Volume<D>, &str, &str) -> Result<(), Error>) -> Result<(), Status> {
         self.changed()?;
         let named = |place: &Place| match place {
             Place::Clones => false,
@@ -411,14 +438,43 @@ impl<D: BlockDevice> DiskStore<D> {
         if !named(&from) || !named(&to) {
             return Err(Status::NotPermitted);
         }
-        match (from, to) {
-            (Place::Live(from), Place::Live(to)) => work(&mut self.volume, from, to).map_err(status),
-            (Place::Clone { name, rest: from }, Place::Clone { name: other, rest: to }) if name == other => {
-                self.volume.in_clone(name, |v| work(v, &from, &to)).map_err(status)
-            }
-            _ => Err(Status::CrossMount),
-        }
+        let mut work = work;
+        let mut once = |volume: &mut Volume<D>| match (&from, &to) {
+            (Place::Live(from), Place::Live(to)) => Some(work(volume, from, to)),
+            (Place::Clone { name, rest: from }, Place::Clone { name: other, rest: to }) if name == other => Some(volume.in_clone(name, |v| work(v, from, to))),
+            _ => None,
+        };
+        let Some(result) = once(&mut self.volume) else { return Err(Status::CrossMount) };
+        roomier(&mut self.volume, result, once).map_err(status)
     }
+}
+
+/// A change refused for want of room while changes are held (fs-meta-1):
+/// the held ones committed - what they removed or replaced is free once
+/// committed, not before - and the change tried once more. A removal
+/// held by the intent log would otherwise make a write after it fail,
+/// on a nearly full volume, for room its commit gives back: ENOSPC that
+/// is not so. A change that fails does nothing (`Volume::hold`), so the
+/// second try is the first's. The commit is `commit_held_and_go_on`'s:
+/// holding goes on after it, and one that fails leaves the volume's
+/// next `commit_held` failing too - the request loop then tells every
+/// change it held as lost, as for any commit that fails. The request
+/// itself is answered with the commit's own error (Full for a commit
+/// that does not fit, DiskError for a device's).
+fn roomier<D: BlockDevice, T>(volume: &mut Volume<D>, result: Result<T, Error>, mut again: impl FnMut(&mut Volume<D>) -> Option<Result<T, Error>>) -> Result<T, Error> {
+    match result {
+        Err(Error::Full) if volume.has_held_changes() => {
+            volume.commit_held_and_go_on()?;
+            again(volume).unwrap_or(Err(Error::Full))
+        }
+        result => result,
+    }
+}
+
+/// A volume's size as the protocol gives it, a u32: every volume's
+/// fits (the format's limit), so TooBig is for one that does not.
+fn blocks32(blocks: u64) -> Result<u32, Status> {
+    u32::try_from(blocks).map_err(|_| Status::TooBig)
 }
 
 impl<D: BlockDevice> Store for DiskStore<D> {
@@ -553,29 +609,22 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Ok(crate::StatAll { kind: Kind::Directory, size: 0, stamp: 0, time: 0, meta: CLONES_META, file: 0 });
         }
         let meta = self.on(path, |v, path| v.metadata(path))?;
-        let kind = kind_of(meta.kind);
-        if kind == Kind::Symlink && follow {
+        if kind_of(meta.kind) == Kind::Symlink && follow {
             return Err(Status::Link);
         }
-        let directory = kind == Kind::Directory;
-        // Which file, from the same walk (`Volume::metadata`'s number):
-        // what `identity` says, without walking the path again.
-        let file = if meta.number == 0 { 0 } else { self.numbered(path, meta.number) };
-        Ok(crate::StatAll {
-            file,
-            kind,
-            size: meta.size,
-            stamp: if directory { 0 } else { meta.stamp },
-            time: if directory { 0 } else { meta.modified },
-            meta: protocol::FileMeta {
-                owner: meta.owner,
-                group: meta.group,
-                mode: u32::from(meta.mode),
-                changed: meta.changed,
-                accessed: meta.accessed,
-                links: u32::from(meta.links),
-            },
-        })
+        Ok(self.stat_all_of(path, &meta))
+    }
+
+    /// `stat_all` and the file's bytes from the same walk (fs-small-1,
+    /// `Volume::metadata_and_first`). A path `read` would refuse (the
+    /// root, a name not valid as a file's) and `.clones` go as two looks,
+    /// as before: so the bytes are only ever what `read` gives.
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(crate::StatAll, Option<usize>), Status> {
+        if check(path).is_err() || place(path) == Place::Clones {
+            return crate::stat_then_read(self, path, out);
+        }
+        let (meta, first) = self.on(path, |v, path| v.metadata_and_first(path, out))?;
+        Ok((self.stat_all_of(path, &meta), first))
     }
 
     /// TaajFS keeps them (version 8, J76); an older layout reads as
@@ -614,7 +663,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn set_attribute(&mut self, path: &str, attribute: crate::Attribute) -> Result<(), Status> {
-        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute))
+        self.on_changed(check_directory(path)?, |v, path| v.set_attribute(path, attribute.clone()))
     }
 
     fn remove_attribute(&mut self, path: &str, name: &str) -> Result<(), Status> {
@@ -667,10 +716,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     /// (a commit that would not fit is refused, Full, and the volume is
     /// left as it was).
     fn space(&mut self) -> Result<crate::protocol::Space, Status> {
-        let free = u64::from(self.volume.free_blocks());
+        let free = self.volume.free_blocks();
         Ok(crate::protocol::Space {
             block_size: taajfs::format::BLOCK_SIZE as u32,
-            blocks: u64::from(self.volume.superblock().total_blocks),
+            blocks: self.volume.superblock().total_blocks,
             free,
             available: free,
             name_max: taajfs::format::LONG_NAME_MAX as u32,
@@ -888,11 +937,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     }
 
     fn free_for_writes(&self) -> u64 {
-        u64::from(self.volume.free_blocks()) * taajfs::format::BLOCK_SIZE as u64
+        self.volume.free_blocks() * taajfs::format::BLOCK_SIZE as u64
     }
 
     fn committed_generation(&self) -> Option<u64> {
-        Some(u64::from(self.volume.superblock().generation))
+        Some(self.volume.superblock().generation)
     }
 
     fn sync(&mut self) -> Result<(), Status> {
@@ -993,7 +1042,8 @@ impl<D: BlockDevice> Store for DiskStore<D> {
 
     fn discard_step(&mut self, runs: usize) -> u32 {
         match self.changed() {
-            Ok(volume) => volume.discard_waiting(runs),
+            // (Never more than the volume's blocks, which fit a u32.)
+            Ok(volume) => u32::try_from(volume.discard_waiting(runs)).unwrap_or(u32::MAX),
             Err(_) => 0,
         }
     }
@@ -1016,7 +1066,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
             return Some(Err(failed));
         }
         let mut wipe = self.owed.take()?;
-        match self.changed().map(|v| v.trim_step(&mut wipe, budget)) {
+        match self.changed().map(|v| v.trim_step(&mut wipe, u64::from(budget))) {
             Err(status) => Some(Err(status)),
             Ok(Err(error)) => Some(Err(status(error))),
             Ok(Ok(false)) => {
@@ -1027,7 +1077,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
                 self.owed = Some(wipe);
                 None
             }
-            Ok(Ok(true)) => Some(self.volume.wipe_owed_end().map(|()| wipe.told()).map_err(status)),
+            Ok(Ok(true)) => Some(self.volume.wipe_owed_end().map_err(status).and_then(|()| u32::try_from(wipe.told()).map_err(|_| Status::TooBig))),
         }
     }
 
@@ -1036,11 +1086,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         let Some(mut trim) = self.trim.take() else {
             return Err(Status::BadRequest);
         };
-        if !self.volume.trim_step(&mut trim, budget).map_err(status)? {
+        if !self.volume.trim_step(&mut trim, u64::from(budget)).map_err(status)? {
             self.trim = Some(trim);
             return Ok(None);
         }
-        Ok(Some(u64::from(trim.told())))
+        Ok(Some(trim.told()))
     }
 
     fn quotas(&mut self, owner: Option<u32>) -> Result<alloc::vec::Vec<(u32, [u64; 4])>, Status> {
@@ -1065,7 +1115,7 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         }
         let old = self.volume.superblock().total_blocks;
         let room = self.volume.device_blocks();
-        let new = match (blocks, room) {
+        let new = match (blocks.map(u64::from), room) {
             (Some(blocks), Some(room)) if blocks > room => return Err(Status::TooBig),
             (Some(blocks), _) => blocks,
             (None, Some(room)) => room,
@@ -1074,8 +1124,10 @@ impl<D: BlockDevice> Store for DiskStore<D> {
         if new < old {
             return Err(Status::BadRequest);
         }
+        let old32 = blocks32(old)?;
         self.changed()?.resize(new).map_err(status)?;
-        Ok((old, new))
+        // (A size the volume took fits: resize refuses any past the format's.)
+        Ok((old32, blocks32(new)?))
     }
 
     /// Smaller (shrink-1): not bigger, and not while a scrub or a trim
@@ -1083,10 +1135,11 @@ impl<D: BlockDevice> Store for DiskStore<D> {
     fn shrink(&mut self, blocks: u32) -> Result<(u32, u32), Status> {
         self.not_walking()?;
         let old = self.volume.superblock().total_blocks;
-        if blocks > old {
+        if u64::from(blocks) > old {
             return Err(Status::BadRequest);
         }
-        self.changed()?.resize(blocks).map_err(status)?;
+        let old = blocks32(old)?;
+        self.changed()?.resize(u64::from(blocks)).map_err(status)?;
         Ok((old, blocks))
     }
 
@@ -1270,12 +1323,59 @@ pub(crate) mod tests {
     use taajfs::format::BLOCK_SIZE;
     use taajfs::{format_volume, MemDevice};
 
-    const BLOCKS: u32 = 256;
+    const BLOCKS: u64 = 256;
 
     pub(crate) fn fresh() -> DiskStore<MemDevice> {
         let mut device = MemDevice::new(BLOCKS);
         format_volume(&mut device, BLOCKS).unwrap();
         DiskStore::mount(device).unwrap()
+    }
+
+    /// fs-small-1: `stat_first`'s one walk says exactly what `stat_all`
+    /// then `read` say - of every kind of name, in the live tree and a
+    /// clone - and reads a file only whole, only if it fits.
+    #[test]
+    fn stat_first_is_stat_all_then_a_whole_read() {
+        let mut store = fresh();
+        store.write("small", 0, b"hello").unwrap();
+        store.write("page", 0, &[7u8; 4096]).unwrap();
+        store.write("big", 0, &[8u8; 4097]).unwrap();
+        store.write("empty", 0, &[]).unwrap();
+        store.make_directory("d").unwrap();
+        store.write("d/inner", 0, b"in").unwrap();
+        store.symlink("link", b"small").unwrap();
+        store.write("named", 0, b"two names").unwrap();
+        crate::link_node(&mut store, "named", "other").unwrap();
+        store.snapshot_take("s").unwrap();
+        store.clone_make("s", "c").unwrap();
+        let names = [
+            "small", "page", "big", "empty", "d", "d/inner", "link", "named", "other", "none", "small/x", "d/none", "", "bad\0name",
+            ".clones", ".clones/c", ".clones/c/small", ".clones/c/d/inner", ".clones/none/small",
+        ];
+        for room in [4096usize, 5, 4, 0] {
+            for name in names {
+                let mut one = vec![0u8; room];
+                let mut two = vec![0u8; room];
+                let first = store.stat_first(name, &mut one);
+                let then = crate::stat_then_read(&mut store, name, &mut two);
+                assert_eq!(first, then, "{name} in {room}");
+                assert_eq!(one, two, "{name} in {room}: the same bytes");
+                if let Ok((all, Some(n))) = first {
+                    assert_eq!(n as u64, all.size, "{name}: whole");
+                    let mut read = vec![0u8; n];
+                    assert_eq!(store.read(name, 0, &mut read), Ok(n));
+                    assert_eq!(&one[..n], &read[..], "{name}: the file's bytes");
+                }
+            }
+        }
+        let mut out = [0u8; 4096];
+        assert_eq!(store.stat_first("small", &mut out).unwrap().1, Some(5));
+        assert_eq!(store.stat_first("page", &mut out).unwrap().1, Some(4096));
+        assert_eq!(store.stat_first("big", &mut out).unwrap().1, None, "too big");
+        assert_eq!(store.stat_first("empty", &mut out).unwrap().1, None, "nothing to carry");
+        assert_eq!(store.stat_first("link", &mut out).unwrap().0.kind, Kind::Symlink, "a link is itself");
+        assert_eq!(store.stat_first("link", &mut out).unwrap().1, None);
+        assert_eq!(store.stat_first(".clones/c/small", &mut out).unwrap().1, Some(5), "in a clone");
     }
 
     /// Each entry of `directory` as LIST_IDS lists it: name and file.
@@ -1743,7 +1843,7 @@ pub(crate) mod tests {
         const BLOCK_SIZE: usize = taajfs::format::BLOCK_SIZE;
         let mut s = fresh();
         let free = s.free_blocks();
-        let image = u64::from(BLOCKS) * BLOCK_SIZE as u64;
+        let image = BLOCKS * BLOCK_SIZE as u64;
         assert_eq!(s.truncate("too.img", image + 1), Err(Status::TooBig));
         s.truncate("disk.img", image).unwrap();
         assert_eq!(s.size("disk.img"), Ok(image));
@@ -1761,6 +1861,54 @@ pub(crate) mod tests {
         assert!(out[..BLOCK_SIZE].iter().all(|&b| b == 0), "the hole before reads as zeros");
         assert_eq!(&out[BLOCK_SIZE..2 * BLOCK_SIZE], &block[..]);
         assert!(out[2 * BLOCK_SIZE..].iter().all(|&b| b == 0), "the hole after reads as zeros");
+    }
+
+    /// fs-meta-1: on a full volume, a removal held (as the intent log
+    /// lets the request loop hold one) and then a write into the room it
+    /// leaves: the held changes committed and the write tried again -
+    /// never ENOSPC for room the commit gives back. Holding goes on after.
+    #[test]
+    fn a_write_after_a_held_removal_on_a_full_volume_is_not_refused() {
+        let mut s = fresh();
+        let piece = vec![0xA5u8; 64 << 10];
+        let mut size = 0u64;
+        while s.write("a", APPEND, &piece).is_ok() {
+            size += piece.len() as u64;
+        }
+        assert!(size > 4 * piece.len() as u64, "{size}");
+        assert_eq!(s.write("x", 0, &piece), Err(Status::Full), "full");
+        s.hold();
+        s.write("small", 0, b"held too").unwrap();
+        s.remove("a").unwrap();
+        let wanted = vec![0x3Cu8; (size / 2) as usize];
+        let generation = s.committed_generation();
+        assert_eq!(s.write("b", 0, &wanted), Ok(wanted.len() as u64), "written into what the removal gives back");
+        assert_ne!(s.committed_generation(), generation, "by committing what was held first");
+        s.write("after", 0, b"still held").unwrap();
+        assert!(s.volume.has_held_changes(), "a change after it is held again");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(s.stat("a"), Err(Status::NotFound));
+        let mut out = vec![0u8; wanted.len()];
+        assert_eq!(s.read("b", 0, &mut out), Ok(wanted.len()));
+        assert_eq!(out, wanted);
+        let mut small = [0u8; 8];
+        assert_eq!(s.read("small", 0, &mut small), Ok(8));
+        assert_eq!(&small, b"held too");
+        // Too big even with everything committed: Full, as ever - what
+        // was held committed by the try, and holding going on.
+        s.hold();
+        s.write("held", 0, b"kept").unwrap();
+        let generation = s.committed_generation();
+        assert_eq!(s.write("huge", 0, &vec![1u8; size as usize]), Err(Status::Full));
+        assert_ne!(s.committed_generation(), generation, "the held change committed for the try");
+        assert!(!s.holds_changes(), "nothing left held");
+        s.write("later", 0, b"held").unwrap();
+        assert!(s.holds_changes(), "holding goes on");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(whole(&mut s, "held"), Some(b"kept".to_vec()));
+        assert_eq!(s.stat("huge"), Err(Status::NotFound), "the refused write made nothing");
     }
 
     #[test]
@@ -2567,6 +2715,102 @@ pub(crate) mod tests {
 
     const PATTERNS: [u32; 4] = [0, u32::MAX, 0x5555_5555, 0x0f0f_3c3c];
 
+    /// As `a_write_after_a_held_removal_on_a_full_volume_is_not_refused`,
+    /// for a rename (`on_two`): one that needs a block on a full volume,
+    /// after a held removal, has the removal committed and is made.
+    #[test]
+    fn a_rename_after_a_held_removal_on_a_full_volume_is_not_refused() {
+        let mut s = fresh();
+        s.make_directory("dir").unwrap();
+        for n in 0..4 {
+            s.write(&format!("dir/{}", "e".repeat(200 + n)), 0, b"x").unwrap();
+        }
+        s.write("small", 0, b"moved").unwrap();
+        let piece = vec![0xA5u8; 64 << 10];
+        while s.write("a", APPEND, &piece).is_ok() {}
+        while s.write("a", APPEND, &[1u8; BLOCK_SIZE]).is_ok() {}
+        let long = format!("dir/{}", "n".repeat(255));
+        let full = s.rename("small", &long);
+        assert_eq!(full, Err(Status::Full), "a rename that needs a block on a full volume");
+        s.hold();
+        s.remove("a").unwrap();
+        let generation = s.committed_generation();
+        assert_eq!(s.rename("small", &long), Ok(()), "made in the room the removal gives back");
+        assert_ne!(s.committed_generation(), generation, "by committing what was held first");
+        s.commit_held().unwrap();
+        let mut s = remount(s);
+        assert_eq!(whole(&mut s, &long), Some(b"moved".to_vec()));
+        assert_eq!(s.stat("small"), Err(Status::NotFound));
+        assert_eq!(s.stat("a"), Err(Status::NotFound));
+    }
+
+    /// One request as the loop serves it where the intent log lets it
+    /// hold a REMOVE (fs-meta-1): judged by `judge_logged`, and what is
+    /// held committed before the answer of one judged Now.
+    fn ask_logged<D: BlockDevice>(s: &mut DiskStore<D>, op: u8, name: &str, number: u64, data: &[u8]) -> Status {
+        let mut message = [0u8; MESSAGE_MAX];
+        let n = Request { op, name, number, data }.encode(&mut message).unwrap();
+        let now = crate::writeback::judge_logged(&message[..n], true) == crate::writeback::Commit::Now;
+        s.hold();
+        let status = ask(s, op, name, number, data);
+        if now {
+            s.commit_held().unwrap();
+        }
+        status
+    }
+
+    /// fs-meta-1: the system programs' ordering steps hold across a power
+    /// cut with removals held (the loop's judging and the store's
+    /// commits; the intent log is the crash model's, changes.rs). Each removes with REMOVE_COMMIT
+    /// (`Files::remove`) - pkg's records (pkg::system, pkg::record through
+    /// pkgdisk), settingsd's and logd's old files, init's hold files,
+    /// keyd's, kernels' - so the removal is on the disk before its answer,
+    /// and before the step after it; libc's unlink holds it (POSIX's),
+    /// and the directory's fsync after it puts it there. A held removal
+    /// and what follows it are lost together, never the removal alone
+    /// kept or the step after it alone: a commit is a prefix.
+    #[test]
+    fn a_programs_removal_before_its_next_step_survives_a_power_cut() {
+        let base = cached_base(|s| {
+            s.make_directory("var").unwrap();
+            for name in ["var/record", "var/lock", "var/old", "var/unlinked"] {
+                s.write(name, 0, b"there").unwrap();
+            }
+        });
+        for pattern in PATTERNS {
+            // The power gone right after the step after the removal: the
+            // removal there, the write after it (held) not.
+            let mut s = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), None)).unwrap();
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/record", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/package", 0, b"new"), Status::Ok);
+            let mut s = cut_cached(s.into_device(), pattern);
+            assert_eq!(s.stat("var/record"), Err(Status::NotFound), "pattern {pattern:#x}: the removal on the disk at its answer");
+            assert_eq!(s.stat("var/package"), Err(Status::NotFound), "pattern {pattern:#x}: the write after it held, lost");
+
+            let mut s = DiskStore::mount(taajfs::CachingDisk::new(base.clone(), None)).unwrap();
+            // The program's step: a record removed, then what it vouched
+            // for changed (held: a plain write).
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/record", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/package", 0, b"new"), Status::Ok);
+            // A lock let go: on the disk at its answer.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/lock", protocol::REMOVE_COMMIT, &[]), Status::Ok);
+            // POSIX's unlink then the directory's fsync.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/unlinked", 0, &[]), Status::Ok);
+            assert!(s.holds_changes(), "unlink's removal held");
+            assert_eq!(ask_logged(&mut s, protocol::STAT, "var", protocol::STAT_SYNC, &[]), Status::Ok);
+            // Held, and then the power goes: lost with what came after.
+            assert_eq!(ask_logged(&mut s, protocol::REMOVE, "var/old", 0, &[]), Status::Ok);
+            assert_eq!(ask_logged(&mut s, protocol::WRITE, "var/after", 0, b"after"), Status::Ok);
+            let mut s = cut_cached(s.into_device(), pattern);
+            for gone in ["var/record", "var/lock", "var/unlinked"] {
+                assert_eq!(s.stat(gone), Err(Status::NotFound), "pattern {pattern:#x}: {gone} was on the disk before its next step");
+            }
+            assert_eq!(whole(&mut s, "var/package"), Some(b"new".to_vec()), "pattern {pattern:#x}: the step after it, committed with the next removal");
+            assert_eq!(whole(&mut s, "var/old"), Some(b"there".to_vec()), "pattern {pattern:#x}: a held removal lost");
+            assert_eq!(s.stat("var/after"), Err(Status::NotFound), "pattern {pattern:#x}: and what came after it with it");
+        }
+    }
+
     #[test]
     fn a_file_replaced_by_a_rename_over_it_is_old_or_new_after_any_power_cut() {
         // The atomic replace: the new file written (answered, held, in
@@ -2681,20 +2925,36 @@ pub(crate) mod tests {
         let free = s.free_for_writes();
         assert_eq!(s.held_bytes(), 0, "nothing held");
         s.hold();
+        // (A write that does not fit while changes are held has them
+        // committed and is tried again, fs-meta-1: what is counted held
+        // is what came after the last such commit.)
         let piece = vec![7u8; 4 * BLOCK_SIZE];
         let mut written = 0u64;
+        let (mut since, mut generation) = (0u64, s.committed_generation());
+        let mut owed_commit = false;
         let refused = loop {
+            // What the loop would have done before the store filled:
+            // committed at once, the held blocks past what is left - asked
+            // before a write that then fits.
+            let owed = s.held_bytes() > 0 && crate::writeback::must_commit_now(s.held_bytes() + piece.len() as u64, s.free_for_writes());
             match s.write("big", written, &piece) {
-                Ok(_) => written += piece.len() as u64,
+                Ok(_) => {
+                    written += piece.len() as u64;
+                    owed_commit |= owed;
+                }
                 Err(status) => break status,
             }
+            if s.committed_generation() != generation {
+                (since, generation) = (written - piece.len() as u64, s.committed_generation());
+            }
             s.hold();
-            assert!(s.held_bytes() >= written, "the blocks held counted");
+            assert!(s.held_bytes() >= written - since, "the blocks held counted");
             assert!(s.free_for_writes() < free, "and taken from what is free");
         };
         assert_eq!(refused, Status::Full);
         assert!(written > 0);
-        assert!(crate::writeback::must_commit_now(s.held_bytes(), s.free_for_writes()), "held past what is left: committed at once by the loop");
+        assert!(owed_commit, "held past what is left: the loop commits at once before the store fills");
+        assert_eq!(s.held_bytes(), 0, "the refused write had what was held committed first");
         s.commit_held().unwrap();
         assert_eq!(s.held_bytes(), 0);
         let mut s = remount(s);

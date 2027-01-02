@@ -455,7 +455,7 @@ fn mount(disk: Handle, say: bool) -> Result<Mounted, NoVolume> {
 /// A volume mounted, made ready to serve: if it fits the disk, its clock,
 /// its id's source and discards set.
 fn ready<D: BlockDevice>(mut store: DiskStore<D>, sectors: u64, discards: Option<(u32, u32)>, say: bool) -> Result<DiskStore<D>, NoVolume> {
-    if u64::from(store.total_blocks()) * SECTORS_PER_BLOCK > sectors {
+    if store.total_blocks() * SECTORS_PER_BLOCK > sectors {
         return Err(NoVolume::None(format!("the volume says it has {} blocks; the disk is smaller", store.total_blocks())));
     }
     // The older superblock slot taken (taajfs-fallback-1): said whatever
@@ -1080,7 +1080,7 @@ struct Unlocked {
     /// an image of the disk copied before that commit and written back
     /// is refused at fs's next start. A KEEP is one message, no answer,
     /// 59 bytes; a commit is at least two writes and a flush of the disk.
-    hold: Option<(taaj::hold::Hold, u32)>,
+    hold: Option<(taaj::hold::Hold, u64)>,
 }
 
 impl Unlocked {
@@ -1113,8 +1113,9 @@ impl serve::Extra<Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>> for 
         // A user slot added or taken changes no path's answer (the
         // volume's key is the same, k109); one that failed is marked
         // below.
+        // (The store itself taken only for a slot's change: taking it
+        // spoils the window's intent log, fs-meta-1.)
         let marked = store;
-        let store = marked.inner_mut();
         let request = wire::Request::decode(message);
         if common(&request, handles, lock::STATE_UNLOCKED) {
             return false;
@@ -1124,9 +1125,9 @@ impl serve::Extra<Marked<DiskStore<Cache<Sealed<DiskDevice, TaajCrypto>>>>> for 
             Some(wire::Request::SlotAdd(add)) if on_slots => {
                 let mut salt = [0u8; 16];
                 taajfs::seal::Crypto::random(&mut TaajCrypto, &mut salt);
-                lock::add_slot(store, add.name, add.password, salt, taaj::sealed::derive)
+                lock::add_slot(marked.inner_mut(), add.name, add.password, salt, taaj::sealed::derive)
             }
-            Some(wire::Request::SlotRemove(remove)) if on_slots => lock::remove_slot(store, remove.name),
+            Some(wire::Request::SlotRemove(remove)) if on_slots => lock::remove_slot(marked.inner_mut(), remove.name),
             // Unlock (unlocked already), or a slot asked for on files.unlock.
             _ => lock::REFUSED,
         };

@@ -23,18 +23,18 @@ use taajfs::device::{BlockDevice, DeviceError, MemDevice};
 use taajfs::format::*;
 
 /// The volume: 32 MiB, as fsbench64-test's disk.
-const BLOCKS: u32 = 8192;
+const BLOCKS: u64 = 8192;
 /// fs's cache.
 const CACHE_BLOCKS: usize = 256;
 
 /// The disk, keeping the kind of every block written since `take`.
 struct Keeping {
     inner: MemDevice,
-    written: Rc<RefCell<Vec<(&'static str, u32)>>>,
+    written: Rc<RefCell<Vec<(&'static str, u64)>>>,
     flushes: Rc<RefCell<u64>>,
 }
 
-fn kind(number: u32, block: &Block) -> &'static str {
+fn kind(number: u64, block: &Block) -> &'static str {
     if number == SUPER_A || number == SUPER_B {
         return "superblock";
     }
@@ -57,10 +57,10 @@ fn kind(number: u32, block: &Block) -> &'static str {
 }
 
 impl BlockDevice for Keeping {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.inner.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.written.borrow_mut().push((kind(number, buffer), number));
         self.inner.write_block(number, buffer)
     }
@@ -105,7 +105,7 @@ fn main() {
         for (kind, _) in written.borrow().iter() {
             *entry.1.entry(kind).or_insert(0.0) += 1.0 / (b - a) as f64;
         }
-        let mut numbers: Vec<u32> = written.borrow().iter().map(|&(_, number)| number).collect();
+        let mut numbers: Vec<u64> = written.borrow().iter().map(|&(_, number)| number).collect();
         numbers.sort_unstable();
         numbers.dedup();
         let stretches = numbers.windows(2).filter(|pair| pair[1] != pair[0] + 1).count() + usize::from(!numbers.is_empty());

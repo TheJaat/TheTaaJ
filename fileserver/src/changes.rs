@@ -77,6 +77,7 @@
 //! `Marked` (a service started, or a store served afresh after an
 //! unlock) marks `all`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -281,15 +282,24 @@ impl Table {
     }
 }
 
-/// How many answers a client keeps (`Answers`): one a slot, by hash.
-pub const ANSWERS: usize = 256;
+/// How many answers a client keeps (`Answers`), in sets of `WAYS` by hash.
+pub const ANSWERS: usize = 4096;
+
+/// How many answers one set of `Answers` holds (fs-meta-1): a path whose
+/// hash meets another's takes the place of the oldest of its set, not of
+/// the one answer it met - a directory's worth of files fits.
+pub const WAYS: usize = 4;
 
 /// The answers a client keeps to its STATs (the client's side, above):
-/// at most `ANSWERS`, one a slot by the hash of the path and the STAT's
-/// number; a new one takes its slot's place. Kept: Ok for a directory or
+/// at most `ANSWERS`, in the set of the hash of the path and the STAT's
+/// number; a new one takes the place of its own older answer, or an empty
+/// one, or the set's oldest (the least tag). Kept: Ok for a directory or
 /// a file with one name, and NotFound. Never anything else.
 pub struct Answers {
-    slots: Vec<Option<Answer>>,
+    /// Each answer boxed (fs-meta-1): an empty slot costs a word, so the
+    /// table can hold a directory's worth of files - two slots each, a
+    /// STAT and a STAT_FOLLOW - for 32 KiB.
+    slots: Vec<Option<Box<Answer>>>,
 }
 
 struct Answer {
@@ -311,19 +321,26 @@ impl Answers {
         Answers { slots: Vec::new() }
     }
 
-    fn slot(path: &str, number: u64) -> usize {
+    /// The first slot of the set of `path` and `number`'s answer.
+    fn set(path: &str, number: u64) -> usize {
         let mut hash = OFFSET ^ number;
         for &byte in path.as_bytes() {
             hash = step(hash, byte);
         }
-        (hash % ANSWERS as u64) as usize
+        (hash % (ANSWERS / WAYS) as u64) as usize * WAYS
+    }
+
+    /// The slot that holds `path` and `number`'s answer, if one does.
+    fn find(&self, path: &str, number: u64) -> Option<usize> {
+        let set = Answers::set(path, number);
+        (set..set + WAYS).find(|&at| self.slots.get(at).and_then(|kept| kept.as_ref()).is_some_and(|kept| kept.number == number && kept.path == path))
     }
 
     /// The answer kept to STAT `number` of `path` (its status and
     /// payload), if `table` says it is still the answer.
     pub fn answer(&self, table: Table, path: &str, number: u64) -> Option<(Status, &[u8])> {
-        let kept = self.slots.get(Answers::slot(path, number))?.as_ref()?;
-        (kept.number == number && kept.path == path && table.valid(path, kept.tag)).then_some((kept.status, kept.payload.as_slice()))
+        let kept = self.slots[self.find(path, number)?].as_ref()?;
+        table.valid(path, kept.tag).then_some((kept.status, kept.payload.as_slice()))
     }
 
     /// The answer `status` with `payload` to STAT `number` of `path`,
@@ -340,21 +357,43 @@ impl Answers {
             Status::NotFound => true,
             _ => false,
         };
-        let slot = Answers::slot(path, number);
+        let own = self.find(path, number);
         if !keeps {
-            if let Some(kept) = self.slots.get_mut(slot) {
-                if kept.as_ref().is_some_and(|kept| kept.number == number && kept.path == path) {
-                    *kept = None;
-                }
+            if let Some(own) = own {
+                self.slots[own] = None;
+            }
+            return;
+        }
+        // Its own older answer: changed in place, nothing allocated (a
+        // writer keeps one at every write).
+        if let Some(kept) = own.and_then(|own| self.slots[own].as_mut()) {
+            kept.tag = tag;
+            kept.status = status;
+            kept.payload.clear();
+            if status == Status::Ok {
+                kept.payload.extend_from_slice(payload);
             }
             return;
         }
         if self.slots.is_empty() {
             self.slots.resize_with(ANSWERS, || None);
         }
+        let set = Answers::set(path, number);
+        let slot = (set..set + WAYS)
+            .find(|&at| self.slots[at].is_none())
+            .unwrap_or_else(|| (set..set + WAYS).min_by_key(|&at| self.slots[at].as_ref().map_or(0, |kept| kept.tag)).unwrap_or(set));
         let payload = if status == Status::Ok { payload.to_vec() } else { Vec::new() };
-        self.slots[slot] = Some(Answer { path: String::from(path), number, tag, status, payload });
+        self.slots[slot] = Some(Box::new(Answer { path: String::from(path), number, tag, status, payload }));
     }
+}
+
+/// The tag of a WRITE's answer (fs-meta-1: the file's STAT after the
+/// write), read `before` it was sent and `after` it came, by a writer
+/// whose answer for the file was still valid at `before`: `after` if it is
+/// exactly one more - the service's mark of that write alone (a write
+/// marks its file once, before it is made) - and else none.
+pub fn write_tag(before: u64, after: u64) -> Option<u64> {
+    (after == before.wrapping_add(1)).then_some(after)
 }
 
 /// The tag of an OPEN's answer, read `before` it was sent and `after` it
@@ -395,6 +434,156 @@ pub fn share_span(size: u64, offset: u64, wanted: usize) -> usize {
     usize::try_from(size.saturating_sub(offset).min(wanted as u64)).unwrap_or(wanted)
 }
 
+// # Closed files kept open (fs-cache-1)
+//
+// A small file read whole - opened only to read, on a private root, its
+// bytes carried by its OPEN's answer (fs-meta-1, open::FIRST) - needs no
+// message to be read. Closing it, though, closed its channel, which woke
+// the service's CPU (7 us of the program's time), and opening it again
+// was a round trip (26 us). So the client keeps such a file's channel
+// open when the program closes it - *parks* it - and an open of the same
+// path asked the same way takes it back, with no message, while this
+// table says nothing about the path changed since the file's OPEN was
+// answered (`valid(path, tag)`, the tag its answer was kept with). That
+// is the rule a kept STAT answer is used by (above), with the same
+// meaning: an OPEN asked now would be answered exactly so. The file's
+// own STAT (its kind, size, mode, owner and names), its bytes, and every
+// directory above it (made, removed, renamed, its mode changed: their
+// under) are what the table watches; a change to any of them, a roll
+// back, a user's key, a service started again (`all`) - each makes the
+// parked file stale, and it is closed instead. What the file allows was
+// fixed by its OPEN: only an open asking the same - to read, nothing
+// else - may take it (`reopens_as`), and only through the same private
+// root, so the same channel to the service and the same user.
+//
+// A parked channel is a node the service holds open: a removed file's
+// blocks, its place in the open files' table, a wipe of it refused Busy.
+// So none is kept for long: the client closes every parked channel
+// before the program next waits for anything (any of its threads: a
+// request's answer, a message, a lock, a sleep) - the close then shares
+// the wake that wait's request makes, if it makes one, and a program at
+// rest holds none. At most PARKED_MAX at once; the oldest goes first.
+
+/// The most closed files a client keeps open at once (`Parked`).
+pub const PARKED_MAX: usize = 4;
+
+/// Whether an open asked with `flags` (the OPEN's number) may be answered
+/// by a parked file, and a file opened so be parked: an open to read and
+/// nothing else. NOFOLLOW aside - an open that was answered at a path met
+/// no symbolic link as its last name, and while nothing changed there it
+/// still meets none - and the flags that say only how it is answered
+/// (HERE, FIRST).
+pub fn reopens_as(flags: u64) -> bool {
+    use crate::protocol::open;
+    flags & !(open::HERE | open::FIRST | open::NOFOLLOW) == open::READ
+}
+
+/// Whether a file closed by the program may be parked (`Parked`): opened
+/// with `flags` as `reopens_as` says, a plain file with one name
+/// (`shares_reads`: a change through another name marks that name only),
+/// and its bytes all carried by its OPEN's answer (`whole`) - its reads
+/// need no message, and a removed one keeps at most FIRST_MAX bytes from
+/// being freed until the client lets it go.
+pub fn parks(flags: u64, kind: Kind, links: u32, whole: bool) -> bool {
+    reopens_as(flags) && whole && shares_reads(kind, links)
+}
+
+/// What `Parked::take` found for an open.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Taken<T> {
+    /// A parked file of the path, nothing about it changed since its tag:
+    /// the open's answer.
+    Fresh(T),
+    /// A parked file of the path that is stale: to close (the open is
+    /// asked of the service).
+    Stale(T),
+    /// None of the path.
+    Nothing,
+}
+
+struct ParkedSlot<T> {
+    path: String,
+    tag: u64,
+    /// When it was parked: the least goes first.
+    age: u64,
+    item: T,
+}
+
+/// The files a client has parked (above), at most PARKED_MAX: each with
+/// the path its OPEN was answered at and that answer's tag. Whose they
+/// are - which private root - is the item's to say (`take`'s `mine`).
+pub struct Parked<T> {
+    slots: [Option<ParkedSlot<T>>; PARKED_MAX],
+    ages: u64,
+}
+
+impl<T> Default for Parked<T> {
+    fn default() -> Parked<T> {
+        Parked::new()
+    }
+}
+
+impl<T> Parked<T> {
+    pub const fn new() -> Parked<T> {
+        Parked { slots: [const { None }; PARKED_MAX], ages: 0 }
+    }
+
+    /// How many are parked.
+    pub fn len(&self) -> usize {
+        self.slots.iter().flatten().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `item`, the file of `path` answered at `tag`, parked; returns the
+    /// one it took the place of (the oldest, all being taken), to close.
+    pub fn park(&mut self, path: String, tag: u64, item: T) -> Option<T> {
+        self.ages = self.ages.wrapping_add(1);
+        let slot = ParkedSlot { path, tag, age: self.ages, item };
+        let at = match self.slots.iter().position(Option::is_none) {
+            Some(free) => free,
+            None => (0..PARKED_MAX).min_by_key(|&at| self.slots[at].as_ref().map_or(0, |slot| slot.age)).unwrap_or(0),
+        };
+        self.slots[at].replace(slot).map(|old| old.item)
+    }
+
+    /// For an open of `path` asked with `flags`: a parked file of the path
+    /// that `mine` says is this client's, taken out - Fresh if the open
+    /// may be answered by it (`reopens_as`, and `table` says nothing about
+    /// the path changed since its tag), Stale if not. The newest first.
+    pub fn take(&mut self, table: Table, path: &str, flags: u64, mine: impl Fn(&T) -> bool) -> Taken<T> {
+        if !reopens_as(flags) {
+            return Taken::Nothing;
+        }
+        let found = (0..PARKED_MAX)
+            .filter(|&at| self.slots[at].as_ref().is_some_and(|slot| same_path(&slot.path, path) && mine(&slot.item)))
+            .max_by_key(|&at| self.slots[at].as_ref().map_or(0, |slot| slot.age));
+        let Some(slot) = found.and_then(|at| self.slots[at].take()) else { return Taken::Nothing };
+        if table.valid(&slot.path, slot.tag) {
+            Taken::Fresh(slot.item)
+        } else {
+            Taken::Stale(slot.item)
+        }
+    }
+
+    /// Every parked file, each as it is (`each`), nothing taken out and
+    /// nothing allocated or freed: for a client about to wait, which
+    /// closes their channels in place (and may be inside its allocator).
+    pub fn each(&mut self, mut each: impl FnMut(&mut T)) {
+        for slot in self.slots.iter_mut().flatten() {
+            each(&mut slot.item);
+        }
+    }
+
+    /// One parked file that `keep` does not keep, taken out.
+    pub fn take_unless(&mut self, keep: impl Fn(&T) -> bool) -> Option<T> {
+        let at = (0..PARKED_MAX).find(|&at| self.slots[at].as_ref().is_some_and(|slot| !keep(&slot.item)))?;
+        self.slots[at].take().map(|slot| slot.item)
+    }
+}
+
 /// A store whose changes are marked in a table before they are made (the
 /// service's side, above). Without a table it is the store as it is.
 pub struct Marked<S> {
@@ -409,6 +598,12 @@ pub struct Marked<S> {
     /// tag - pinned again after every mark, which may have written over
     /// their slot (another path's hash in it, or theirs).
     pinned: Vec<String>,
+    /// The intent log (fs-meta-1, `intent`): each change logged after it
+    /// is made, or the window spoiled.
+    log: Option<crate::intent::Log>,
+    /// The change being made is one the log takes (`intent::Op`): its
+    /// mark only says the log is dirty, not spoiled.
+    logging: bool,
 }
 
 impl<S: Store> Marked<S> {
@@ -419,7 +614,35 @@ impl<S: Store> Marked<S> {
         if let Some((table, _)) = table {
             table.mark_all();
         }
-        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new() }
+        Marked { inner, table: table.map(|(table, _)| table), handle: table.map(|(_, handle)| handle), ahead: None, pinned: Vec::new(), log: None, logging: false }
+    }
+
+    /// The intent log changes are logged in from now on (fs-meta-1): only
+    /// for a store with commit numbers (TaajFS's).
+    pub fn set_log(&mut self, log: Option<crate::intent::Log>) {
+        self.log = log.filter(|_| self.inner.committed_generation().is_some());
+    }
+
+    /// The disk's commit number now, for the log.
+    fn generation(&self) -> u64 {
+        self.inner.committed_generation().unwrap_or(0)
+    }
+
+    /// The change `op` made: logged.
+    fn logged(&mut self, op: crate::intent::Op, path: &str, number: u64, data: &[u8]) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.append(op, generation, path, number, data);
+        }
+    }
+
+    /// A change the log does not take: nothing published until the next
+    /// commit.
+    fn spoil(&mut self) {
+        let generation = self.generation();
+        if let Some(log) = self.log.as_mut() {
+            log.spoil(generation);
+        }
     }
 
     pub fn inner(&self) -> &S {
@@ -430,6 +653,7 @@ impl<S: Store> Marked<S> {
     /// through this is marked by nobody: `changed_all` after, if it may
     /// change what paths are answered.
     pub fn inner_mut(&mut self) -> &mut S {
+        self.spoil();
         &mut self.inner
     }
 
@@ -439,12 +663,22 @@ impl<S: Store> Marked<S> {
 
     /// Anything may have changed.
     pub fn changed_all(&mut self) {
+        self.spoil();
         if let Some(table) = self.table {
             table.mark_all();
         }
     }
 
     fn mark(&mut self, path: &str) {
+        // Before the change: the log said dirty (one it takes) or spoiled.
+        if self.logging {
+            let generation = self.generation();
+            if let Some(log) = self.log.as_mut() {
+                log.dirty(generation);
+            }
+        } else {
+            self.spoil();
+        }
         let Some(table) = self.table else { return };
         if self.ahead.as_deref().is_some_and(|ahead| same_path(ahead, path)) {
             return;
@@ -524,6 +758,10 @@ impl<S: Store> Store for Marked<S> {
     fn stat_all(&mut self, path: &str, follow: bool) -> Result<StatAll, Status> {
         self.inner.stat_all(path, follow)
     }
+    // A read: nothing marked, as `read` and `stat_all` mark nothing.
+    fn stat_first(&mut self, path: &str, out: &mut [u8]) -> Result<(StatAll, Option<usize>), Status> {
+        self.inner.stat_first(path, out)
+    }
     fn set_mode(&mut self, path: &str, mode: u16) -> Result<(), Status> {
         self.mark(path);
         let held = self.inner.holds_changes();
@@ -595,27 +833,63 @@ impl<S: Store> Store for Marked<S> {
         self.inner.read(name, offset, out)
     }
     fn write(&mut self, name: &str, offset: u64, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write(name, offset, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Write, name, offset, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn write_whole(&mut self, name: &str, data: &[u8]) -> Result<u64, Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.write_whole(name, data);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::WriteWhole, name, 0, data);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn truncate(&mut self, name: &str, length: u64) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.truncate(name, length);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Truncate, name, length, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn remove(&mut self, name: &str) -> Result<(), Status> {
+        self.logging = true;
         self.mark(name);
+        self.logging = false;
         let held = self.inner.holds_changes();
         let result = self.inner.remove(name);
+        if result.is_ok() {
+            self.logged(crate::intent::Op::Remove, name, 0, &[]);
+        } else {
+            // A change that failed may have left part of itself: not one
+            // the log can make again.
+            self.spoil();
+        }
         self.all_if_failed(held, result)
     }
     fn rename(&mut self, from: &str, to: &str) -> Result<(), Status> {
@@ -653,6 +927,12 @@ impl<S: Store> Store for Marked<S> {
     }
     fn committed_generation(&self) -> Option<u64> {
         self.inner.committed_generation()
+    }
+    fn intents(&mut self) -> Option<&mut crate::intent::Log> {
+        self.log.as_mut()
+    }
+    fn set_intents(&mut self, log: Option<crate::intent::Log>) {
+        self.set_log(log);
     }
     fn cache_counts(&self) -> Option<(u64, u64)> {
         self.inner.cache_counts()
@@ -869,7 +1149,10 @@ impl<S: Store> Store for Marked<S> {
         match (path, self.table) {
             (Some(path), Some(_)) => {
                 self.ahead = None;
+                // The open's change itself is logged (a write or truncate).
+                self.logging = true;
                 self.mark(path);
+                self.logging = false;
                 self.ahead = Some(String::from(path));
             }
             _ => self.ahead = None,
@@ -1340,6 +1623,39 @@ mod tests {
         assert!(answered <= ANSWERS && answered > ANSWERS / 2, "{answered}");
     }
 
+    /// fs-meta-1: a directory's worth of files - both numbers each - is
+    /// kept nearly whole (sets of `WAYS`, not one answer a slot), and a
+    /// full set lets go of its oldest answer, not a newer one.
+    #[test]
+    fn a_full_set_lets_go_of_its_oldest_answer() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let file = stat_payload(Kind::File, 1);
+        for n in 0..500 {
+            for number in [0, crate::protocol::STAT_FOLLOW] {
+                kept.keep(&format!("tb-small/f{n:04}"), number, t.seq(), Status::Ok, &file);
+            }
+        }
+        let answered = (0..500).filter(|n| kept.answer(t, &format!("tb-small/f{n:04}"), crate::protocol::STAT_FOLLOW).is_some()).count();
+        assert!(answered >= 495, "{answered} of 500");
+        // Five answers in one set: the first (the least tag) goes.
+        let mut kept = Answers::new();
+        let set = Answers::set("p0", 0);
+        let mut same = (0..).map(|n| format!("p{n}")).filter(|path| Answers::set(path, 0) == set);
+        let paths: Vec<String> = (0..WAYS + 1).map(|_| same.next().expect("paths")).collect();
+        for (tag, path) in paths.iter().enumerate() {
+            kept.keep(path, 0, tag as u64 + 1, Status::Ok, &file);
+        }
+        assert!(kept.answer(t, &paths[0], 0).is_none(), "the oldest went");
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()), "the newer stay");
+        // Kept again: its own place, nothing else lost.
+        kept.keep(&paths[1], 0, 9, Status::Ok, &file);
+        assert!(paths[1..].iter().all(|path| kept.answer(t, path, 0).is_some()));
+        // One not to keep lets go of its own only.
+        kept.keep(&paths[2], 0, 10, Status::Ok, &[]);
+        assert!(kept.answer(t, &paths[2], 0).is_none() && kept.answer(t, &paths[3], 0).is_some());
+    }
+
     #[test]
     fn an_open_is_tagged_as_its_changes_allow() {
         assert_eq!(open_tag(7, 9, false), Some(7), "an open that changes nothing: the count before it");
@@ -1368,7 +1684,8 @@ mod tests {
     /// what it kept whenever `valid` says it may - over thousands of
     /// random changes (made, written, emptied, removed, renamed - files
     /// and directories, symbolic and hard links made, modes changed) - always
-    /// answers what the store answers then.
+    /// answers what the store answers then. The answers of its writes are
+    /// kept too, as `write_tag` says (fs-meta-1).
     #[test]
     fn a_kept_answer_that_is_valid_is_always_the_answer() {
         const NAMES: [&str; 18] = [
@@ -1379,14 +1696,37 @@ mod tests {
             let mut s = Marked::new(disk(), Some((t, 1)));
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
             let mut kept: Vec<(String, u64, Result<StatAll, Status>)> = Vec::new();
-            let (mut hits, mut checked) = (0u32, 0u32);
+            let (mut hits, mut checked, mut writes_kept) = (0u32, 0u32, 0u32);
             for round in 0..4000 {
                 let path = rng.pick(&NAMES);
                 let other = rng.pick(&NAMES);
                 match rng.next() % 34 {
                     0 => drop(s.make_directory(path)),
-                    1 => drop(s.write(path, APPEND, b"")),
-                    2 => drop(s.write(path, 0, &vec![1u8; (rng.next() % 9000) as usize])),
+                    // A write, and its answer - the STAT after it, as the
+                    // service answers WRITE - kept as a writer keeps it
+                    // (fs-meta-1, `write_tag`).
+                    1 | 2 => {
+                        let before = t.seq();
+                        let data = if rng.next() % 2 == 0 { Vec::new() } else { vec![1u8; (rng.next() % 9000) as usize] };
+                        let written = s.write(path, if data.is_empty() { APPEND } else { 0 }, &data);
+                        // The answer, made before the next request.
+                        let answer = s.stat_all(path, false);
+                        // Another client's change, sometimes, between the
+                        // answer and the writer's reading of the count.
+                        if rng.next() % 4 == 0 {
+                            let _ = s.truncate(path, rng.next() % 100);
+                        }
+                        let after = t.seq();
+                        if let (Ok(size), Some(tag)) = (written, write_tag(before, after)) {
+                            if let Ok(all) = answer {
+                                if all.size == size && (all.meta.links <= 1 || all.kind == Kind::Directory) {
+                                    kept.retain(|(p, _, _)| p != path);
+                                    kept.push((String::from(path), tag, Ok(all)));
+                                    writes_kept += 1;
+                                }
+                            }
+                        }
+                    }
                     3 => drop(s.truncate(path, rng.next() % 100)),
                     4 => drop(s.remove(path)),
                     5 => drop(s.rename(path, other)),
@@ -1425,6 +1765,7 @@ mod tests {
                 }
             }
             assert!(hits > checked / 20, "seed {seed}: the model kept answers often enough to test something ({hits} of {checked})");
+            assert!(writes_kept > 10, "seed {seed}: writes' answers kept ({writes_kept})");
         }
     }
 
@@ -2064,19 +2405,22 @@ mod tests {
         kept.keep("x", 0, 0, Status::DiskError, &[]);
         assert!(kept.slots.is_empty(), "no table of slots for nothing");
         assert!(kept.answer(t, "x", 0).is_none());
-        // A refusal for another path in the same slot leaves the kept one.
+        // A refusal for another path in the same set leaves the kept one.
         let file = stat_payload(Kind::File, 1);
         kept.keep("p", 3, 0, Status::Ok, &file);
-        let slot = Answers::slot("p", 3);
-        // Another path, asked by the same STAT number, in the same slot.
+        let set = Answers::set("p", 3);
+        // Other paths, asked by the same STAT number, in the same set (its
+        // WAYS: fs-big-1's sets, where main's test had one slot).
         let number = 3;
-        let other = (0..).map(|n| format!("q{n}")).find(|path| Answers::slot(path, number) == slot).expect("a path in its slot");
-        kept.keep(&other, number, 0, Status::DiskError, &[]);
+        let others: Vec<String> = (0..).map(|n| format!("q{n}")).filter(|path| Answers::set(path, number) == set).take(WAYS).collect();
+        kept.keep(&others[0], number, 0, Status::DiskError, &[]);
         assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
-        // A newer answer for another path in the slot takes its place.
-        kept.keep(&other, number, 0, Status::NotFound, &[]);
+        // Newer answers for other paths, the set full: the oldest gives way.
+        for (at, other) in others.iter().enumerate() {
+            kept.keep(other, number, 1 + at as u64, Status::NotFound, &[]);
+        }
         assert!(kept.answer(t, "p", 3).is_none());
-        assert_eq!(kept.answer(t, &other, number), Some((Status::NotFound, &[][..])));
+        assert_eq!(kept.answer(t, &others[WAYS - 1], number), Some((Status::NotFound, &[][..])));
         // A file with no name (unlinked, still open) is kept: nothing else can change it.
         kept.keep("z", 0, 0, Status::Ok, &stat_payload(Kind::File, 0));
         assert!(kept.answer(t, "z", 0).is_some());
@@ -2108,6 +2452,456 @@ mod tests {
         assert_eq!(share_span(10, 11, 4), 0, "past it");
         assert_eq!(share_span(0, 0, 4), 0);
         assert_eq!(share_span(u64::MAX, 0, usize::MAX), usize::MAX);
+    }
+
+    /// fs-meta-1, the intent log's crash model: a TaajFS store whose held
+    /// windows are answered early only when the log published them (as the
+    /// request loop does), committed otherwise or at random deadlines; and
+    /// at random moments the service dies alone - what it held gone, the
+    /// disk at its last commit, the log in memory that outlives it. The
+    /// next service replays what the log left for that commit: every file
+    /// is then exactly as the last answers said - never a change that was
+    /// not answered (one appended and not published), never one lost. A
+    /// window with a change the log does not take (a rename) is committed
+    /// before its answer. A power cut, which takes the log too, leaves the
+    /// last commit.
+    #[test]
+    fn a_service_that_dies_alone_loses_nothing_it_answered() {
+        extern crate std;
+        use crate::intent::{left, replay, Log, Memory};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
+        use taajfs::{format_volume, MemDevice};
+
+        struct Outlives(Arc<Mutex<Vec<u8>>>);
+        impl Memory for Outlives {
+            fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {
+                self.0.lock().unwrap().write(offset, bytes)
+            }
+            fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+                Memory::read(&*self.0.lock().unwrap(), offset, out)
+            }
+            fn size(&self) -> u64 {
+                self.0.lock().unwrap().len() as u64
+            }
+        }
+        const NAMES: [&str; 5] = ["a", "b", "d/x", "d/y", "d/z"];
+        type Files = BTreeMap<&'static str, Vec<u8>>;
+        fn seen(store: &mut impl Store) -> Files {
+            let mut files = Files::new();
+            for name in NAMES {
+                if let Ok((Kind::File, size)) = store.stat(name) {
+                    let mut bytes = vec![0u8; size as usize];
+                    let n = store.read(name, 0, &mut bytes).unwrap();
+                    bytes.truncate(n);
+                    files.insert(name, bytes);
+                }
+            }
+            files
+        }
+        let mut replays = 0;
+        for seed in [3u64, 17, 2026, 77] {
+            // One with a log too small for most windows: those not
+            // published, committed before their answers.
+            let memory = Arc::new(Mutex::new(vec![0u8; if seed == 77 { 2 << 10 } else { 256 << 10 }]));
+            let mut device = MemDevice::new(1024);
+            format_volume(&mut device, 1024).unwrap();
+            let mut disk = DiskStore::mount(device).unwrap();
+            disk.make_directory("d").unwrap();
+            let mut s = Marked::new(disk, None);
+            let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // What the last answers said, and what the disk's last commit holds.
+            let mut answered = seen(&mut s);
+            let mut committed = answered.clone();
+            // Changes made since the last answer (a group of up to a few).
+            let mut pending = false;
+            // A REMOVE held since the last commit; and changes answered
+            // with the log unpublished (a window it could not hold, no
+            // REMOVE in it: answered as before the log, owed if lost).
+            let (mut removed, mut unsafe_answers) = (false, false);
+            let commit = |s: &mut Marked<DiskStore<MemDevice>>| {
+                s.commit_held().unwrap();
+                let generation = s.committed_generation().unwrap();
+                s.intents().unwrap().begin(generation);
+            };
+            s.hold();
+            for round in 0..1500 {
+                let path = rng.pick(&NAMES);
+                let other = rng.pick(&NAMES);
+                let data = vec![(round % 251) as u8; (rng.next() % 700) as usize];
+                match rng.next() % 10 {
+                    0 => drop(s.write(path, APPEND, &data)),
+                    1 => drop(s.write(path, rng.next() % 300, &data)),
+                    2 => drop(s.write_whole(path, &data)),
+                    3 => drop(s.truncate(path, rng.next() % 500)),
+                    // The directory too, once empty: a REMOVE logged.
+                    4 => {
+                        let _ = s.remove(if round % 7 == 0 { "d" } else { path });
+                        removed = true;
+                    }
+                    // Changes the log does not take: the window spoiled.
+                    5 if round % 4 == 0 => drop(s.make_directory("d")),
+                    5 => drop(s.rename(path, other)),
+                    6 if round % 2 == 0 => drop(s.write(path, 0, b"")),
+                    // A change appended and never answered, then the crash.
+                    6 => {
+                        let _ = s.write(path, APPEND, b"never answered");
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        assert!(found.dirty, "seed {seed} round {round}: an unpublished change: dirty");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            // Owed (dirty), as before the log.
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        s.hold();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        continue;
+                    }
+                    // A deadline's commit: what it put on the disk is there
+                    // whether answered yet or not.
+                    7 => {
+                        commit(&mut s);
+                        committed = seen(&mut s);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // The service dies alone.
+                    8 => {
+                        let now = seen(&mut s);
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: the disk at its last commit");
+                        let found = left(&Outlives(memory.clone()), disk.committed_generation().unwrap()).expect("a log");
+                        // Dirty if a change was not answered (one that
+                        // changed nothing may say either); else clean.
+                        assert!(found.dirty || now == answered, "seed {seed} round {round}: a change not answered: dirty");
+                        assert!(pending || unsafe_answers || !found.dirty, "seed {seed} round {round}: all answered: clean");
+                        assert!(!unsafe_answers || found.dirty, "seed {seed} round {round}: answered unpublished: dirty, owed");
+                        replay(&mut disk, &found.records).unwrap();
+                        disk.commit_held().unwrap();
+                        replays += 1;
+                        if unsafe_answers {
+                            answered = seen(&mut disk);
+                        }
+                        assert_eq!(seen(&mut disk), answered, "seed {seed} round {round}: replayed, as answered");
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        committed = answered.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s.hold();
+                        continue;
+                    }
+                    // A power cut: the log goes too.
+                    _ => {
+                        let device = s.into_inner().into_device();
+                        let mut disk = DiskStore::mount(device).unwrap();
+                        assert_eq!(seen(&mut disk), committed, "seed {seed} round {round}: a power cut leaves the last commit");
+                        memory.lock().unwrap().fill(0);
+                        answered = committed.clone();
+                        pending = false;
+                        (removed, unsafe_answers) = (false, false);
+                        s = Marked::new(disk, None);
+                        let generation = s.committed_generation().unwrap();
+            s.set_log(Some(Log::new(Box::new(Outlives(memory.clone())), generation)));
+                        s.hold();
+                        continue;
+                    }
+                }
+                pending = true;
+                // The group's answer, after one to three changes: early if
+                // the log published it, else after its commit.
+                if rng.next() % 3 == 0 {
+                    continue;
+                }
+                pending = false;
+                let published = s.intents().unwrap().publish();
+                if !published && (removed || rng.next() % 2 == 0) {
+                    (removed, unsafe_answers) = (false, false);
+                    commit(&mut s);
+                    committed = seen(&mut s);
+                    s.hold();
+                } else if !published {
+                    unsafe_answers = true;
+                }
+                answered = seen(&mut s);
+            }
+        }
+        assert!(replays > 100, "{replays}");
+    }
+
+    /// fs-meta-1: an answer kept again for its path takes its own place
+    /// in place - the new tag, status and payload, nothing of the old.
+    #[test]
+    fn an_answer_kept_again_is_the_new_one_whole() {
+        let (t, _words) = table();
+        let mut kept = Answers::new();
+        let mut one = stat_payload(Kind::File, 1);
+        let old = t.seq();
+        kept.keep("p", 0, old, Status::Ok, &one);
+        t.mark("p");
+        one[0] = 9;
+        one.push(0);
+        let new = t.seq();
+        kept.keep("p", 0, new, Status::Ok, &one);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::Ok, one.as_slice())), "the new tag (the old is marked past), the new payload whole");
+        kept.keep("p", 0, new, Status::NotFound, &[]);
+        assert_eq!(kept.answer(t, "p", 0), Some((Status::NotFound, &[][..])), "NotFound keeps no payload");
+        // A path's two numbers (0 and STAT_FOLLOW) are never in one set:
+        // the hash starts from the number, and FNV keeps the low bit's
+        // difference through every step.
+        assert_ne!(Answers::set("p", 0), Answers::set("p", crate::protocol::STAT_FOLLOW));
+    }
+
+    /// fs-meta-1, the writer's other rule (`files::Opened::write`): a
+    /// file opened at a path that was renamed away, and another file made
+    /// there, is no longer named by it - the path's mark is past the
+    /// writer's last tag, so its writes' answers are not kept for it.
+    #[test]
+    fn a_renamed_files_writes_are_not_kept_for_its_old_path() {
+        let (t, _words) = table();
+        let mut s = Marked::new(disk(), Some((t, 1)));
+        s.write("p", 0, b"f").unwrap();
+        let written = t.seq();
+        assert!(t.valid("p", written), "named until something changes it");
+        s.rename("p", "q").unwrap();
+        s.write("p", 0, b"g").unwrap();
+        assert!(!t.valid("p", written), "renamed away: not named, nothing kept");
+    }
+
+    /// fs-meta-1: a write's answer is kept only when the table moved by
+    /// its own mark alone.
+    #[test]
+    fn write_tags_fs_meta_1() {
+        assert_eq!(write_tag(7, 8), Some(8));
+        assert_eq!(write_tag(7, 7), None, "no mark: not a write that was made");
+        assert_eq!(write_tag(7, 9), None, "another change came between");
+        assert_eq!(write_tag(u64::MAX, 0), Some(0), "wrapping");
+    }
+
+    /// fs-cache-1: which opens a parked file may answer, and which closed
+    /// files may be parked.
+    #[test]
+    fn only_a_small_file_read_whole_opened_to_read_is_parked_and_taken_back() {
+        use crate::protocol::{open, Kind};
+        assert!(reopens_as(open::READ));
+        assert!(reopens_as(open::READ | open::HERE | open::FIRST), "how it is answered: no right");
+        assert!(reopens_as(open::READ | open::NOFOLLOW), "a path answered with no link at its end");
+        assert!(!reopens_as(0), "nothing asked: another right than the parked file's");
+        assert!(!reopens_as(open::HERE | open::FIRST));
+        for more in [open::WRITE, open::CREATE, open::EXCLUSIVE, open::TRUNCATE, open::DIRECTORY, open::VIEW, open::TWIN, open::SOCKETS, 1 << 20] {
+            assert!(!reopens_as(open::READ | more), "{more:#x}: another right, or a change");
+        }
+        let read = open::READ | open::HERE | open::FIRST;
+        assert!(parks(read, Kind::File, 1, true));
+        assert!(parks(read, Kind::File, 0, true), "removed while open: no name to change it through");
+        assert!(!parks(read, Kind::File, 1, false), "its bytes not all carried: reads would ask");
+        assert!(!parks(read, Kind::File, 2, true), "a change through its other name marks that name only");
+        assert!(!parks(read, Kind::Directory, 1, true));
+        assert!(!parks(read, Kind::Symlink, 1, true));
+        assert!(!parks(read | open::WRITE, Kind::File, 1, true));
+    }
+
+    /// fs-cache-1: the list of parked files - at most PARKED_MAX, the
+    /// oldest going first; taken back only by its owner, for its path
+    /// however written, fresh while nothing marked it since its tag, the
+    /// newest first; stale ones found and taken out to close.
+    #[test]
+    fn parked_files_are_taken_back_fresh_by_their_owner_or_found_stale() {
+        use crate::protocol::open;
+        let (t, _words) = table();
+        let read = open::READ | open::HERE;
+        let mut parked: Parked<(u8, u32)> = Parked::new();
+        assert!(parked.is_empty());
+        assert_eq!(parked.take(t, "a", read, |_| true), Taken::Nothing);
+        let tag = t.seq();
+        for n in 0..PARKED_MAX as u32 {
+            assert_eq!(parked.park(format!("f{n}"), tag, (0, n)), None, "room for {n}");
+        }
+        assert_eq!(parked.len(), PARKED_MAX);
+        assert_eq!(parked.park(String::from("g"), tag, (0, 100)), Some((0, 0)), "full: the oldest goes");
+        assert_eq!(parked.take(t, "f0", read, |_| true), Taken::Nothing, "gone with its place");
+        assert_eq!(parked.take(t, "/f1/", read, |_| true), Taken::Fresh((0, 1)), "its path however written");
+        assert_eq!(parked.take(t, "f1", read, |_| true), Taken::Nothing, "taken back once");
+        assert_eq!(parked.take(t, "f2", open::READ | open::WRITE, |_| true), Taken::Nothing, "asked for more");
+        assert_eq!(parked.take(t, "f2", read, |&(owner, _)| owner == 1), Taken::Nothing, "another owner's");
+        // A change of the path, of a directory above, of everything.
+        t.mark("f2");
+        assert_eq!(parked.take(t, "f2", read, |_| true), Taken::Stale((0, 2)));
+        let mut parked: Parked<(u8, u32)> = Parked::new();
+        let tag = t.seq();
+        parked.park(String::from("d/x"), tag, (0, 1));
+        parked.park(String::from("d/y"), tag, (0, 2));
+        parked.park(String::from("e/z"), tag, (0, 3));
+        t.mark("d");
+        assert_eq!(parked.take(t, "d/x", read, |_| true), Taken::Stale((0, 1)), "its directory changed");
+        assert_eq!(parked.take(t, "d/y", read, |_| true), Taken::Stale((0, 2)));
+        assert_eq!(parked.take(t, "e/z", read, |_| true), Taken::Fresh((0, 3)), "another directory's");
+        let tag = t.seq();
+        parked.park(String::from("e/z"), tag, (0, 4));
+        t.mark_all();
+        assert_eq!(parked.take(t, "e/z", read, |_| true), Taken::Stale((0, 4)), "everything changed");
+        // Two of one path: the newest first; an owner's only.
+        let tag = t.seq();
+        parked.park(String::from("p"), tag, (1, 1));
+        parked.park(String::from("p"), tag, (2, 2));
+        parked.park(String::from("p"), tag, (1, 3));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Fresh((1, 3)));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Fresh((1, 1)));
+        assert_eq!(parked.take(t, "p", read, |&(owner, _)| owner == 1), Taken::Nothing);
+        // Changed in place, taken out unless kept.
+        parked.each(|item| item.1 = 0);
+        assert_eq!(parked.take_unless(|&(_, n)| n != 0), Some((2, 0)));
+        assert_eq!(parked.take_unless(|_| false), None);
+        assert!(parked.is_empty());
+    }
+
+    /// fs-cache-1, the property: a client that parks every small file it
+    /// opens to read and closes, and takes it back for an open of the same
+    /// path whenever `Parked::take` says Fresh - while another client
+    /// changes files at random (writes, empties, removes, renames - of the
+    /// files and of the directories above them - makes links, symbolic
+    /// links and directories, changes modes, owners and attributes,
+    /// commits, maps files shared) - is always answered exactly what an
+    /// OPEN asked then would answer: the same STAT (kind, size, owner,
+    /// mode, names, file), the same bytes, and every directory above it
+    /// still there with the same owner and mode. So it never reads stale
+    /// bytes or metadata, nor keeps access a change would take away. A
+    /// second client's parked files are never taken by the first. And
+    /// a wait lets every parked file go.
+    #[test]
+    fn a_parked_file_taken_back_is_always_what_an_open_would_answer() {
+        use crate::protocol::{open, Kind};
+        #[derive(Debug)]
+        struct Item {
+            owner: u8,
+            path: String,
+            all: StatAll,
+            bytes: Vec<u8>,
+            above: Vec<(String, Kind, u32, u32, u32)>,
+            /// The tag of the OPEN that made it: kept while it is parked
+            /// and taken back, as the client's `Opened` keeps it.
+            tag_of_open: u64,
+        }
+        fn above(s: &mut impl Store, path: &str) -> Option<Vec<(String, Kind, u32, u32, u32)>> {
+            let names: Vec<&str> = path.split('/').collect();
+            let mut out = Vec::new();
+            for n in 1..names.len() {
+                let dir = names[..n].join("/");
+                let all = s.stat_all(&dir, false).ok()?;
+                out.push((dir, all.kind, all.meta.owner, all.meta.group, all.meta.mode));
+            }
+            Some(out)
+        }
+        /// An OPEN to read with FIRST, as the service answers it: the
+        /// STAT and, for a file of 1 to FIRST_MAX bytes, its bytes.
+        fn opened(s: &mut impl Store, owner: u8, path: &str) -> Option<Item> {
+            let mut out = vec![0u8; crate::protocol::open::FIRST_MAX as usize];
+            let (all, first) = s.stat_first(path, &mut out).ok()?;
+            let whole = first.is_some_and(|n| n as u64 == all.size && n > 0);
+            if !parks(open::READ | open::HERE | open::FIRST, all.kind, all.meta.links, whole) {
+                return None;
+            }
+            out.truncate(first.unwrap_or(0));
+            Some(Item { owner, path: String::from(path), all, bytes: out, above: above(s, path)?, tag_of_open: 0 })
+        }
+        const NAMES: [&str; 12] = ["a", "b", "c", "d/x", "d/y", "d/e/z", "d/e", "d", "f/x", "f", "d/e/w", "b/x"];
+        let read = open::READ | open::HERE;
+        for seed in [3u64, 11, 404, 2030] {
+            let (t, _words) = table();
+            let mut s = Marked::new(disk(), Some((t, 1)));
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+            let mut parked: Parked<Item> = Parked::new();
+            let (mut taken, mut stale, mut opens) = (0u32, 0u32, 0u32);
+            let _ = s.make_directory("d");
+            let _ = s.make_directory("d/e");
+            for round in 0..12000 {
+                let path = rng.pick(&NAMES);
+                let other = rng.pick(&NAMES);
+                let owner = (rng.next() % 2) as u8;
+                match rng.next() % 64 {
+                    0 => drop(s.make_directory(path)),
+                    1 | 2 => {
+                        let data = vec![(rng.next() % 251) as u8; (rng.next() % 5000) as usize];
+                        let _ = s.write(path, 0, &data);
+                    }
+                    3 => drop(s.write_whole(path, &[rng.next() as u8; 7])),
+                    4 => drop(s.truncate(path, rng.next() % 50)),
+                    5 => drop(s.remove(path)),
+                    6 => drop(s.rename(path, other)),
+                    7 => drop(s.symlink(path, other.as_bytes())),
+                    8 => drop(s.set_mode(path, (rng.next() % 0o777) as u16)),
+                    9 => drop(s.set_owner(path, (rng.next() % 3) as u32, (rng.next() % 3) as u32)),
+                    10 => drop(s.link(path, other)),
+                    11 => drop(s.set_attribute(path, crate::Attribute::new("user.tag", 0, &[rng.next() as u8]))),
+                    12 if rng.next() % 2 == 0 => s.hold(),
+                    12 => drop(s.commit_held()),
+                    // A file mapped shared, and let go.
+                    13 => s.pin_changes(&[path]),
+                    14 => s.pin_changes(&[]),
+                    15 => drop(s.set_times(path, Some(rng.next() % 1000), Some(rng.next() % 1000))),
+                    // The client waits: every parked file let go.
+                    16 => while parked.take_unless(|_| false).is_some() {},
+                    _ => {
+                        // The client opens `path` to read, and closes it.
+                        opens += 1;
+                        let item = match parked.take(t, path, read, |item| item.owner == owner) {
+                            Taken::Fresh(item) => {
+                                taken += 1;
+                                let now = opened(&mut s, owner, path);
+                                let now = now.as_ref().expect("a fresh parked file: an open now finds a file to park too");
+                                assert_eq!(item.all, now.all, "seed {seed}, round {round}: {path}'s STAT is stale");
+                                assert_eq!(item.bytes, now.bytes, "seed {seed}, round {round}: {path}'s bytes are stale");
+                                assert_eq!(item.above, now.above, "seed {seed}, round {round}: a directory above {path} changed");
+                                assert_eq!(item.owner, owner, "another client's");
+                                Some(item)
+                            }
+                            Taken::Stale(_) => {
+                                stale += 1;
+                                None
+                            }
+                            Taken::Nothing => None,
+                        };
+                        let (item, tag) = match item {
+                            // Its tag stays its OPEN's.
+                            Some(item) => {
+                                let tag = item.tag_of_open;
+                                (Some(item), tag)
+                            }
+                            None => {
+                                let tag = t.seq();
+                                (opened(&mut s, owner, path).map(|item| Item { tag_of_open: tag, ..item }), tag)
+                            }
+                        };
+                        // Closed: parked if nothing changed since its tag
+                        // (`files::park` looks first).
+                        if let Some(item) = item.filter(|_| t.valid(path, tag)) {
+                            let path = item.path.clone();
+                            drop(parked.park(path, tag, item));
+                        }
+                    }
+                }
+            }
+            assert!(taken > opens / 30 && taken > 300, "seed {seed}: parked files taken back often enough to test something ({taken} of {opens})");
+            assert!(stale > 20, "seed {seed}: parked files found stale ({stale})");
+        }
     }
 
 }

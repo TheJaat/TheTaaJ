@@ -46,16 +46,39 @@ struct Lent {
     mapped: Option<*mut u8>,
 }
 
+/// `Lent`'s buffer, kept from one request to the next (fs-bulk-1): a
+/// 64 KiB write no longer takes 64 KiB from the heap, zeroes it and
+/// gives it back each time - on TheTaaJ fresh pages, each a fault.
+static SPARE: taaj::sync::Mutex<Vec<u8>> = taaj::sync::Mutex::new(Vec::new());
+
 impl Lent {
     /// The object `memory`, or None if its size cannot be had.
     fn new(memory: Handle) -> Option<Lent> {
         let size = usize::try_from(taaj::memory_size(memory).ok()?).ok()?;
-        Some(Lent { memory, size, buffer: Vec::new(), mapped: None })
+        let buffer = core::mem::take(&mut *SPARE.lock());
+        Some(Lent { memory, size, buffer, mapped: None })
+    }
+
+    /// The buffer, `length` bytes of it: grown with zeroes if it is
+    /// shorter (to that length exactly, so a kept one stays within
+    /// COPY_MAX), not zeroed again here - a write's bytes fill all of it
+    /// (`bytes`); a read zeroes it first (`read_into`).
+    fn buffer(&mut self, length: usize) -> &mut [u8] {
+        if self.buffer.len() < length {
+            self.buffer.reserve_exact(length - self.buffer.len());
+            self.buffer.resize(length, 0);
+        }
+        &mut self.buffer[..length]
     }
 }
 
 impl Drop for Lent {
     fn drop(&mut self) {
+        // Kept for the next request; a larger one than COPY_MAX (no
+        // request uses more) let go.
+        if self.buffer.capacity() <= COPY_MAX {
+            *SPARE.lock() = core::mem::take(&mut self.buffer);
+        }
         if let Some(base) = self.mapped.take() {
             let _ = taaj::memory_unmap(base);
         }
@@ -85,9 +108,11 @@ impl fileserver::IntoMemory for Lent {
             let _ = taaj::memory_unmap(base);
             return read;
         }
-        self.buffer.clear();
-        self.buffer.resize(length, 0);
-        let n = store.read(name, offset, &mut self.buffer)?.min(length);
+        // Zeroed: the buffer last held another request's bytes - perhaps
+        // another client's - and no store need fill what it skips.
+        let into = self.buffer(length);
+        into.fill(0);
+        let n = store.read(name, offset, into)?.min(length);
         // Nothing read (the end of the file, or a window of nothing at
         // the object's end): nothing to copy - MEMORY_WRITE takes no
         // empty copy (InvalidArgument), which fscheck's read at the
@@ -133,13 +158,11 @@ impl fileserver::FromMemory for Lent {
             // within it (checked); it is only read.
             return Some(unsafe { &core::slice::from_raw_parts(base, self.size)[start..end] });
         }
-        self.buffer.clear();
-        self.buffer.resize(length, 0);
         // An empty write copies nothing (MEMORY_READ takes no empty copy).
         if length > 0 {
-            taaj::memory_read_or_map(self.memory, start as u64, &mut self.buffer).ok()?;
+            taaj::memory_read_or_map(self.memory, start as u64, self.buffer(length)).ok()?;
         }
-        Some(&self.buffer)
+        Some(&self.buffer[..length])
     }
 }
 
@@ -206,6 +229,14 @@ const LINGER_TICKS: u64 = 20;
 /// (write-batch-1) from being answered before its commit: every change
 /// on the disk when it is answered, as before them.
 const NO_DEFER_FILE: &str = "etc/fs-no-defer";
+
+/// A file that, there when the service starts, has a REMOVE held however
+/// little room is free (fs-meta-1): a test disk's - every one has far
+/// less than `REMOVE_HELD_FREE` free - so that a boot makes a held
+/// removal again after the service's crash (boot64-test's survive).
+/// The room a held removal leaves is what the store commits and tries
+/// again for (`disk::roomier`), so nothing is refused for it.
+const HOLD_REMOVES_FILE: &str = "etc/fs-hold-removes";
 /// After a DROP_CACHE - hibernate's, just before its snapshot - nothing is
 /// held for a later commit for this long (write-batch-1): 2 s, every
 /// change committed before its answer, so the memory image never has a
@@ -1216,6 +1247,24 @@ const SETTLE_TRIES: u32 = 10_000;
 /// set them aside, a file gone detached its object.
 fn shared_follow(nodes: &Nodes, shared: &mut fileserver::shared::Shared) {
     shared.follow(shared_locate(nodes));
+    // A parked file removed, set aside or gone (fs-bulk-2): its node goes
+    // (closed with the lingering ones', `shared_lingering`), so a removed
+    // file's blocks are freed as they would be without it.
+    if shared.parked_count() > 0 {
+        for index in shared.unpark_stale() {
+            let _ = taaj::close(shared.files[index].strong);
+        }
+    }
+}
+
+/// The file parked longest ago unparked (fs-bulk-2): for a place, or
+/// for memory. False if none is parked.
+fn shared_unpark_oldest(shared: &mut fileserver::shared::Shared) -> bool {
+    let Some(index) = shared.oldest_parked() else { return false };
+    if shared.unpark(index) {
+        let _ = taaj::close(shared.files[index].strong);
+    }
+    true
 }
 
 /// The paths of the files mapped shared, told to the store
@@ -1291,6 +1340,9 @@ fn map_shared(
             // nothing until touched, and its pages make room for
             // themselves (`Shared::fill`). Past SHARED_MAX objects of files
             // (or OBJECTS_MAX in all) the client copies, as before.
+            // Parked objects give their places first (fs-bulk-2). One let
+            // go may still count until its last mapping goes.
+            while shared.short_of_live_places(target.reads) && shared_unpark_oldest(shared) {}
             if !shared.room_for_object() || (target.reads && !shared.room_for_read_only_object()) {
                 return refused(reply, Status::Busy);
             }
@@ -1350,6 +1402,11 @@ fn map_shared(
                 let file = shared.files.swap_remove(index);
                 let _ = taaj::port_unbind(port(), SHARED | file.id);
                 close_all(&[file.channel, file.object, file.strong]);
+            } else if shared.unheld(index) {
+                // Unparked for this mapping (`give_writable`) and held by
+                // nobody: let go, as at a last close.
+                shared.let_go(index);
+                let _ = taaj::close(shared.files[index].strong);
             }
             refused(reply, Status::Busy)
         }
@@ -1528,13 +1585,16 @@ fn shared_id(store: &mut impl Store, shared: &fileserver::shared::Shared, path: 
 /// left either (its channel then closes). True if one lingers through
 /// the open file's `node` (`shared_let_go`): the caller keeps the node
 /// open then, for `shared_lingering` to close.
-fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, key: u64, node: NodeId) -> bool {
+fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, key: u64, node: NodeId, may_park: bool) -> bool {
     shared_follow(nodes, shared);
     let free = shared.released(key);
     let ids: Vec<u64> = free.iter().map(|&index| shared.files[index].id).collect();
+    // Parked through the node only if it holds just one (fs-bulk-2): a
+    // node is closed once, by whichever lets it go.
+    let may_park = may_park && ids.len() == 1;
     let mut kept = false;
     for id in ids {
-        kept |= shared_let_go(name, store, nodes, shared, id, node);
+        kept |= shared_let_go(name, store, nodes, shared, id, node, may_park);
     }
     kept
 }
@@ -1547,7 +1607,7 @@ fn shared_released(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &m
 /// file of its old name. Its error is told to the next fsync of an open
 /// file, and it is tried again after each request and message and on a
 /// timer (`shared_lingering`) until it settles. True if it lingers.
-fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64, node: NodeId) -> bool {
+fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut fileserver::shared::Shared, id: u64, node: NodeId, may_park: bool) -> bool {
     let settled = shared_write_back(name, store, nodes, shared, id);
     let Some(index) = shared.index_of(id) else { return false };
     if !settled {
@@ -1558,6 +1618,15 @@ fn shared_let_go(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
         // Told to nobody: the last write-back error, which may have been
         // only that pages had not settled then (the sixth review).
         println!("[{name}] /{}: a shared mapping's last write-back error was told to nobody before its last close: {:?}", shared.files[index].path, shared.files[index].error);
+    }
+    // Only ever read through: parked, its pages kept for the next open
+    // (fs-bulk-2) - the oldest parked one unparked first if PARKED_MAX
+    // are. The node stays open (true) until it is unparked.
+    if may_park && shared.may_park(index) {
+        while shared.parked_count() >= fileserver::shared::PARKED_MAX && shared_unpark_oldest(shared) {}
+        // Unparking let objects go, never removed one: `index` holds.
+        shared.park(index, node);
+        return true;
     }
     if shared.files[index].held && shared.files[index].holds.is_empty() {
         shared.let_go(index);
@@ -1643,7 +1712,7 @@ fn shared_before(name: &str, store: &mut impl Store, nodes: &Nodes, shared: &mut
     let Some(id) = shared_id(store, shared, &path) else { return (None, None) };
     shared_write_back(name, store, nodes, shared, id);
     let refusal = match shared.index_of(id) {
-        Some(index) if request.op == protocol::STAT && request.number == protocol::STAT_SYNC => shared.take_error(index, key),
+        Some(index) if request.op == protocol::STAT && request.number & protocol::STAT_SYNC != 0 => shared.take_error(index, key),
         _ => None,
     };
     let touch = SharedTouch {
@@ -1714,6 +1783,11 @@ struct Service<'a, S: Store> {
     /// This group held a plain write, answered before its commit
     /// (write-batch-1).
     wrote: bool,
+    /// What is held has a REMOVE in it, held only because the intent log
+    /// can make it again (fs-meta-1): its answer waits for the log's
+    /// publish, or for the commit - never, as a write may, answered early
+    /// with the log unpublished. Until the next commit.
+    removed_held: bool,
     /// Whether a file made by OPEN, or a plain write, may be answered
     /// before its commit: unless `NO_DEFER_FILE` is on the store when the
     /// service starts. It makes a small file faster to make (smallfiles-3);
@@ -1721,6 +1795,9 @@ struct Service<'a, S: Store> {
     /// scattered blocks, gone with its arena (block-arena-1). A write is
     /// held only on a store that says it may (`Store::defers_writes`).
     defer: bool,
+    /// The room a held REMOVE needs free (`removes_held`): 0 with
+    /// HOLD_REMOVES_FILE.
+    removes_floor: u64,
     /// What had changes held since the last commit, to tell if a commit
     /// of them fails (write-batch-1, `writeback::Unsaved`).
     unsaved: fileserver::writeback::Unsaved,
@@ -1728,6 +1805,13 @@ struct Service<'a, S: Store> {
     /// of the service before lost (`writeback::LOST_HOLD`): their next
     /// fsync is answered DiskError, once.
     lost: alloc::collections::BTreeSet<u64>,
+    /// The open nodes (numbers in the port's keys) that asked something
+    /// whose end matters to others - a lock, a mapping, a ring: their
+    /// channels are bound READY, never QUIET_END (`bind_open`).
+    loud: alloc::collections::BTreeSet<u64>,
+    /// The last thing served was an open node's close (speed-read-1): the
+    /// group goes on to the next queued key.
+    closed_last: bool,
     /// Until this tick nothing is held (`WRITE_THROUGH_AFTER_DROP`).
     write_through_until: u64,
     /// `writeback::HELD_MARK` is kept in the hold for the writes held
@@ -2190,6 +2274,30 @@ fn bind(channel: Handle, key: u64) {
     let _ = taaj::port_bind(port(), channel, key, abi::wait::READY);
 }
 
+/// Whether the kernel takes QUIET_END (speed-read-1): one from before
+/// refuses it (InvalidArgument), and every node is bound READY then.
+static QUIET_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether open node `node` (`id` in the port's keys) may be bound
+/// QUIET_END (speed-read-1): opened so (`Node::ends_quietly`) and not
+/// made loud since (`nodes::asks_loud`, `Service::loud`).
+fn quiet_node(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, node: NodeId, id: u64) -> bool {
+    !loud.contains(&id) && nodes.get(node).is_some_and(fileserver::nodes::Node::ends_quietly)
+}
+
+/// Open node `node`'s channel bound (again) under its key: QUIET_END if
+/// it may be (`quiet_node`) and the kernel takes it, else READY.
+fn bind_open(nodes: &Nodes, loud: &alloc::collections::BTreeSet<u64>, channel: Handle, node: NodeId, id: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if QUIET_TAKEN.load(Relaxed) && quiet_node(nodes, loud, node, id) {
+        match taaj::port_bind(port(), channel, NODE | id, abi::wait::QUIET_END) {
+            Err(Error::InvalidArgument) => QUIET_TAKEN.store(false, Relaxed),
+            _ => return,
+        }
+    }
+    bind(channel, NODE | id);
+}
+
 /// Serves `store` until nobody holds the other end of `requests`: the
 /// root, open to change; `look`, if given, the root open to read only.
 /// `name` is how this service signs what it prints. Returns the exit
@@ -2233,10 +2341,22 @@ pub fn serve_extra<'a, S: Store>(
     extra: Option<&'a mut dyn Extra<S>>,
     test_requests: bool,
 ) -> i64 {
+    // The disk's commit as the last one left it, and its intent log made
+    // again (fs-meta-1) - before anything here changes the disk:
+    // `Nodes::new` lets go of files removed while open, each a commit of
+    // its own, past which neither HELD_MARK nor the log could be read.
+    let start_generation = store.committed_generation();
+    let log_left = taaj::hold::Hold::find().map_or(LogLeft::Unknown, |hold| intents_taken_back(store, name, &hold));
     let mut nodes = Nodes::new(store);
     nodes.test_requests = test_requests;
     let times = Times::new(store.stat(TIMES_FILE).is_ok());
     let defer = store.stat(NO_DEFER_FILE).is_err();
+    let removes_floor = if store.stat(HOLD_REMOVES_FILE).is_ok() {
+        println!("[{name}] a removal held however little is free ({HOLD_REMOVES_FILE} is there)");
+        0
+    } else {
+        REMOVE_HELD_FREE
+    };
     if !defer {
         println!("[{name}] files made by OPEN and writes answered only after their commit ({NO_DEFER_FILE} is there)");
     } else if store.defers_writes() {
@@ -2260,9 +2380,13 @@ pub fn serve_extra<'a, S: Store>(
         must_commit: false,
         made: false,
         wrote: false,
+        removed_held: false,
         defer,
+        removes_floor,
         unsaved: fileserver::writeback::Unsaved::new(),
         lost: alloc::collections::BTreeSet::new(),
+        loud: alloc::collections::BTreeSet::new(),
+        closed_last: false,
         write_through_until: 0,
         marked: None,
         store,
@@ -2372,11 +2496,15 @@ pub fn serve_extra<'a, S: Store>(
         let mark = taken_retrying(hold, fileserver::writeback::HELD_MARK);
         let had_mark = !matches!(mark, Ok(None));
         let not_told = unknown || mark.is_err();
+        // (Against the commit before `Nodes::new`'s own.) A mark owes
+        // nothing once the last one's intent log, clean, made again all
+        // it changed (fs-meta-1); LOST_HOLD's, and a mark init did not
+        // say, are owed still.
         let crashed_holding = unknown
             || match mark {
                 Ok(Some((bytes, handles))) => {
                     close_all(&handles);
-                    fileserver::writeback::mark_owes(&bytes, service.store.committed_generation())
+                    fileserver::writeback::mark_owes(&bytes, start_generation) && log_left != LogLeft::Clean
                 }
                 Ok(None) => false,
                 Err(_) => true,
@@ -2396,7 +2524,11 @@ pub fn serve_extra<'a, S: Store>(
                     }
                     keep_node(hold, &mut service.owed, id, &bytes, channel);
                     service.opened.push((channel, node, id));
-                    bind(channel, NODE | id);
+                    // What the service before let it ask - a mapping kept
+                    // in the hold - is not known here: READY, as before
+                    // speed-read-1.
+                    service.loud.insert(id);
+                    bind_open(&service.nodes, &service.loud, channel, node, id);
                     nodes_back += 1;
                 }
                 (node, _) => {
@@ -2758,6 +2890,7 @@ pub fn serve_extra<'a, S: Store>(
                 if linger.is_some_and(|when| taaj::ticks() >= when) {
                     service.store.hold();
                     shared_lingering(name, service.store, &mut service.nodes, &mut service.shared, &mut service.linger_tried);
+                    keep_all_young(&mut service);
                     if let Err(status) = service.store.commit_held() {
                         println!("[{name}] cannot write the disk: {}; ending", status.describe());
                         leave_lost_writes(&mut service);
@@ -2794,6 +2927,7 @@ pub fn serve_extra<'a, S: Store>(
         service.must_commit = false;
         service.made = false;
         service.wrote = false;
+        service.closed_last = false;
         let mut stall = None;
         let mut end = None;
         let mut served = 0;
@@ -2822,7 +2956,14 @@ pub fn serve_extra<'a, S: Store>(
             // (the default; not with etc/fs-no-defer). A change, or a file made while they may
             // not, looks - smallfiles-3.)
             let commits = service.must_commit || (service.made && !service.defer);
-            if !commits || !service.store.holds_changes() {
+            // A close served (speed-read-1): the next queued key taken in
+            // this group too. Closes of nodes bound QUIET_END wait in the
+            // port's queue until a wake, then come together: all of them
+            // taken in this one wake, not one a turn of the loop - whose
+            // top would keep the rest, aged, in the hold (one KEEP, then
+            // a FORGET, each).
+            let closed = core::mem::take(&mut service.closed_last);
+            if !closed && (!commits || !service.store.holds_changes()) {
                 break;
             }
             // The next in the group: a ready ring's turn, the port's next
@@ -2876,7 +3017,13 @@ pub fn serve_extra<'a, S: Store>(
             && end.is_none()
             && !fileserver::writeback::must_commit_now(service.store.held_bytes(), service.store.free_for_writes())
             // The mark kept before any answer goes: else committed now.
-            && held_marked(&mut service);
+            && held_marked(&mut service)
+            // And what the answers say published in the intent log
+            // (fs-meta-1). A window the log cannot hold (too big, or a
+            // change it does not take) is answered early as before it -
+            // a crash then owes every open file an error, HELD_MARK's -
+            // but not one with a REMOVE in it: committed now.
+            && (service.store.intents().map_or(true, |log| log.publish()) || !service.removed_held);
         if may_wait {
             service.times.answered_early = true;
             service.times.lap(COMMIT);
@@ -2893,11 +3040,18 @@ pub fn serve_extra<'a, S: Store>(
             service.times.lap(UPKEEP);
             continue;
         }
-        deferred = None;
-
         // Every young open node kept first (fs-pages-1): its program may
-        // count on what it asked surviving a restart from here on.
-        keep_all_young(&mut service);
+        // count on what it asked surviving a restart from here on. Only
+        // where there is a commit to make (fs-meta-1): a group of reads,
+        // opens and closes alone commits nothing, and keeping its nodes
+        // there sent init a keep for every OPEN and a forget for every
+        // close - what Young is for not sending.
+        // (Or the service ending: kept before it stops.)
+        let commits = service.must_commit || service.made || service.wrote || deferred.is_some() || service.store.held_bytes() > 0 || end.is_some();
+        deferred = None;
+        if commits {
+            keep_all_young(&mut service);
+        }
         // On the disk, then answered.
         let committed = service.store.commit_held();
         service.times.lap(COMMIT);
@@ -2928,6 +3082,11 @@ pub fn serve_extra<'a, S: Store>(
         // of it, if memory runs low.
         service.maps.forget_changed(&service.nodes);
         service.maps.give_back_if_short();
+        // Parked objects let go too, if memory runs low (fs-bulk-2): their
+        // pages are clean, and go back as their objects do.
+        if service.shared.parked_count() > 0 && !service.maps.may_keep() {
+            while shared_unpark_oldest(&mut service.shared) {}
+        }
         if service.keep.limited {
             service.keep.batches += 1;
             if service.keep.batches >= CACHE_LOOK_BATCHES {
@@ -3002,6 +3161,8 @@ fn make_ring(rings: &mut Vec<Ringed>, node: u64, doorbell: Handle) -> Result<Han
 fn run_duties<S: Store>(service: &mut Service<'_, S>, name: &str, deferred: &mut Option<u64>, force: bool) -> Result<(), ()> {
     if deferred.is_some_and(|when| force || taaj::ticks() >= when) {
         *deferred = None;
+        // Young open nodes kept first, as before any commit (fs-pages-1).
+        keep_all_young(service);
         if let Err(status) = service.store.commit_held() {
             println!("[{name}] cannot write the disk: {}; files made and writes answered are lost, and ending", status.describe());
             leave_lost_writes(service);
@@ -3103,7 +3264,12 @@ fn serve_ring<S: Store>(service: &mut Service<S>, id: u64) -> Served {
 /// channel is (`serve_request`'s last steps): its answer.
 fn serve_ring_request<S: Store>(service: &mut Service<S>, node: NodeId, open_id: u64, length: usize) -> Vec<u8> {
     // Judged as the same request on the node's channel (write-batch-1).
-    match fileserver::rings::judge(&service.message[..length]) {
+    let logged = removes_held(&mut *service.store, service.removes_floor);
+    let judged = fileserver::rings::judge_logged(&service.message[..length], logged);
+    if judged != fileserver::rings::judge(&service.message[..length]) {
+        service.removed_held = true;
+    }
+    match judged {
         Commit::Now => service.must_commit = true,
         Commit::Defer if service.defer && service.store.defers_writes() => {
             service.wrote = true;
@@ -3219,6 +3385,143 @@ fn held_marked<S: Store>(service: &mut Service<'_, S>) -> bool {
 fn held_committed<S: Store>(service: &mut Service<'_, S>) {
     service.unsaved.committed();
     service.marked = None;
+    service.removed_held = false;
+    // On the disk: the intent log empty again (fs-meta-1).
+    if let Some(generation) = service.store.committed_generation() {
+        if let Some(log) = service.store.intents() {
+            log.begin(generation);
+        }
+    }
+}
+
+/// An intent log's memory object (fs-meta-1, `fileserver::intent`), read
+/// and written with MEMORY_READ and MEMORY_WRITE - never mapped.
+struct LogMemory {
+    memory: Handle,
+    size: u64,
+}
+
+impl fileserver::intent::Memory for LogMemory {
+    fn write(&mut self, offset: u64, bytes: &[u8]) -> bool {
+        let mut done = 0;
+        while done < bytes.len() {
+            let piece = (bytes.len() - done).min(abi::MEMORY_COPY_MAX as usize);
+            if taaj::memory_write(self.memory, offset + done as u64, &bytes[done..done + piece]).is_err() {
+                return false;
+            }
+            done += piece;
+        }
+        true
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < out.len() {
+            let piece = (out.len() - done).min(abi::MEMORY_COPY_MAX as usize);
+            if taaj::memory_read(self.memory, offset + done as u64, &mut out[done..done + piece]).is_err() {
+                return false;
+            }
+            done += piece;
+        }
+        true
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for LogMemory {
+    fn drop(&mut self) {
+        let _ = taaj::close(self.memory);
+    }
+}
+
+/// Whether a REMOVE may be held (fs-meta-1): with an intent log to make
+/// it again, and room to spare - a removed file's blocks are free only
+/// once committed, so a write after it on a nearly full disk could be
+/// refused for room the commit would give back.
+fn removes_held<S: Store>(store: &mut S, floor: u64) -> bool {
+    store.free_for_writes() >= floor && store.intents().is_some()
+}
+
+/// The room a held REMOVE leaves free at least (`removes_held`).
+const REMOVE_HELD_FREE: u64 = 4 * fileserver::writeback::HELD_MOST;
+
+/// What the last service's intent log made again (`intents_taken_back`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LogLeft {
+    /// Everything it changed since its last commit, made again.
+    Clean,
+    /// What it published, made again; a change after it not.
+    Dirty,
+    /// Not known: no log, or one that could not be read or made again.
+    Unknown,
+}
+
+/// The intent log (fs-meta-1): the last service's taken back from the
+/// hold - what it published for the disk's commit made again on the
+/// store and committed - and a new one, empty, kept in the hold in its
+/// place and given to the store. A log init did not say it holds is not
+/// made again, but replaced all the same: never one this service did not
+/// write read by the next. With no log (a store with no commit numbers,
+/// or that does not hold writes; init not keeping it), removes are
+/// committed at once, as before.
+fn intents_taken_back<S: Store>(store: &mut S, name: &str, hold: &taaj::hold::Hold) -> LogLeft {
+    let Some(generation) = store.committed_generation().filter(|_| store.defers_writes()) else {
+        return LogLeft::Unknown;
+    };
+    let mut found = LogLeft::Unknown;
+    match taken_retrying(hold, fileserver::intent::HOLD) {
+        Ok(Some((_, handles))) => {
+            let mut handles = handles.into_iter();
+            let memory = handles.next();
+            close_all(&handles.collect::<Vec<_>>());
+            // (Dropped at the end: closed.)
+            let memory = memory.map(|memory| LogMemory { memory, size: taaj::memory_size(memory).unwrap_or(0) });
+            if let Some(left) = memory.as_ref().and_then(|memory| fileserver::intent::left(memory, generation)) {
+                let count = left.records.len();
+                let removals = left.records.iter().filter(|record| record.op == fileserver::intent::Op::Remove).count();
+                store.hold();
+                let made = fileserver::intent::replay(store, &left.records);
+                // What was made again, all or the first part, committed
+                // now: a prefix of what was answered, as a power cut
+                // leaves; a part not made is owed as lost.
+                match made.and_then(|()| store.commit_held()) {
+                    Ok(()) => {
+                        if count > 0 {
+                            println!("[{name}] made again from the last one's intent log: {count} changes it answered, {removals} of them removals");
+                        }
+                        found = if left.dirty { LogLeft::Dirty } else { LogLeft::Clean };
+                    }
+                    Err(status) => {
+                        let _ = store.commit_held();
+                        println!("[{name}] the last one's intent log could not be made again: {}", status.describe());
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(_) => println!("[{name}] init did not say whether it keeps an intent log: a new one in its place"),
+    }
+    let generation = store.committed_generation().unwrap_or(generation);
+    let Ok(memory) = taaj::memory_create(fileserver::intent::BYTES) else {
+        let _ = sent_retrying(|| hold.try_keep(fileserver::intent::HOLD, &[], &[]));
+        return found;
+    };
+    let memory = LogMemory { memory, size: fileserver::intent::BYTES };
+    // The new log in the hold - whatever was kept under its name let go -
+    // before any change is logged in it.
+    // (try_keep sends copies of its own.)
+    let kept = sent_retrying(|| hold.try_keep(fileserver::intent::HOLD, &[], &[memory.memory]));
+    let log = fileserver::intent::Log::new(alloc::boxed::Box::new(memory), generation);
+    if kept {
+        store.set_intents(Some(log));
+    } else {
+        // Not to be read by the next one: the old one let go if init
+        // takes this, and no log used.
+        let _ = sent_retrying(|| hold.try_keep(fileserver::intent::HOLD, &[], &[]));
+        println!("[{name}] the intent log could not be kept: removes are committed at once, as before");
+    }
+    found
 }
 
 /// `Hold::take_answered`, asked again as `sent_retrying` sends while
@@ -3287,6 +3590,11 @@ fn lost_write_told(lost: &mut alloc::collections::BTreeSet<u64>, id: u64, messag
 /// answered as done. A file mapped shared may have had its pages written
 /// back into what was lost, whatever path: every open node is told then.
 fn leave_lost_writes<S: Store>(service: &mut Service<'_, S>) {
+    // What the intent log holds is lost with the commit: none of it made
+    // again by the next service, which tells each file instead.
+    if let Some(log) = service.store.intents() {
+        log.discard();
+    }
     // Young open nodes kept first (fs-pages-1's review): a failed commit
     // that answered nothing (a deferred one, a lingering file's) would
     // otherwise leave one out of the hold, and its client would see its
@@ -3647,13 +3955,16 @@ fn serve_one<S: Store>(service: &mut Service<S>, key: u64) -> Served {
         crashes.end();
     }
     // Still there: bound again, for its next request.
-    let stays = match from {
-        0 => !matches!(served, Served::End | Served::Fail(_)),
-        1 => service.look.is_some(),
-        _ => service.opened.iter().any(|&(c, _, _)| c == channel),
-    };
-    if stays {
-        bind(channel, key);
+    // An open node's channel as `bind_open` says (speed-read-1).
+    match from {
+        0 if !matches!(served, Served::End | Served::Fail(_)) => bind(channel, key),
+        1 if service.look.is_some() => bind(channel, key),
+        0 | 1 => {}
+        _ => {
+            if let Some(&(_, node, id)) = service.opened.iter().find(|&&(c, _, _)| c == channel) {
+                bind_open(&service.nodes, &service.loud, channel, node, id);
+            }
+        }
     }
     service.times.lap(AFTER);
     served
@@ -3686,6 +3997,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // off at once, so that everything below - the times, the commit's
     // judgement, the crash record - sees the request itself.
     let here = matches!(received, Ok((n, _)) if n > 0) && protocol::take_here(&mut message[..1]);
+    // REMOVE_KIND (fs-small-1): served as the REMOVE it asks, so that
+    // everything below - each check of a change, the intent log, the
+    // changes table - sees a REMOVE.
+    if let Ok((n, _)) = received {
+        protocol::take_kind(&mut message[..n]);
+    }
     times.op = match received {
         Ok((n, _)) if n > 0 => message[0],
         Ok(_) => 0,
@@ -3717,7 +4034,12 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         if n > 0 && message[0] == protocol::DROP_CACHE {
             service.write_through_until = taaj::ticks() + WRITE_THROUGH_AFTER_DROP;
         }
-        match fileserver::writeback::judge(&message[..n]) {
+        let logged = removes_held(&mut *store, service.removes_floor);
+        let judged = fileserver::writeback::judge_logged(&message[..n], logged);
+        if judged != fileserver::writeback::judge(&message[..n]) {
+            service.removed_held = true;
+        }
+        match judged {
             Commit::Now => service.must_commit = true,
             Commit::Defer if service.defer && store.defers_writes() => {
                 service.wrote = true;
@@ -3749,9 +4071,15 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
         // Every handle to an open file closed: the client is done with it.
         Err(Error::PeerClosed) => {
             let (channel, node, id) = service.opened.remove(from - 2);
+            // Only closes bound QUIET_END wait for a wake and come in
+            // numbers: after one of them the group looks at the port
+            // again (`closed_last`) - a system call that a loud close,
+            // which woke this service itself, need not pay.
+            service.closed_last = QUIET_TAKEN.load(core::sync::atomic::Ordering::Relaxed) && quiet_node(nodes, &service.loud, node, id);
+            service.loud.remove(&id);
             // The files it held mapped shared (j79-shared-1): written back,
             // and let go if nobody else holds them.
-            let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node);
+            let lingers = !service.shared.is_empty() && shared_released(name, store, nodes, &mut service.shared, id, node, service.maps.may_keep());
             // Never kept (fs-pages-1): nothing to forget.
             let was_young = service.young.closed(id);
             if let Some(hold) = service.hold.as_ref().filter(|_| !was_young) {
@@ -3784,6 +4112,11 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
     // The open file's number in the port's keys (none on a root): each
     // open file is told of a write-back error once (the fifth review).
     let key = (from >= 2).then(|| service.opened[from - 2].2);
+    // What makes its close matter to others: bound READY from now on
+    // (`quiet_node`), when it is bound again after this request.
+    if let Some(id) = key.filter(|_| fileserver::nodes::asks_loud(&message[..n])) {
+        service.loud.insert(id);
+    }
     let (touch, sync_refused) = shared_before(name, store, nodes, &mut service.shared, node, key, &message[..n]);
     // A write of this open file the service before could not commit
     // (write-batch-1): told at its next fsync, once - after a shared
@@ -4034,7 +4367,7 @@ fn serve_request<S: Store>(service: &mut Service<S>, channel: Handle, from: usiz
                     service.young.opened(id, taaj::ticks());
                 }
                 service.opened.push((handles[1], opened, id));
-                bind(handles[1], NODE | id);
+                bind_open(nodes, &service.loud, handles[1], opened, id);
                 // A file mapped shared: its errors counted for this open
                 // from now (the fifth review, as errseq).
                 if !service.shared.is_empty() {

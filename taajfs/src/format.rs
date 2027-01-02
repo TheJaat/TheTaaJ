@@ -209,8 +209,33 @@ pub const VERSION_BIG_ATTRIBUTES: u32 = 24;
 /// `Superblock::is_valid` no longer refuses them. The number waits on
 /// the format owner's yes.)
 pub const VERSION_SOCKETS: u32 = 25;
+/// Version 26 (fs-pool-1, docs/design/taajfs-pools.md part 1): block
+/// numbers of 64 bits everywhere the volume writes one, so a volume may
+/// pass what a u32 numbers (16 TiB) and a file what two levels of index
+/// reach (148 GiB):
+///   - the superblock's root, free map and block count are the u64s of
+///     version 8's extension; the u32 words at 12, 20 and 24 keep their
+///     low halves (`Superblock::parse`);
+///   - the generation is a u64: its high word at byte 504, with a CRC32
+///     of its two words at 508 (`GENERATION_HIGH_AT`);
+///   - any pointer may name a block past u32 (`get_pointer`);
+///   - a file's, a directory's or a hashed directory's attribute block
+///     past u32 is named by a 12-byte pointer, in layouts of their own
+///     (`MAGIC_INODE9`, `MAGIC_DIR9`, `HASH_MAGIC9`), written only for
+///     such a block: a volume below 16 TiB never holds one;
+///   - a commit's record listing a block past u32 is a TFC2
+///     (`RECORD_MAGIC2`);
+///   - a file may have three or four levels of index (MAX_FILE_SIZE26).
+///
+/// Code of 25 would cut every such number to 32 bits; it refuses the
+/// volume by its version. Raised only when needed (`Volume::allow_big`):
+/// a file that needs three levels, a generation near 2^32, a grow past
+/// MAX_BLOCKS17, or mkfs asked for it. Never on an encrypted volume,
+/// whose superblock's MAC covers bytes 0..456 only and whose seals keep
+/// u32 generations (`seal.rs`).
+pub const VERSION_BIG: u32 = 26;
 /// The newest version this code reads and writes.
-pub const VERSION_NEWEST: u32 = VERSION_SOCKETS;
+pub const VERSION_NEWEST: u32 = VERSION_BIG;
 /// A version-17 feature (`Superblock::features`): every metadata block
 /// has its copy, as on every volume of version 16.
 pub const FEATURE_COPIES: u32 = 1;
@@ -281,14 +306,14 @@ pub const MORE_NAME: usize = 36;
 /// was 65536, 256 MiB. Block numbers are u32 and could go further; the
 /// free map (one byte a block, in memory) and a file's 32-bit size are
 /// what this keeps sensible.
-pub const MAX_BLOCKS: u32 = 1 << 20;
+pub const MAX_BLOCKS: u64 = 1 << 20;
 /// What the code before it allowed: a superblock saying more is refused
 /// there (see VERSION_TIMES).
-pub const OLD_MAX_BLOCKS: u32 = 65536;
+pub const OLD_MAX_BLOCKS: u64 = 65536;
 
-pub const SUPER_A: u32 = 0;
-pub const SUPER_B: u32 = 1;
-pub const FIRST_DATA: u32 = 2;
+pub const SUPER_A: u64 = 0;
+pub const SUPER_B: u64 = 1;
+pub const FIRST_DATA: u64 = 2;
 
 pub const TYPE_FILE: u32 = 1;
 /// A directory inside a directory. Its entry's `inode` is not an inode
@@ -742,16 +767,120 @@ const CRC_TABLES: [[u32; 256]; 16] = {
 /// CRC32 of what is in it.
 pub const POINTER: usize = 12;
 
-/// Reads a pointer at `at`: the block (None for a number past u32: no
-/// volume this code mounts reaches one) and its check.
-pub fn get_pointer(bytes: &[u8], at: usize) -> Option<(u32, u32)> {
-    let number = u32::try_from(get_u64(bytes, at)).ok()?;
-    Some((number, get_u32(bytes, at + 8)))
+/// Reads a pointer at `at` of a block of a volume of `version`: the
+/// block and its check. Below version 26 a number past u32 is damage, as
+/// it always was (None): no volume of those versions reaches one. From
+/// 26 any u64 is a pointer, and whether it is inside the volume is the
+/// reader's check, as for any pointer.
+pub fn get_pointer(bytes: &[u8], at: usize, version: u32) -> Option<(u64, u32)> {
+    let number = get_u64(bytes, at);
+    if version < VERSION_BIG {
+        u32::try_from(number).ok()?;
+    }
+    Some((from_disk(number), get_u32(bytes, at + 8)))
 }
 
-pub fn put_pointer(bytes: &mut [u8], at: usize, number: u32, check: u32) {
-    put_u64(bytes, at, u64::from(number));
+pub fn put_pointer(bytes: &mut [u8], at: usize, number: u64, check: u32) {
+    put_u64(bytes, at, to_disk(number));
     put_u32(bytes, at + 8, check);
+}
+
+/// A block number or a generation for a field the format keeps as u32
+/// (an attribute block's pointer in JAI8, JAF8 and JAH8, a TFCR record,
+/// the layouts before version 8, the superblock's old 36 bytes below
+/// version 26). Each writer of such a field chooses it only for a number
+/// that fits - a wider layout otherwise (`wide`), or a volume below 26,
+/// which no number past u32 reaches (`max_blocks`, `get_pointer`, a
+/// commit's generation limit) - so one that does not is a bug, and stops
+/// here rather than being cut to its low 32 bits.
+pub fn fit32(number: u64) -> u32 {
+    u32::try_from(number).expect("a block number or generation past u32, for a 32-bit field of the format")
+}
+
+/// Whether block `number` needs a 64-bit field on the disk (version 26):
+/// it is past u32 there. Where a layout keeps a u32 (JAI8, JAF8, JAH8,
+/// TFCR), such a number takes the wider layout instead.
+pub fn wide(number: u64) -> bool {
+    to_disk(number) > u64::from(u32::MAX)
+}
+
+/// The first block number that is `wide`: 2^32 (the test build's window
+/// may move it, `HighWindow`). A block that must stay narrow is given
+/// out below it (`Volume`'s symbolic links of 4013 to 4016 bytes).
+pub fn wide_from() -> u64 {
+    #[cfg(test)]
+    if let Some(window) = HIGH_WINDOW.get() {
+        return window.from;
+    }
+    1 << 32
+}
+
+// ---- block numbers as the disk holds them ---------------------------
+//
+// The disk holds a block's number as the volume does: `to_disk` and
+// `from_disk` give it back unchanged. The test build alone may set a
+// window (`HighWindow`): every block from `from` on is written on the
+// disk as a number past u32 - at `to` and up - and read back to the
+// volume's own number. So a small volume in memory, with its free map in
+// range (JAM8, JAM9: this step has no JAMA), writes every pointer,
+// attribute block, record and superblock field past u32 that version 26
+// may hold, and each is read back through the same parsers a big volume
+// uses (docs/design/taajfs-pools.md, part 5's test 2). Only the bytes on
+// the disk differ from a volume without the window; the device's own
+// numbers do not. Each thread has its own, as tests run in threads.
+
+/// The test build's window of block numbers (see above): blocks at
+/// `from` and up are written on the disk at `to + (number - from)`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighWindow {
+    pub from: u64,
+    pub to: u64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static HIGH_WINDOW: core::cell::Cell<Option<HighWindow>> = const { core::cell::Cell::new(None) };
+}
+
+/// The test build: sets this thread's window (None: none), and gives
+/// back the one before.
+#[cfg(test)]
+pub fn set_high_window(window: Option<HighWindow>) -> Option<HighWindow> {
+    if let Some(w) = window {
+        assert!(w.from >= FIRST_DATA && w.to > u64::from(u32::MAX) && w.to >= w.from, "a window past u32, above the superblocks");
+    }
+    HIGH_WINDOW.replace(window)
+}
+
+/// Block `number` as the disk holds it (see above).
+#[inline]
+pub fn to_disk(number: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(w) = HIGH_WINDOW.get() {
+        if number >= w.from {
+            // (u64::MAX, the number of no block, stays past every volume.)
+            return number.saturating_add(w.to - w.from);
+        }
+    }
+    number
+}
+
+/// A number the disk holds as the volume's block number (see above). In
+/// the test build's window, a number in the gap below `to` is none the
+/// volume has: u64::MAX, past the end of every volume.
+#[inline]
+pub fn from_disk(number: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(w) = HIGH_WINDOW.get() {
+        if number >= w.to {
+            return number - (w.to - w.from);
+        }
+        if number >= w.from {
+            return u64::MAX;
+        }
+    }
+    number
 }
 
 pub fn get_u64(bytes: &[u8], at: usize) -> u64 {
@@ -841,8 +970,23 @@ pub const MORE_NAME8: usize = DIR8_ENTRY_SIZE - 4;
 pub const DIR8_NAME_SLOTS: usize = 1 + (LONG_NAME_MAX - NAME8).div_ceil(MORE_NAME8);
 /// 63 slots fit in one block.
 pub const DIR8_ENTRIES: usize = (BLOCK_SIZE - DIR8_HEADER) / DIR8_ENTRY_SIZE;
+/// A version-8 directory's first block whose attribute block is past
+/// u32 (version 26), "JAF9": a JAF8 block with 62 slots, and the
+/// attribute block named by a pointer in its last 12 bytes
+/// (`DIR9_ATTRIBUTES_AT`). Only a first block with such an attribute
+/// block is written so; the blocks after it, which carry none, stay
+/// JAF8, and a directory whose attribute block is below 2^32 keeps JAF8.
+pub const MAGIC_DIR9: u32 = 0x3946_414A;
+/// Its slots: 56 + 62 x 64 = 4024 bytes, before the pointer.
+pub const DIR9_ENTRIES: usize = DIR8_ENTRIES - 1;
 /// A version-8 inode's magic, "JAI8".
 pub const MAGIC_INODE8: u32 = 0x3849_414A;
+/// A version-8 inode whose attribute block is past u32 (version 26),
+/// "JAI9": JAI8's header with the attribute block named by a pointer at
+/// 72..84 (`INODE9_HEADER`), then the same 334 pointers, or at most
+/// INLINE_MAX9 bytes of an inline file or a symbolic link's target. Only
+/// an inode with such an attribute block is written so.
+pub const MAGIC_INODE9: u32 = 0x3949_414A;
 /// Its header: magic, type (u32 each), size, stamp, time, block count
 /// (u64 each, from 8), the metadata (at 40), the link count and the
 /// depth (u16 each, at 68), the attribute block and its check (u32
@@ -853,6 +997,16 @@ pub const INODE8_HEADER: usize = 40 + META_SIZE + 4 + 8;
 pub const INODE8_ATTRIBUTES_AT: usize = 72;
 /// 334 pointers fit after it.
 pub const INODE8_POINTERS: usize = (BLOCK_SIZE - INODE8_HEADER) / POINTER;
+/// JAI9's header (version 26): JAI8's, its attribute block a pointer.
+pub const INODE9_HEADER: usize = INODE8_ATTRIBUTES_AT + POINTER;
+/// Still 334 pointers after it: 4012 / 12.
+const _: () = assert!((BLOCK_SIZE - INODE9_HEADER) / POINTER == INODE8_POINTERS);
+/// What JAI9 keeps of an inline file or a symbolic link's target: 4012
+/// bytes, four fewer than JAI8. A symbolic link longer than this keeps
+/// JAI8, so its attribute block is given out below 2^32; an inline file
+/// longer than this whose attribute block is past u32 moves its bytes to
+/// a block.
+pub const INLINE_MAX9: usize = BLOCK_SIZE - INODE9_HEADER;
 /// The longest symbolic link: what fits after the header.
 pub const SYMLINK_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
 /// The most bytes a file keeps in its inode (version 19, inline-1): the
@@ -861,7 +1015,7 @@ pub const SYMLINK_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
 pub const INLINE_MAX: usize = BLOCK_SIZE - INODE8_HEADER;
 /// The depth an inline file's inode says (its high byte): no pointers,
 /// no blocks - its bytes after the header. No other inode has a depth
-/// past 2.
+/// past 4 (past 2 below version 26).
 pub const INLINE_DEPTH: u16 = 0xFF00;
 /// A version-8 index block: nothing but pointers, 341 of them. Its
 /// parent's pointer checks it.
@@ -871,10 +1025,24 @@ pub const INDEX8_POINTERS: usize = BLOCK_SIZE / POINTER;
 /// is smaller (MAX_BLOCKS8), and is the limit first. In u64 (K175): the
 /// product does not fit a 32-bit usize.
 pub const MAX_FILE_SIZE8: u64 = INODE8_POINTERS as u64 * INDEX8_POINTERS as u64 * INDEX8_POINTERS as u64 * BLOCK_SIZE as u64;
+/// The biggest version-26 file: four levels of index blocks - 334 x 341^4
+/// blocks, about 16.4 PiB. A size past it is TooBig, though the field
+/// could say more.
+pub const MAX_FILE_SIZE26: u64 = INODE8_POINTERS as u64 * (INDEX8_POINTERS as u64).pow(4) * BLOCK_SIZE as u64;
+
+/// The most levels of index a version-8 inode of a volume of `version`
+/// has: 2, and from version 26 4. More is damage.
+pub const fn max_depth(version: u32) -> u16 {
+    if version >= VERSION_BIG { 4 } else { 2 }
+}
 /// A version-8 hashed directory's index, "JAH8": magic, bucket count,
 /// a spare word, the directory's metadata and time (as a first block's,
 /// at the same place), then each bucket's first block as a pointer.
 pub const HASH_MAGIC8: u32 = 0x3848_414A;
+/// A JAH8 index whose directory's attribute block is past u32 (version
+/// 26), "JAH9": the attribute block named by a pointer in its last 12
+/// bytes (`DIR9_ATTRIBUTES_AT`; its 256 buckets end at 3128).
+pub const HASH_MAGIC9: u32 = 0x3948_414A;
 pub const HASH8_HEADER: usize = DIR8_HEADER;
 pub const HASH8_BUCKETS_MAX: usize = 256;
 const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= BLOCK_SIZE);
@@ -890,6 +1058,11 @@ pub const DIR8_MODIFIED_AT: usize = DIR8_META_AT + META_SIZE;
 pub const DIR8_ATTRIBUTES_AT: usize = BLOCK_SIZE - 8;
 const _: () = assert!(DIR8_HEADER + DIR8_ENTRIES * DIR8_ENTRY_SIZE <= DIR8_ATTRIBUTES_AT);
 const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= DIR8_ATTRIBUTES_AT);
+/// Where a JAF9 block or a JAH9 index (version 26) names the directory's
+/// attribute block: a pointer, the block's last 12 bytes.
+pub const DIR9_ATTRIBUTES_AT: usize = BLOCK_SIZE - POINTER;
+const _: () = assert!(DIR8_HEADER + DIR9_ENTRIES * DIR8_ENTRY_SIZE <= DIR9_ATTRIBUTES_AT);
+const _: () = assert!(HASH8_HEADER + POINTER * HASH8_BUCKETS_MAX <= DIR9_ATTRIBUTES_AT);
 
 /// What a version-8 directory keeps of itself in its first block: its
 /// metadata, the time its contents last changed, and (version 23) its
@@ -904,7 +1077,7 @@ pub struct DirMeta {
     pub modified: u64,
     /// Version 23: the directory's attribute block and its check; (0, 0)
     /// when it has none.
-    pub attributes: (u32, u32),
+    pub attributes: (u64, u32),
 }
 
 impl DirMeta {
@@ -916,23 +1089,69 @@ impl DirMeta {
 
 /// A directory's metadata, as the header of its first block keeps it
 /// (version 8), and its attribute block (version 23; zeros before): None
-/// from an older block.
-pub fn dir_meta(block: &Block) -> Option<DirMeta> {
+/// from an older block, and from a JAF9 or JAH9 one on a volume below
+/// version 26.
+pub fn dir_meta(block: &Block, version: u32) -> Option<DirMeta> {
+    let attributes = match get_u32(block, 0) {
+        MAGIC_DIR8 | HASH_MAGIC8 => (from_disk(u64::from(get_u32(block, DIR8_ATTRIBUTES_AT))), get_u32(block, DIR8_ATTRIBUTES_AT + 4)),
+        // (A number the volume cannot have: past its end, which the
+        // reader of the attributes finds.)
+        MAGIC_DIR9 | HASH_MAGIC9 if version >= VERSION_BIG => get_pointer(block, DIR9_ATTRIBUTES_AT, version).unwrap_or((u64::MAX, 0)),
+        _ => return None,
+    };
+    Some(DirMeta { meta: Meta::parse(block, DIR8_META_AT), modified: get_u64(block, DIR8_MODIFIED_AT), attributes })
+}
+
+/// Whether a directory block's magic is a first block's or a bucket's of
+/// version 8: JAF8, or JAF9 on a volume of version 26.
+pub fn is_dir8(magic: u32, version: u32) -> bool {
+    magic == MAGIC_DIR8 || (magic == MAGIC_DIR9 && version >= VERSION_BIG)
+}
+
+/// Whether a block's magic is a version-8 hashed index: JAH8, or JAH9 on
+/// a volume of version 26.
+pub fn is_hash8(magic: u32, version: u32) -> bool {
+    magic == HASH_MAGIC8 || (magic == HASH_MAGIC9 && version >= VERSION_BIG)
+}
+
+/// Whether `dir`'s metadata can go into the version-8 first block
+/// `block` as it is (`put_dir_meta`): always for an index, and for a
+/// directory block unless its attribute block is past u32 (JAF9) and
+/// its slots are more than JAF9's 62 - then the directory is written
+/// again, its last entry moved to a next block.
+pub fn dir_meta_fits(block: &Block, dir: &DirMeta) -> bool {
     let magic = get_u32(block, 0);
-    (magic == MAGIC_DIR8 || magic == HASH_MAGIC8).then(|| DirMeta {
-        meta: Meta::parse(block, DIR8_META_AT),
-        modified: get_u64(block, DIR8_MODIFIED_AT),
-        attributes: (get_u32(block, DIR8_ATTRIBUTES_AT), get_u32(block, DIR8_ATTRIBUTES_AT + 4)),
-    })
+    let directory = magic == MAGIC_DIR8 || magic == MAGIC_DIR9;
+    !directory || !wide(dir.attributes.0) || get_u32(block, 4) as usize <= DIR9_ENTRIES
 }
 
 /// Writes a directory's metadata into a version-8 first block, its
-/// attribute block with it.
+/// attribute block with it: into a JAF8 or JAH8 block as a u32 if it is
+/// below 2^32, else (version 26) by a pointer, and the block made JAF9 or
+/// JAH9 - and back, as its attribute block moves. The block must hold it
+/// (`dir_meta_fits`).
 pub fn put_dir_meta(block: &mut Block, dir: &DirMeta) {
+    let magic = get_u32(block, 0);
+    let index = magic == HASH_MAGIC8 || magic == HASH_MAGIC9;
+    assert!(index || magic == MAGIC_DIR8 || magic == MAGIC_DIR9, "a directory's metadata put into a block that is no first block");
+    assert!(dir_meta_fits(block, dir), "a JAF9 block of more than DIR9_ENTRIES slots");
     dir.meta.write(block, DIR8_META_AT);
     put_u64(block, DIR8_MODIFIED_AT, dir.modified);
-    put_u32(block, DIR8_ATTRIBUTES_AT, dir.attributes.0);
-    put_u32(block, DIR8_ATTRIBUTES_AT + 4, dir.attributes.1);
+    // The last 12 bytes are JAF9's and JAH9's attribute field; JAF8's and
+    // JAH8's are the last 8 - before them, in a JAF8 block of 63 slots,
+    // the last slot's type. What neither layout's slots use is cleared,
+    // so a block written again in the other keeps no word of the first.
+    let free_from = if index || get_u32(block, 4) as usize <= DIR9_ENTRIES { DIR9_ATTRIBUTES_AT } else { DIR8_ATTRIBUTES_AT };
+    block[free_from..].fill(0);
+    let (number, check) = dir.attributes;
+    if wide(number) {
+        put_u32(block, 0, if index { HASH_MAGIC9 } else { MAGIC_DIR9 });
+        put_pointer(block, DIR9_ATTRIBUTES_AT, number, check);
+    } else {
+        put_u32(block, 0, if index { HASH_MAGIC8 } else { MAGIC_DIR8 });
+        put_u32(block, DIR8_ATTRIBUTES_AT, fit32(to_disk(number)));
+        put_u32(block, DIR8_ATTRIBUTES_AT + 4, check);
+    }
 }
 
 /// The free map's index on a version-8 volume, "JAM8": magic, chunk
@@ -945,7 +1164,7 @@ pub const INLINE8_BITS: usize = (BLOCK_SIZE - MAP8_HEADER) * 8;
 /// The most blocks a version-8 volume has: what its free map holds,
 /// with the index's own bits - about 32 GiB. (Past that a map needs a
 /// second level of index: version 17's, `MAP_MAGIC9`.)
-pub const MAX_BLOCKS8: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP_BITS) as u32;
+pub const MAX_BLOCKS8: u64 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP_BITS) as u64;
 
 /// The free map's index with a second level (version 17), "JAM9": as
 /// "JAM8", but each of its pointers names a group block - nothing but
@@ -962,7 +1181,7 @@ pub const MAP_MAGIC9: u32 = 0x394D_414A;
 pub const MAP9_GROUP: usize = INDEX8_POINTERS;
 /// The most blocks a version-17 volume has: what a map of two levels
 /// holds - about 10.6 TiB, under what a u32 block number reaches.
-pub const MAX_BLOCKS17: u32 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP9_GROUP * MAP_BITS) as u32;
+pub const MAX_BLOCKS17: u64 = (INLINE8_BITS + MAP8_CHUNKS_MAX * MAP9_GROUP * MAP_BITS) as u64;
 
 /// How many group blocks a version-8 map of `chunks` chunks has: none
 /// for one of MAP8_CHUNKS_MAX or fewer (its index names them), else one
@@ -971,9 +1190,21 @@ pub const fn map9_groups(chunks: usize) -> usize {
     if chunks <= MAP8_CHUNKS_MAX { 0 } else { chunks.div_ceil(MAP9_GROUP) }
 }
 
-/// The most blocks a volume of `version` may have.
-pub const fn max_blocks(version: u32) -> u32 {
-    if version >= VERSION_LIMITS {
+/// The most blocks a version-26 volume has (`MAX_BLOCKS26`): 2^51, 8
+/// EiB. The byte just past its end is at 2^63, so every offset in it is
+/// one an `i64` file offset reaches (`pread`, `lseek`). A slot of version
+/// 26 may say up to this many (`Superblock::is_valid`).
+pub const MAX_BLOCKS26: u64 = 1 << 51;
+
+/// The most blocks this code makes, grows or mounts a volume of
+/// `version` to: what its free map reaches - version 26's, JAMA
+/// (`jama`), MAX_BLOCKS26. A slot that says more is not mounted
+/// (`Volume::mount`), nor checked: no map, Bitmap or walk is sized by
+/// a number the disk says past it.
+pub const fn max_blocks(version: u32) -> u64 {
+    if version >= VERSION_BIG {
+        MAX_BLOCKS26
+    } else if version >= VERSION_LIMITS {
         MAX_BLOCKS17
     } else if version >= VERSION_CHECKSUMS {
         MAX_BLOCKS8
@@ -984,15 +1215,22 @@ pub const fn max_blocks(version: u32) -> u32 {
 
 /// How many chunks after the index a version-8 map of `total_blocks`
 /// has.
-pub const fn map8_chunks(total_blocks: u32) -> usize {
-    let total = total_blocks as usize;
-    if total <= INLINE8_BITS { 0 } else { (total - INLINE8_BITS).div_ceil(MAP_BITS) }
+pub const fn map8_chunks(total_blocks: u64) -> usize {
+    let total = total_blocks;
+    if total <= INLINE8_BITS as u64 { 0 } else { chunk_count((total - INLINE8_BITS as u64).div_ceil(MAP_BITS as u64)) }
+}
+
+/// A count of map chunks as a `usize`: one past what `usize` holds is
+/// `usize::MAX`, more than any map may have, never a wrapped count.
+const fn chunk_count(chunks: u64) -> usize {
+    if chunks > usize::MAX as u64 { usize::MAX } else { chunks as usize }
 }
 
 /// The first block chunk `chunk` of a version-8 map covers, and how
 /// many (chunk 0: the index's own bits).
-pub fn map8_range(chunk: usize) -> (usize, usize) {
-    if chunk == 0 { (0, INLINE8_BITS) } else { (INLINE8_BITS + (chunk - 1) * MAP_BITS, MAP_BITS) }
+pub fn map8_range(chunk: u64) -> (u64, u64) {
+    let (inline, bits) = (INLINE8_BITS as u64, MAP_BITS as u64);
+    if chunk == 0 { (0, inline) } else { ((chunk - 1).saturating_mul(bits).saturating_add(inline), bits) }
 }
 
 pub const DIR_HEADER: usize = 16;
@@ -1076,12 +1314,16 @@ pub struct Superblock {
     pub magic: u32,
     pub version: u32,
     pub block_size: u32,
-    pub total_blocks: u32,
-    pub generation: u32,
-    pub root_dir: u32,
-    /// Unused, but covered by the checksum - so it is kept exactly as
-    /// read, or a volume with anything here would fail to verify.
-    pub reserved: [u32; 2],
+    pub total_blocks: u64,
+    pub generation: u64,
+    pub root_dir: u64,
+    /// The two words after the root (bytes 24 and 28), covered by the
+    /// checksum - so each is kept exactly as read, or a volume with
+    /// anything here would fail to verify. The first is the free map's
+    /// index from version 7 (`free_map`), the second the features word
+    /// from version 17 (`features`); unused before.
+    pub map_word: u64,
+    pub features_word: u32,
     pub checksum: u32,
     /// Version 8: the CRC32 of the root's first block and of the free
     /// map's index (their pointers' checks), after the old 36 bytes with
@@ -1095,7 +1337,7 @@ pub struct Superblock {
     /// Version 22 (j115-3): the commit's record (`CommitRecord`), as a
     /// pointer, if its features say it has one (`FEATURE_RECORD`); 0, 0
     /// if not.
-    pub record: (u32, u32),
+    pub record: (u64, u32),
 }
 
 /// A version-8 superblock's bytes: the old 36, then the root and the
@@ -1116,6 +1358,25 @@ pub const SUPER20_SIZE: usize = VOLUME_ID_AT + VOLUME_ID_SIZE + 4;
 /// writes whole or not at all. A plain volume leaves 92..488 zero.
 pub const RECORD_AT: usize = 488;
 pub const SUPER22_SIZE: usize = RECORD_AT + POINTER + 4;
+/// Where a version-26 superblock keeps its generation's high 32 bits
+/// (the low ones are the u32 at 16): after version 22's record, at 504;
+/// then at 508 a CRC32 of the two words (`generation_crc`), as
+/// `record_crc` checks the record's pointer - all inside the first
+/// sector, which a disk writes whole or not at all. An encrypted
+/// volume's crypto header (92..488) never shares a byte with them, and
+/// no such volume is of version 26.
+pub const GENERATION_HIGH_AT: usize = SUPER22_SIZE;
+pub const SUPER26_SIZE: usize = GENERATION_HIGH_AT + 4 + 4;
+const _: () = assert!(SUPER26_SIZE <= 512);
+
+/// The CRC32 a version-26 slot keeps after its generation's high word:
+/// of the generation's low word (bytes 16..20) and its high one.
+pub(crate) fn generation_crc(block: &[u8]) -> u32 {
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&block[16..20]);
+    bytes[4..].copy_from_slice(&block[GENERATION_HIGH_AT..GENERATION_HIGH_AT + 4]);
+    block_check(&bytes)
+}
 
 /// The CRC32 a version-22 slot keeps after its record's pointer: of the
 /// slot's generation (bytes 16..20) and the pointer.
@@ -1135,13 +1396,19 @@ fn record_crc(block: &[u8]) -> u32 {
 /// commit since has overwritten.
 ///
 /// ```text
-///  [ magic ][ generation ][ count ][ (block, check) x count ... ][ CRC32 of all before, at 4092 ]
+///  TFCR: [ magic ][ generation u32 ][ count ][ (block u32, check) x count ... ][ CRC32 of all before, at 4092 ]
+///  TFC2: [ magic ][ generation u64 ][ count ][ (block u64, check) x count ... ][ CRC32 of all before, at 4092 ]
 /// ```
+///
+/// A record whose blocks are all below 2^32 is a TFCR, as before version
+/// 26; one that lists a block past u32 (version 26) a TFC2, which holds
+/// RECORD_MAX2 of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRecord {
-    /// The superblock's generation it was written for.
-    pub generation: u32,
-    pub blocks: Vec<(u32, u32)>,
+    /// The superblock's generation it was written for: a TFCR keeps its
+    /// low 32 bits only (`is_for`).
+    pub generation: u64,
+    pub blocks: Vec<(u64, u32)>,
 }
 
 /// "TFCR".
@@ -1149,40 +1416,100 @@ pub const RECORD_MAGIC: u32 = 0x5243_4654;
 /// The most blocks one record lists: a commit that wrote more puts its
 /// superblock after a flush, as before version 22, with an empty record.
 pub const RECORD_MAX: usize = (BLOCK_SIZE - 16) / 8;
+/// "TFC2" (version 26): a record of 64-bit block numbers.
+pub const RECORD_MAGIC2: u32 = 0x3243_4654;
+/// Where a TFC2's entries start: after its magic, generation (u64) and
+/// count.
+const RECORD2_HEADER: usize = 16;
+/// The most blocks a TFC2 lists: 12 bytes each, before its CRC32.
+pub const RECORD_MAX2: usize = (BLOCK_SIZE - 4 - RECORD2_HEADER) / 12;
+const _: () = assert!(RECORD_MAX2 == 339);
 
 impl CommitRecord {
+    /// Whether `blocks` fit one record: TFCR's RECORD_MAX of them, or
+    /// TFC2's RECORD_MAX2 if one is past u32.
+    pub fn fits(blocks: &[(u64, u32)]) -> bool {
+        blocks.len() <= if blocks.iter().any(|&(number, _)| wide(number)) { RECORD_MAX2 } else { RECORD_MAX }
+    }
+
+    /// Whether the record was written for the superblock of `generation`:
+    /// a TFC2 says it whole; a TFCR its low 32 bits, compared with that
+    /// generation's (version 26: a record is believed only through the
+    /// pointer whose CRC32 names it, so this is a cross-check, not what
+    /// binds the two).
+    pub fn is_for(&self, generation: u64) -> bool {
+        self.generation == generation || (self.generation <= u64::from(u32::MAX) && self.generation == generation & u64::from(u32::MAX) && !self.is_wide())
+    }
+
+    /// Whether it is written as a TFC2: it lists a block past u32.
+    fn is_wide(&self) -> bool {
+        self.blocks.iter().any(|&(number, _)| wide(number))
+    }
+
+    /// The record as a block: a TFC2 if it lists a block past u32, else a
+    /// TFCR. A TFCR keeps the generation's low 32 bits (version 26's
+    /// generation may be past u32; below 26 none is).
     pub fn to_block(&self) -> Block {
-        assert!(self.blocks.len() <= RECORD_MAX, "a record of more than RECORD_MAX blocks");
+        assert!(Self::fits(&self.blocks), "a record of more blocks than its layout holds");
         let mut block = empty_block();
-        put_u32(&mut block, 0, RECORD_MAGIC);
-        put_u32(&mut block, 4, self.generation);
-        put_u32(&mut block, 8, self.blocks.len() as u32);
-        for (n, &(number, check)) in self.blocks.iter().enumerate() {
-            put_u32(&mut block, 12 + 8 * n, number);
-            put_u32(&mut block, 16 + 8 * n, check);
+        if self.is_wide() {
+            put_u32(&mut block, 0, RECORD_MAGIC2);
+            put_u64(&mut block, 4, self.generation);
+            put_u32(&mut block, 12, self.blocks.len() as u32);
+            for (n, &(number, check)) in self.blocks.iter().enumerate() {
+                put_pointer(&mut block, RECORD2_HEADER + 12 * n, number, check);
+            }
+        } else {
+            put_u32(&mut block, 0, RECORD_MAGIC);
+            put_u32(&mut block, 4, self.generation as u32);
+            put_u32(&mut block, 8, self.blocks.len() as u32);
+            for (n, &(number, check)) in self.blocks.iter().enumerate() {
+                put_u32(&mut block, 12 + 8 * n, fit32(to_disk(number)));
+                put_u32(&mut block, 16 + 8 * n, check);
+            }
         }
         let check = block_check(&block[..BLOCK_SIZE - 4]);
         put_u32(&mut block, BLOCK_SIZE - 4, check);
         block
     }
 
-    /// The record a block holds, if it is a whole one.
-    pub fn parse(block: &Block) -> Option<CommitRecord> {
-        if get_u32(block, 0) != RECORD_MAGIC || get_u32(block, BLOCK_SIZE - 4) != block_check(&block[..BLOCK_SIZE - 4]) {
+    /// The record a block of a volume of `version` holds, if it is a
+    /// whole one: a TFCR, or from version 26 a TFC2. A TFCR's generation
+    /// is its u32 (see `is_for`).
+    pub fn parse(block: &Block, version: u32) -> Option<CommitRecord> {
+        if get_u32(block, BLOCK_SIZE - 4) != block_check(&block[..BLOCK_SIZE - 4]) {
             return None;
         }
-        let count = get_u32(block, 8) as usize;
-        if count > RECORD_MAX {
-            return None;
+        match get_u32(block, 0) {
+            RECORD_MAGIC => {
+                let count = get_u32(block, 8) as usize;
+                if count > RECORD_MAX {
+                    return None;
+                }
+                let blocks = (0..count).map(|n| (from_disk(u64::from(get_u32(block, 12 + 8 * n))), get_u32(block, 16 + 8 * n))).collect();
+                Some(CommitRecord { generation: u64::from(get_u32(block, 4)), blocks })
+            }
+            RECORD_MAGIC2 if version >= VERSION_BIG => {
+                let count = get_u32(block, 12) as usize;
+                if count > RECORD_MAX2 {
+                    return None;
+                }
+                let blocks: Vec<(u64, u32)> = (0..count).map(|n| get_pointer(block, RECORD2_HEADER + 12 * n, version)).collect::<Option<_>>()?;
+                // One form: a TFC2 lists a block past u32 (else it is
+                // written as a TFCR), so `is_for` knows it by its blocks.
+                if !blocks.iter().any(|&(number, _)| wide(number)) {
+                    return None;
+                }
+                Some(CommitRecord { generation: get_u64(block, 4), blocks })
+            }
+            _ => None,
         }
-        let blocks = (0..count).map(|n| (get_u32(block, 12 + 8 * n), get_u32(block, 16 + 8 * n))).collect();
-        Some(CommitRecord { generation: get_u32(block, 4), blocks })
     }
 }
 
 impl Superblock {
     /// A new superblock, already sealed with its checksum.
-    pub fn new(total_blocks: u32, generation: u32, root_dir: u32) -> Superblock {
+    pub fn new(total_blocks: u64, generation: u64, root_dir: u64) -> Superblock {
         Superblock {
             magic: MAGIC,
             version: VERSION,
@@ -1190,7 +1517,8 @@ impl Superblock {
             total_blocks, // shorthand for `total_blocks: total_blocks`
             generation,
             root_dir,
-            reserved: [0, 0],
+            map_word: 0,
+            features_word: 0,
             root_check: 0,
             map_check: 0,
             checksum: 0,
@@ -1213,6 +1541,12 @@ impl Superblock {
     /// Panics if `bytes` is shorter than `SUPER_SIZE`. Callers always
     /// pass a whole block, so a short slice is a bug in the caller, and
     /// a panic is the right response to a bug.
+    ///
+    /// From version 26 the block count, the root and the free map are
+    /// the u64s of version 8's extension, and the generation's high word
+    /// is at GENERATION_HIGH_AT; the u32 words keep only their low
+    /// halves. Below 26 the u32 words are the numbers, and whatever is at
+    /// 504 is no part of the slot.
     pub fn parse(bytes: &[u8]) -> Superblock {
         let version = get_u32(bytes, 4);
         let (root_check, map_check) = if version >= VERSION_CHECKSUMS && bytes.len() >= SUPER8_SIZE {
@@ -1220,14 +1554,26 @@ impl Superblock {
         } else {
             (0, 0)
         };
+        let big = version >= VERSION_BIG && bytes.len() >= SUPER26_SIZE;
+        let (total_blocks, generation, root_dir, map_word) = if big {
+            (
+                get_u64(bytes, SUPER_SIZE + 2 * POINTER),
+                u64::from(get_u32(bytes, 16)) | u64::from(get_u32(bytes, GENERATION_HIGH_AT)) << 32,
+                from_disk(get_u64(bytes, SUPER_SIZE)),
+                from_disk(get_u64(bytes, SUPER_SIZE + POINTER)),
+            )
+        } else {
+            (u64::from(get_u32(bytes, 12)), u64::from(get_u32(bytes, 16)), from_disk(u64::from(get_u32(bytes, 20))), from_disk(u64::from(get_u32(bytes, 24))))
+        };
         Superblock {
             magic: get_u32(bytes, 0),
             version,
             block_size: get_u32(bytes, 8),
-            total_blocks: get_u32(bytes, 12),
-            generation: get_u32(bytes, 16),
-            root_dir: get_u32(bytes, 20),
-            reserved: [get_u32(bytes, 24), get_u32(bytes, 28)],
+            total_blocks,
+            generation,
+            root_dir,
+            map_word,
+            features_word: get_u32(bytes, 28),
             checksum: get_u32(bytes, CHECKSUM_AT),
             root_check,
             map_check,
@@ -1236,14 +1582,14 @@ impl Superblock {
                 _ => [0; VOLUME_ID_SIZE],
             },
             record: match bytes.len() >= SUPER22_SIZE && version >= VERSION_RECORD && get_u32(bytes, 28) & FEATURE_RECORD != 0 {
-                true => get_pointer(bytes, RECORD_AT).unwrap_or((0, 0)),
+                true => get_pointer(bytes, RECORD_AT, version).unwrap_or((0, 0)),
                 false => (0, 0),
             },
         }
     }
 
     /// The commit's record (version 22), if it has one: its pointer.
-    pub fn record(&self) -> Option<(u32, u32)> {
+    pub fn record(&self) -> Option<(u64, u32)> {
         (self.features() & FEATURE_RECORD != 0).then_some(self.record)
     }
 
@@ -1252,34 +1598,41 @@ impl Superblock {
         (self.features() & FEATURE_VOLUME_ID != 0).then_some(self.volume_id)
     }
 
-    /// Version 8's 36 bytes more (see SUPER8_SIZE).
+    /// Version 8's 36 bytes more (see SUPER8_SIZE): the numbers whole,
+    /// as u64s - from version 26 the only place they are whole.
     fn extension(&self) -> [u8; SUPER8_SIZE] {
         let mut bytes = [0u8; SUPER8_SIZE];
         bytes[..SUPER_SIZE].copy_from_slice(&self.to_bytes());
         put_pointer(&mut bytes, SUPER_SIZE, self.root_dir, self.root_check);
         put_pointer(&mut bytes, SUPER_SIZE + POINTER, self.free_map(), self.map_check);
-        put_u64(&mut bytes, SUPER_SIZE + 2 * POINTER, u64::from(self.total_blocks));
+        put_u64(&mut bytes, SUPER_SIZE + 2 * POINTER, self.total_blocks);
         let check = block_check(&bytes[..SUPER8_SIZE - 4]);
         put_u32(&mut bytes, SUPER8_SIZE - 4, check);
         bytes
     }
 
     /// Whether a version-8 block's extension agrees with the old 36
-    /// bytes and with its own CRC32.
-    fn extension_holds(block: &[u8]) -> bool {
+    /// bytes and with its own CRC32: each u64 equal to its u32 word, or
+    /// from version 26 (`big`) its low half equal to it - the old
+    /// checksum still covers something of each number.
+    fn extension_holds(block: &[u8], big: bool) -> bool {
+        let agrees = |wide: u64, word: u32| if big { wide as u32 == word } else { wide == u64::from(word) };
         block.len() >= SUPER8_SIZE
             && get_u32(block, SUPER8_SIZE - 4) == block_check(&block[..SUPER8_SIZE - 4])
-            && get_u64(block, SUPER_SIZE) == u64::from(get_u32(block, 20))
-            && get_u64(block, SUPER_SIZE + POINTER) == u64::from(get_u32(block, 24))
-            && get_u64(block, SUPER_SIZE + 2 * POINTER) == u64::from(get_u32(block, 12))
+            && agrees(get_u64(block, SUPER_SIZE), get_u32(block, 20))
+            && agrees(get_u64(block, SUPER_SIZE + POINTER), get_u32(block, 24))
+            && agrees(get_u64(block, SUPER_SIZE + 2 * POINTER), get_u32(block, 12))
     }
 
     /// The checks a slot's block passes before it is trusted: the old
-    /// ones (`is_valid`), and version 8's extension.
+    /// ones (`is_valid`), version 8's extension, and version 26's
+    /// generation word with its CRC32.
     pub fn block_is_valid(block: &[u8]) -> bool {
         let sb = Superblock::parse(block);
+        let big = sb.version >= VERSION_BIG;
         sb.is_valid()
-            && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block))
+            && (sb.version < VERSION_CHECKSUMS || Self::extension_holds(block, big))
+            && (!big || (block.len() >= SUPER26_SIZE && get_u32(block, GENERATION_HIGH_AT + 4) == generation_crc(block)))
             && (sb.volume_id().is_none()
                 || (block.len() >= SUPER20_SIZE && get_u32(block, VOLUME_ID_AT + VOLUME_ID_SIZE) == block_check(&block[..VOLUME_ID_AT + VOLUME_ID_SIZE])))
             // The record's pointer, checked on its own, and never block
@@ -1288,21 +1641,26 @@ impl Superblock {
             && (sb.record().is_none()
                 || (block.len() >= SUPER22_SIZE
                     && get_u64(block, RECORD_AT) != 0
-                    && get_pointer(block, RECORD_AT).is_some()
+                    && get_pointer(block, RECORD_AT, sb.version).is_some()
                     && get_u32(block, RECORD_AT + POINTER) == record_crc(block)))
     }
 
-    /// Encodes the superblock exactly as it goes on disk.
+    /// Encodes the superblock's old 36 bytes exactly as they go on disk.
+    /// From version 26 the u32 words hold the low halves of the numbers
+    /// (the extension and GENERATION_HIGH_AT hold them whole); below,
+    /// the numbers themselves, which fit.
     pub fn to_bytes(&self) -> [u8; SUPER_SIZE] {
         let mut bytes = [0u8; SUPER_SIZE];
+        // (Cut to their low halves on purpose, at version 26 only.)
+        let word = |number: u64| if self.version >= VERSION_BIG { number as u32 } else { fit32(number) };
         put_u32(&mut bytes, 0, self.magic);
         put_u32(&mut bytes, 4, self.version);
         put_u32(&mut bytes, 8, self.block_size);
-        put_u32(&mut bytes, 12, self.total_blocks);
-        put_u32(&mut bytes, 16, self.generation);
-        put_u32(&mut bytes, 20, self.root_dir);
-        put_u32(&mut bytes, 24, self.reserved[0]);
-        put_u32(&mut bytes, 28, self.reserved[1]);
+        put_u32(&mut bytes, 12, word(self.total_blocks));
+        put_u32(&mut bytes, 16, word(self.generation));
+        put_u32(&mut bytes, 20, word(to_disk(self.root_dir)));
+        put_u32(&mut bytes, 24, word(to_disk(self.map_word)));
+        put_u32(&mut bytes, 28, self.features_word);
         put_u32(&mut bytes, CHECKSUM_AT, self.checksum);
         bytes
     }
@@ -1325,6 +1683,14 @@ impl Superblock {
                 put_pointer(&mut block, RECORD_AT, number, check);
                 let crc = record_crc(&block);
                 put_u32(&mut block, RECORD_AT + POINTER, crc);
+            }
+            // The generation's high word (version 26), checked with its
+            // low one: a slot whose generation is not what was written is
+            // not trusted.
+            if self.version >= VERSION_BIG {
+                put_u32(&mut block, GENERATION_HIGH_AT, (self.generation >> 32) as u32);
+                let crc = generation_crc(&block);
+                put_u32(&mut block, GENERATION_HIGH_AT + 4, crc);
             }
         } else {
             block[..SUPER_SIZE].copy_from_slice(&self.to_bytes());
@@ -1354,9 +1720,9 @@ impl Superblock {
     }
 
     /// Where the free map's index is (version 7), or 0: none.
-    pub fn free_map(&self) -> u32 {
+    pub fn free_map(&self) -> u64 {
         if self.version >= VERSION_FREE_MAP {
-            self.reserved[0]
+            self.map_word
         } else {
             0
         }
@@ -1365,7 +1731,7 @@ impl Superblock {
     /// The features word (version 17): the second reserved word, which
     /// older versions do not read. 0 below 17.
     pub fn features(&self) -> u32 {
-        if self.version >= VERSION_LIMITS { self.reserved[1] } else { 0 }
+        if self.version >= VERSION_LIMITS { self.features_word } else { 0 }
     }
 
     /// Whether every metadata block has its copy: on every volume of
@@ -1374,14 +1740,21 @@ impl Superblock {
         self.version == VERSION_COPIES || self.features() & FEATURE_COPIES != 0
     }
 
-    /// The same checks `TfsMount` applies before trusting a slot.
+    /// The same checks `TfsMount` applies before trusting a slot. From
+    /// version 26 the block count (the extension's) may be up to
+    /// MAX_BLOCKS26: the slot is the volume's, whatever this code then
+    /// mounts (`max_blocks`), so that the newest one is always the one
+    /// chosen. Version 26 is never encrypted: the MAC covers bytes 0..456
+    /// only, so the generation's high word would not be authenticated.
     pub fn is_valid(&self) -> bool {
+        let most = if self.version >= VERSION_BIG { MAX_BLOCKS26 } else { max_blocks(self.version) };
         self.magic == MAGIC
             && (VERSION..=VERSION_NEWEST).contains(&self.version)
             && self.block_size == BLOCK_SIZE as u32
             && self.total_blocks != 0
-            && self.total_blocks <= max_blocks(self.version)
+            && self.total_blocks <= most
             && self.features() & !features_of(self.version) == 0
+            && (self.version < VERSION_BIG || self.features() & FEATURE_ENCRYPTED == 0)
             // Every seal is bound to the volume id (K184).
             && (self.features() & FEATURE_ENCRYPTED == 0 || self.features() & FEATURE_VOLUME_ID != 0)
             // User slots (K109) open an encrypted volume's key: on a
@@ -1425,8 +1798,8 @@ pub const INLINE_BITS: usize = (BLOCK_SIZE - MAP_HEADER) * 8;
 pub const MAP_BITS: usize = BLOCK_SIZE * 8;
 
 /// How many chunks after the index a volume of `total_blocks` has.
-pub const fn map_chunks(total_blocks: u32) -> usize {
-    (total_blocks as usize).saturating_sub(INLINE_BITS).div_ceil(MAP_BITS)
+pub const fn map_chunks(total_blocks: u64) -> usize {
+    chunk_count(total_blocks.saturating_sub(INLINE_BITS as u64).div_ceil(MAP_BITS as u64))
 }
 
 // The largest volume's map fits the index's chunk numbers.
@@ -1434,10 +1807,11 @@ const _: () = assert!(map_chunks(MAX_BLOCKS) <= MAP_CHUNKS_MAX);
 
 /// The first block chunk `chunk` covers (0 is the index's own bits),
 /// and how many it covers.
-pub fn map_range(chunk: usize) -> (usize, usize) {
+pub fn map_range(chunk: u64) -> (u64, u64) {
+    let (inline, bits) = (INLINE_BITS as u64, MAP_BITS as u64);
     match chunk {
-        0 => (0, INLINE_BITS),
-        _ => (INLINE_BITS + (chunk - 1) * MAP_BITS, MAP_BITS),
+        0 => (0, inline),
+        _ => ((chunk - 1).saturating_mul(bits).saturating_add(inline), bits),
     }
 }
 
@@ -1526,7 +1900,7 @@ pub struct DirEntry {
     /// that is not valid UTF-8.
     pub name: [u8; LONG_NAME_MAX],
     /// Block holding this file's inode. 0 marks an unused slot.
-    pub inode: u32,
+    pub inode: u64,
     /// The CRC32 of that block, from a version-8 slot; 0 from an older
     /// one (nothing to check against).
     pub check: u32,
@@ -1539,7 +1913,7 @@ impl DirEntry {
     /// A new entry. The caller has already checked that `name` fits
     /// (`Volume` does, in `check_name`), so a too-long name here is a
     /// bug and is cut rather than overrunning anything.
-    pub fn new(name: &str, inode: u32, size: u64, kind: u32) -> DirEntry {
+    pub fn new(name: &str, inode: u64, size: u64, kind: u32) -> DirEntry {
         let mut field = [0u8; LONG_NAME_MAX];
         let bytes = name.as_bytes();
         let len = bytes.len().min(LONG_NAME_MAX);
@@ -1561,20 +1935,21 @@ impl DirEntry {
     /// An unused slot's entry: all zeros.
     pub const UNUSED: DirEntry = DirEntry { name: [0; LONG_NAME_MAX], inode: 0, check: 0, size: 0, kind: 0 };
 
-    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE); the bytes of the
-    /// slots after it are added by `DirBlock`.
-    pub fn parse8(bytes: &[u8]) -> DirEntry {
+    /// A version-8 slot's entry (see DIR8_ENTRY_SIZE), of a volume of
+    /// `version`; the bytes of the slots after it are added by
+    /// `DirBlock`.
+    pub fn parse8(bytes: &[u8], version: u32) -> DirEntry {
         let mut entry = DirEntry::UNUSED;
-        entry.fill8(bytes);
+        entry.fill8(bytes, version);
         entry
     }
 
     /// The same, into an entry of `UNUSED`'s zeros where it is kept
     /// (j115-8: a block's entries, parsed aside, were copied in one by
     /// one, 280 bytes each).
-    fn fill8(&mut self, bytes: &[u8]) {
+    fn fill8(&mut self, bytes: &[u8], version: u32) {
         self.name[..NAME8].copy_from_slice(&bytes[..NAME8]);
-        (self.inode, self.check) = get_pointer(bytes, NAME8).unwrap_or((0, 0));
+        (self.inode, self.check) = get_pointer(bytes, NAME8, version).unwrap_or((0, 0));
         self.size = get_u64(bytes, NAME8 + POINTER);
         self.kind = get_u32(bytes, DIR8_ENTRY_SIZE - 4);
     }
@@ -1613,7 +1988,7 @@ impl DirEntry {
         name[..NAME_MAX].copy_from_slice(&bytes[..NAME_MAX]);
         DirEntry {
             name,
-            inode: get_u32(bytes, 28),
+            inode: u64::from(get_u32(bytes, 28)),
             check: 0,
             size: u64::from(get_u32(bytes, 32)),
             kind: get_u32(bytes, 36),
@@ -1623,7 +1998,7 @@ impl DirEntry {
     /// Writes the entry's slots: `bytes` is room for `slots()` of them.
     pub fn write_to(&self, bytes: &mut [u8]) {
         bytes[..NAME_MAX].copy_from_slice(&self.name[..NAME_MAX]);
-        put_u32(bytes, 28, self.inode);
+        put_u32(bytes, 28, fit32(self.inode));
         put_u32(bytes, 32, self.size as u32);
         put_u32(bytes, 36, self.kind);
         if self.slots() == 2 {
@@ -1667,7 +2042,7 @@ pub struct DirBlock {
     /// hiding it.
     pub count: u32,
     /// 0 = this is the last block of the directory.
-    pub next: u32,
+    pub next: u64,
     /// Version 8: the next block's CRC32, and - the first block's only -
     /// the directory's metadata and the time it last changed.
     pub next_check: u32,
@@ -1680,7 +2055,7 @@ pub struct DirBlock {
 }
 
 impl DirBlock {
-    pub fn new(entries: Vec<DirEntry>, next: u32) -> DirBlock {
+    pub fn new(entries: Vec<DirEntry>, next: u64) -> DirBlock {
         DirBlock {
             magic: MAGIC,
             count: entries.iter().map(DirEntry::slots).sum::<usize>() as u32,
@@ -1693,7 +2068,7 @@ impl DirBlock {
 
     /// A version-8 block: the next one's check too, and - for a first
     /// block - the directory's metadata.
-    pub fn new8(entries: Vec<DirEntry>, next: u32, next_check: u32, meta: Option<DirMeta>) -> DirBlock {
+    pub fn new8(entries: Vec<DirEntry>, next: u64, next_check: u32, meta: Option<DirMeta>) -> DirBlock {
         DirBlock {
             magic: MAGIC_DIR8,
             count: entries.iter().map(DirEntry::slots8).sum::<usize>() as u32,
@@ -1706,12 +2081,27 @@ impl DirBlock {
 
     /// How many slots a block of this layout has.
     pub fn capacity(magic: u32) -> usize {
-        if magic == MAGIC_DIR8 { DIR8_ENTRIES } else { DIR_ENTRIES }
+        match magic {
+            MAGIC_DIR8 => DIR8_ENTRIES,
+            MAGIC_DIR9 => DIR9_ENTRIES,
+            _ => DIR_ENTRIES,
+        }
     }
 
-    pub fn parse(block: &Block) -> DirBlock {
-        if get_u32(block, 0) == MAGIC_DIR8 {
-            return Self::parse8(block);
+    /// How many slots a version-8 block holds whose metadata is `meta`:
+    /// 62 for a first block whose attribute block is past u32 (JAF9),
+    /// else 63.
+    pub fn capacity8(meta: Option<&DirMeta>) -> usize {
+        if meta.is_some_and(|dir| wide(dir.attributes.0)) { DIR9_ENTRIES } else { DIR8_ENTRIES }
+    }
+
+    /// A directory block of a volume of `version`. A JAF9 first block
+    /// (version 26) reads as a version-8 one (`MAGIC_DIR8`), its
+    /// attribute block in its metadata; on a volume below 26 it is no
+    /// directory block (its magic kept, which no reader takes).
+    pub fn parse(block: &Block, version: u32) -> DirBlock {
+        if is_dir8(get_u32(block, 0), version) {
+            return Self::parse8(block, version);
         }
         let count = get_u32(block, 4);
         let usable = (count as usize).min(DIR_ENTRIES);
@@ -1740,23 +2130,23 @@ impl DirBlock {
         DirBlock {
             magic: get_u32(block, 0),
             count,
-            next: get_u32(block, 8),
+            next: u64::from(get_u32(block, 8)),
             next_check: 0,
             meta: None,
             entries,
         }
     }
 
-    fn parse8(block: &Block) -> DirBlock {
+    fn parse8(block: &Block, version: u32) -> DirBlock {
         let count = get_u32(block, 4);
-        let usable = (count as usize).min(DIR8_ENTRIES);
+        let usable = (count as usize).min(Self::capacity(get_u32(block, 0)));
         let slot = |i: usize| &block[DIR8_HEADER + i * DIR8_ENTRY_SIZE..DIR8_HEADER + (i + 1) * DIR8_ENTRY_SIZE];
         let is_more = |i: usize| i < usable && get_u32(slot(i), DIR8_ENTRY_SIZE - 4) == TYPE_MORE;
         let mut entries = Vec::with_capacity(usable);
         let mut i = 0;
         while i < usable {
             if is_more(i) {
-                entries.push(DirEntry::parse8(&[0u8; DIR8_ENTRY_SIZE]));
+                entries.push(DirEntry::UNUSED);
                 i += 1;
                 continue;
             }
@@ -1764,7 +2154,7 @@ impl DirBlock {
             // an entry is 280 bytes, and one parsed aside was copied in).
             entries.push(DirEntry::UNUSED);
             let entry = entries.last_mut().expect("the entry just pushed");
-            entry.fill8(slot(i));
+            entry.fill8(slot(i), version);
             // The slots after it that go on with its name: each 60 bytes
             // of it (a version-8 one 24, NUL padded), up to 255 bytes.
             let mut more = 0;
@@ -1779,8 +2169,8 @@ impl DirBlock {
         }
         // A pointer past what a volume reaches: no next block, and the
         // volume finds the chain cut short.
-        let (next, next_check) = get_pointer(block, 8).unwrap_or((u32::MAX, 0));
-        DirBlock { magic: MAGIC_DIR8, count, next, next_check, meta: dir_meta(block), entries }
+        let (next, next_check) = get_pointer(block, 8, version).unwrap_or((u64::from(u32::MAX), 0));
+        DirBlock { magic: MAGIC_DIR8, count, next, next_check, meta: dir_meta(block, version), entries }
     }
 
     /// Encodes the block. Panics if there are more entries than fit:
@@ -1796,7 +2186,7 @@ impl DirBlock {
         let mut block = empty_block();
         put_u32(&mut block, 0, self.magic);
         put_u32(&mut block, 4, self.count);
-        put_u32(&mut block, 8, self.next);
+        put_u32(&mut block, 8, fit32(self.next));
         let mut at = DIR_HEADER;
         for entry in &self.entries {
             let length = entry.slots() * DIR_ENTRY_SIZE;
@@ -1806,9 +2196,12 @@ impl DirBlock {
         block
     }
 
+    /// A JAF8 block, or a JAF9 one (version 26) for a first block whose
+    /// attribute block is past u32: then 62 slots at most
+    /// (`capacity8`).
     fn to_block8(&self) -> Block {
         let slots: usize = self.entries.iter().map(DirEntry::slots8).sum();
-        assert!(slots <= DIR8_ENTRIES, "directory block overfilled");
+        assert!(slots <= Self::capacity8(self.meta.as_ref()), "directory block overfilled");
         let mut block = empty_block();
         put_u32(&mut block, 0, MAGIC_DIR8);
         put_u32(&mut block, 4, slots as u32);
@@ -1881,7 +2274,7 @@ pub struct Inode {
     /// used ones means `blocks.len()` *is* the count when writing, so
     /// the two can never disagree - and the slots past the end, which C
     /// could leave holding stale numbers, simply do not exist.
-    pub blocks: Vec<u32>,
+    pub blocks: Vec<u64>,
     /// When it last changed (see above); 0 for an unstamped inode.
     pub stamp: u64,
     /// The time of that change, in nanoseconds since 1970; 0 for an
@@ -1900,7 +2293,7 @@ pub struct Inode {
     pub target: Vec<u8>,
     /// Version 10: the file's attribute block and its check; (0, 0)
     /// when it has no attributes.
-    pub attributes: (u32, u32),
+    pub attributes: (u64, u32),
     /// A file's bytes, kept in the inode (version 19, inline-1): at most
     /// INLINE_MAX of them, and no blocks. None: its bytes are in blocks.
     pub inline: Option<Vec<u8>>,
@@ -1923,7 +2316,7 @@ impl Inode {
     }
 
     /// An unstamped inode, as before version 4.
-    pub fn new(size: u64, kind: u32, blocks: Vec<u32>) -> Inode {
+    pub fn new(size: u64, kind: u32, blocks: Vec<u64>) -> Inode {
         Inode {
             magic: MAGIC,
             size,
@@ -1944,13 +2337,13 @@ impl Inode {
 
     /// A big file's inode: `block_count` data blocks, named by the index
     /// blocks `index`.
-    pub fn big(size: u64, kind: u32, block_count: u64, index: Vec<u32>) -> Inode {
+    pub fn big(size: u64, kind: u32, block_count: u64, index: Vec<u64>) -> Inode {
         Inode { block_count, blocks: index, ..Inode::new(size, kind, Vec::new()) }
     }
 
     /// A version-8 inode: `block_count` data blocks under `pointers`
     /// (each with its check), through `depth` levels of index blocks.
-    pub fn new8(size: u64, kind: u32, block_count: u64, depth: u16, pointers: Vec<(u32, u32)>, meta: Meta, stamp: u64, time: u64) -> Inode {
+    pub fn new8(size: u64, kind: u32, block_count: u64, depth: u16, pointers: Vec<(u64, u32)>, meta: Meta, stamp: u64, time: u64) -> Inode {
         Inode {
             magic: MAGIC_INODE8,
             size,
@@ -2043,18 +2436,37 @@ impl Inode {
     }
 
     /// How many pointers a version-8 inode of `block_count` blocks at
-    /// `depth` holds itself.
+    /// `depth` holds itself. (A depth past 4 is damage, counted as 4.)
     pub fn pointers8(block_count: u64, depth: u16) -> usize {
-        let per = INDEX8_POINTERS as u64;
-        let under = match depth {
-            0 => 1,
-            1 => per,
-            _ => per * per,
-        };
-        block_count.div_ceil(under) as usize
+        let under = (INDEX8_POINTERS as u64).pow(u32::from(depth.min(4)));
+        usize::try_from(block_count.div_ceil(under)).unwrap_or(usize::MAX)
     }
 
-    fn parse8(block: &Block) -> Inode {
+    /// The data blocks a version-8 inode reaches through `depth` levels
+    /// of index: 334 x 341^depth (a depth past 4 counted as 4).
+    pub fn reach8(depth: u16) -> u64 {
+        INODE8_POINTERS as u64 * (INDEX8_POINTERS as u64).pow(u32::from(depth.min(4)))
+    }
+
+    /// The header of a version-8 inode written with attribute block
+    /// `attributes`: JAI8's, or JAI9's (version 26) for one past u32.
+    pub fn header8(attributes: u64) -> usize {
+        if wide(attributes) { INODE9_HEADER } else { INODE8_HEADER }
+    }
+
+    /// The most bytes of an inline file or a symbolic link's target a
+    /// version-8 inode with attribute block `attributes` holds: 4016 in
+    /// JAI8, 4012 in JAI9.
+    pub fn room8(attributes: u64) -> usize {
+        BLOCK_SIZE - Self::header8(attributes)
+    }
+
+    /// A JAI8 inode, or a JAI9 one (version 26), whose header is the
+    /// same but for the attribute block: a u32 and its check at 72, or a
+    /// pointer at 72..84 - and so its pointers or bytes from there.
+    fn parse8(block: &Block, version: u32) -> Inode {
+        let nine = get_u32(block, 0) == MAGIC_INODE9;
+        let header = if nine { INODE9_HEADER } else { INODE8_HEADER };
         let kind = get_u32(block, 4);
         let size = get_u64(block, 8);
         let block_count = get_u64(block, 32);
@@ -2063,34 +2475,47 @@ impl Inode {
         let meta = Meta::parse(block, 40);
         let mut inode = Inode::new8(size, kind, block_count, depth, Vec::new(), meta, get_u64(block, 16), get_u64(block, 24));
         inode.links = links;
-        inode.attributes = (get_u32(block, INODE8_ATTRIBUTES_AT), get_u32(block, INODE8_ATTRIBUTES_AT + 4));
+        inode.attributes = match nine {
+            // (A number past what a volume reaches: past its end, which
+            // the reader of the attributes finds.)
+            true => get_pointer(block, INODE8_ATTRIBUTES_AT, version).unwrap_or((u64::MAX, 0)),
+            false => (from_disk(u64::from(get_u32(block, INODE8_ATTRIBUTES_AT))), get_u32(block, INODE8_ATTRIBUTES_AT + 4)),
+        };
+        let room = BLOCK_SIZE - header;
         if kind == TYPE_SYMLINK {
-            let length = (size as usize).min(SYMLINK_MAX);
-            inode.target = block[INODE8_HEADER..INODE8_HEADER + length].to_vec();
+            let length = usize::try_from(size).unwrap_or(usize::MAX).min(room);
+            inode.target = block[header..header + length].to_vec();
             return inode;
         }
         // An inline file (version 19): its bytes, as many as the room
         // holds - a size past it is damage `check` finds.
         if depth == INLINE_DEPTH {
-            let length = (size as usize).min(INLINE_MAX);
-            inode.inline = Some(block[INODE8_HEADER..INODE8_HEADER + length].to_vec());
+            let length = usize::try_from(size).unwrap_or(usize::MAX).min(room);
+            inode.inline = Some(block[header..header + length].to_vec());
             return inode;
         }
-        // Damage - a count its pointers cannot reach, a depth past 2 -
-        // reads as many pointers as fit, and the volume finds the rest
-        // missing.
-        let usable = Self::pointers8(block_count, depth.min(2)).min(INODE8_POINTERS);
+        // Damage - a count its pointers cannot reach, a depth past what
+        // the version allows - reads as many pointers as fit, and the
+        // volume finds the rest missing.
+        let usable = Self::pointers8(block_count, depth.min(max_depth(version))).min(INODE8_POINTERS);
         for i in 0..usable {
-            let (number, check) = get_pointer(block, INODE8_HEADER + i * POINTER).unwrap_or((u32::MAX, 0));
+            let (number, check) = get_pointer(block, header + i * POINTER, version).unwrap_or((u64::from(u32::MAX), 0));
             inode.blocks.push(number);
             inode.checks.push(check);
         }
         inode
     }
 
+    /// A JAI8 inode, or a JAI9 one (version 26) if its attribute block
+    /// is past u32: then 4012 bytes of target or inline file at most
+    /// (`room8`) - the volume keeps a longer one in JAI8, or out of its
+    /// inode. Depth up to 4: the volume asks for more than 2 only at
+    /// version 26.
     fn to_block8(&self) -> Block {
+        let nine = wide(self.attributes.0);
+        let header = Self::header8(self.attributes.0);
         let mut block = empty_block();
-        put_u32(&mut block, 0, MAGIC_INODE8);
+        put_u32(&mut block, 0, if nine { MAGIC_INODE9 } else { MAGIC_INODE8 });
         put_u32(&mut block, 4, self.kind);
         put_u64(&mut block, 8, self.size);
         put_u64(&mut block, 16, self.stamp);
@@ -2098,31 +2523,40 @@ impl Inode {
         put_u64(&mut block, 32, self.block_count);
         self.meta.write(&mut block, 40);
         put_u32(&mut block, 68, u32::from(self.depth) << 16 | u32::from(self.links));
-        put_u32(&mut block, INODE8_ATTRIBUTES_AT, self.attributes.0);
-        put_u32(&mut block, INODE8_ATTRIBUTES_AT + 4, self.attributes.1);
+        if nine {
+            put_pointer(&mut block, INODE8_ATTRIBUTES_AT, self.attributes.0, self.attributes.1);
+        } else {
+            put_u32(&mut block, INODE8_ATTRIBUTES_AT, fit32(to_disk(self.attributes.0)));
+            put_u32(&mut block, INODE8_ATTRIBUTES_AT + 4, self.attributes.1);
+        }
+        let room = BLOCK_SIZE - header;
         if self.kind == TYPE_SYMLINK {
-            assert!(self.target.len() <= SYMLINK_MAX, "a symbolic link's target too long");
-            block[INODE8_HEADER..INODE8_HEADER + self.target.len()].copy_from_slice(&self.target);
+            assert!(self.target.len() <= room, "a symbolic link's target too long for its inode");
+            block[header..header + self.target.len()].copy_from_slice(&self.target);
             return block;
         }
         if let Some(data) = &self.inline {
-            assert!(data.len() <= INLINE_MAX && self.blocks.is_empty() && self.block_count == 0, "an inline file overfilled");
+            assert!(data.len() <= room && self.blocks.is_empty() && self.block_count == 0, "an inline file overfilled");
             put_u32(&mut block, 68, u32::from(INLINE_DEPTH) << 16 | u32::from(self.links));
-            block[INODE8_HEADER..INODE8_HEADER + data.len()].copy_from_slice(data);
+            block[header..header + data.len()].copy_from_slice(data);
             return block;
         }
+        assert!(self.depth <= 4, "an inode deeper than four levels");
         assert!(self.blocks.len() <= INODE8_POINTERS && self.checks.len() == self.blocks.len(), "inode overfilled");
         assert_eq!(self.blocks.len(), Self::pointers8(self.block_count, self.depth), "pointers miscounted");
         for (i, (&number, &check)) in self.blocks.iter().zip(&self.checks).enumerate() {
-            put_pointer(&mut block, INODE8_HEADER + i * POINTER, number, check);
+            put_pointer(&mut block, header + i * POINTER, number, check);
         }
         block
     }
 
-    pub fn parse(block: &Block) -> Inode {
+    /// An inode of a volume of `version`. A JAI9 (version 26) reads as a
+    /// version-8 one (`MAGIC_INODE8`), its attribute block in it; on a
+    /// volume below 26 it is no inode (`is_valid` says so).
+    pub fn parse(block: &Block, version: u32) -> Inode {
         let magic = get_u32(block, 0);
-        if magic == MAGIC_INODE8 {
-            return Self::parse8(block);
+        if magic == MAGIC_INODE8 || (magic == MAGIC_INODE9 && version >= VERSION_BIG) {
+            return Self::parse8(block, version);
         }
         let slots = Self::slots_for(magic);
         let block_count = u64::from(get_u32(block, 12));
@@ -2139,7 +2573,7 @@ impl Inode {
         let stamp = if magic == MAGIC_STAMPED || magic == MAGIC_TIMED { u64_at(16) } else { 0 };
         let time = if magic == MAGIC_TIMED { u64_at(24) } else { 0 };
         let blocks = (0..usable)
-            .map(|i| get_u32(block, header + i * 4))
+            .map(|i| u64::from(get_u32(block, header + i * 4)))
             .collect();
 
         Inode { magic, stamp, time, ..Inode::big(u64::from(get_u32(block, 4)), get_u32(block, 8), block_count, blocks) }
@@ -2175,10 +2609,102 @@ impl Inode {
         }
         let header = self.header();
         for (i, &number) in self.blocks.iter().enumerate() {
-            put_u32(&mut block, header + i * 4, number);
+            put_u32(&mut block, header + i * 4, fit32(number));
         }
         block
     }
+}
+
+/// A walk down a version-8 file's index (fs-pool-1): its index blocks,
+/// the runs of data pointers each holds, and the holes - one index
+/// block at a time, depth first, so its memory is the depth's few
+/// blocks of pointers, never a list of the whole file (a sparse file of
+/// 50 TiB would be some 200 GiB of one). The data blocks under a hole
+/// in the index are one `Hole`, however many.
+///
+/// Its user reads each index block `next` names (`Piece::Index`), its
+/// own way, and gives back its first `entries` pointers (`enter`)
+/// before the next call. The inode is taken as its fields say: its
+/// user checks first that its depth, count and pointers agree.
+pub struct IndexWalk {
+    count: u64,
+    /// Index blocks entered and not yet done, the deepest last.
+    frames: Vec<IndexFrame>,
+    /// The index block named last, to be entered: its height and the
+    /// first data block under it.
+    named: Option<(u32, u64)>,
+}
+
+struct IndexFrame {
+    pointers: Vec<(u64, u32)>,
+    next: usize,
+    /// 0: data pointers; above, pointers to index blocks of the height
+    /// below.
+    height: u32,
+    /// The data block the first pointer starts at.
+    first: u64,
+}
+
+/// What an IndexWalk meets next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Piece {
+    /// An index block, to be read and entered with its first `entries`
+    /// pointers (those past them are not the file's).
+    Index { pointer: (u64, u32), entries: usize },
+    /// Data pointers, holes among them (0), the first for data block
+    /// `first`.
+    Data { first: u64, pointers: Vec<(u64, u32)> },
+    /// `count` data blocks from `first` under a hole of the index.
+    Hole { first: u64, count: u64 },
+}
+
+impl IndexWalk {
+    pub fn new(inode: &Inode) -> IndexWalk {
+        let pointers = inode.blocks.iter().copied().zip(inode.checks.iter().copied().chain(core::iter::repeat(0))).collect();
+        IndexWalk { count: inode.block_count, frames: alloc::vec![IndexFrame { pointers, next: 0, height: u32::from(inode.depth), first: 0 }], named: None }
+    }
+
+    /// The pointers of the index block `next` named last.
+    pub fn enter(&mut self, pointers: Vec<(u64, u32)>) {
+        let (height, first) = self.named.take().expect("an index block named");
+        self.frames.push(IndexFrame { pointers, next: 0, height, first });
+    }
+}
+
+impl Iterator for IndexWalk {
+    type Item = Piece;
+
+    /// The next piece of the file, in order; None after the last.
+    fn next(&mut self) -> Option<Piece> {
+        assert!(self.named.is_none(), "an index block named and not entered");
+        let per = INDEX8_POINTERS as u64;
+        loop {
+            let frame = self.frames.last_mut()?;
+            if frame.height == 0 {
+                let frame = self.frames.pop().expect("there");
+                return Some(Piece::Data { first: frame.first, pointers: frame.pointers });
+            }
+            let Some(&pointer) = frame.pointers.get(frame.next) else {
+                self.frames.pop();
+                continue;
+            };
+            let span = per.pow(frame.height);
+            let first = frame.first + frame.next as u64 * span;
+            frame.next += 1;
+            let left = self.count.saturating_sub(first);
+            if left == 0 {
+                continue;
+            }
+            if pointer.0 == 0 {
+                return Some(Piece::Hole { first, count: left.min(span) });
+            }
+            let below = per.pow(frame.height - 1);
+            let entries = left.div_ceil(below).min(per) as usize;
+            self.named = Some((frame.height - 1, first));
+            return Some(Piece::Index { pointer, entries });
+        }
+    }
+
 }
 
 // ---- attributes (version 10) ---------------------------------------
@@ -2371,7 +2897,7 @@ pub fn big_attributes_blocks(list: &[Attribute]) -> Option<(Block, Vec<Block>)> 
 }
 
 /// Writes into a JAA9 first block the pointers to the blocks after it.
-pub fn put_big_attributes_more(first: &mut Block, more: &[(u32, u32)]) {
+pub fn put_big_attributes_more(first: &mut Block, more: &[(u64, u32)]) {
     for (at, &(number, check)) in more.iter().enumerate() {
         put_pointer(first, BIG_ATTRIBUTES_HEADER + POINTER * at, number, check);
     }
@@ -2382,7 +2908,7 @@ pub fn put_big_attributes_more(first: &mut Block, more: &[(u32, u32)]) {
 /// not the count its length needs (a list that fits one block is never
 /// a JAA9, so there is at least one), or a pointer past what a volume
 /// reaches. None if the block is not a JAA9.
-pub fn big_attributes_more(first: &Block) -> Option<Result<Vec<(u32, u32)>, String>> {
+pub fn big_attributes_more(first: &Block, version: u32) -> Option<Result<Vec<(u64, u32)>, String>> {
     if get_u32(first, 0) != MAGIC_BIG_ATTRIBUTES {
         return None;
     }
@@ -2395,7 +2921,7 @@ pub fn big_attributes_more(first: &Block) -> Option<Result<Vec<(u32, u32)>, Stri
     }
     let mut pointers = Vec::with_capacity(more);
     for at in 0..more {
-        match get_pointer(first, BIG_ATTRIBUTES_HEADER + POINTER * at) {
+        match get_pointer(first, BIG_ATTRIBUTES_HEADER + POINTER * at, version) {
             Some((number, check)) if number != 0 => pointers.push((number, check)),
             _ => return Some(Err(String::from("a big attribute list's pointer is no block"))),
         }
@@ -2405,8 +2931,8 @@ pub fn big_attributes_more(first: &Block) -> Option<Result<Vec<(u32, u32)>, Stri
 
 /// The attributes of a big list (version 24), from its first block and
 /// those its pointers name, in order: or what is wrong with them.
-pub fn parse_big_attributes(first: &Block, more: &[Block]) -> Result<Vec<Attribute>, String> {
-    let wanted = big_attributes_more(first).ok_or_else(|| String::from("not a big attribute block"))??.len();
+pub fn parse_big_attributes(first: &Block, more: &[Block], version: u32) -> Result<Vec<Attribute>, String> {
+    let wanted = big_attributes_more(first, version).ok_or_else(|| String::from("not a big attribute block"))??.len();
     if more.len() != wanted {
         return Err(alloc::format!("a big attribute list of {wanted} more blocks given {}", more.len()));
     }
@@ -2487,7 +3013,7 @@ pub const NAMES_FILE: &str = "names";
 /// 16 of `total` blocks: half the data area further on, wrapping - far
 /// from it, so one damaged stretch of the disk does not take both. Never
 /// `number` itself (a volume has at least two data blocks).
-pub fn copy_of(total: u32, number: u32) -> u32 {
+pub fn copy_of(total: u64, number: u64) -> u64 {
     let span = total.saturating_sub(FIRST_DATA).max(2);
     FIRST_DATA + (number.saturating_sub(FIRST_DATA) % span + span / 2) % span
 }
@@ -2553,12 +3079,12 @@ pub const MAGIC_COMPRESSED: u32 = u32::from_be_bytes(*b"JLZ1");
 pub const COMPRESSED_HEADER: usize = 12;
 
 /// The marker for a cluster kept in `m` blocks.
-pub const fn marker(m: usize) -> (u32, u32) {
+pub const fn marker(m: usize) -> (u64, u32) {
     (0, COMPRESSED_MARK | m as u32)
 }
 
 /// How many blocks a cluster's stream takes, if `pointer` is a marker.
-pub fn marker_of(pointer: (u32, u32)) -> Option<usize> {
+pub fn marker_of(pointer: (u64, u32)) -> Option<usize> {
     let m = (pointer.1 & 0xFFFF) as usize;
     (pointer.0 == 0 && pointer.1 & 0xFFFF_0000 == COMPRESSED_MARK && (1..CLUSTER_BLOCKS).contains(&m)).then_some(m)
 }
@@ -2996,12 +3522,12 @@ mod tests {
         assert_eq!(&block[16..24], &[7, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(&block[24..32], &[0x42, 0, 0, 0, 0, 0, 0x80, 0x18]);
         assert_eq!(&block[32..36], &[10, 0, 0, 0]);
-        let back = Inode::parse(&block);
+        let back = Inode::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(back, inode);
         assert!(back.is_valid() && back.is_stamped() && back.is_timed() && !back.is_big());
         assert_eq!((TIMED_BLOCKS, back.slots()), (1016, 1016));
         let big = Inode::big(0, TYPE_FILE, TIMED_BLOCKS as u64 + 1, vec![40]).timed(3, 4);
-        assert!(Inode::parse(&big.to_block()).is_big());
+        assert!(Inode::parse(&big.to_block(), crate::format::VERSION_NEWEST).is_big());
     }
 
     #[test]
@@ -3078,7 +3604,7 @@ mod tests {
             ],
             7,
         );
-        let back = DirBlock::parse(&dir.to_block());
+        let back = DirBlock::parse(&dir.to_block(), crate::format::VERSION_NEWEST);
 
         assert_eq!(back, dir);
         assert!(back.entries[0].is_named("hello.txt"));
@@ -3103,7 +3629,7 @@ mod tests {
         // Garbage past block_count - what the old C TfsCreate could leave.
         put_u32(&mut block, INODE_HEADER + 2 * 4, 0xDEAD);
 
-        assert_eq!(Inode::parse(&block), inode);
+        assert_eq!(Inode::parse(&block, crate::format::VERSION_NEWEST), inode);
     }
 
     #[test]
@@ -3114,7 +3640,7 @@ mod tests {
         assert_eq!(&block[0..4], b"JAFT");
         assert_eq!(&block[16..24], &[7, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(&block[24..28], &[10, 0, 0, 0]);
-        let back = Inode::parse(&block);
+        let back = Inode::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(back, inode);
         assert!(back.is_valid() && back.is_stamped() && !back.is_big());
         assert_eq!(STAMPED_BLOCKS, 1018);
@@ -3122,8 +3648,8 @@ mod tests {
 
     #[test]
     fn an_unstamped_inode_reads_as_stamp_zero_and_keeps_its_slots() {
-        let inode = Inode::new(0, TYPE_FILE, (1..=INODE_BLOCKS as u32).collect());
-        let back = Inode::parse(&inode.to_block());
+        let inode = Inode::new(0, TYPE_FILE, (1..=INODE_BLOCKS as u64).collect());
+        let back = Inode::parse(&inode.to_block(), crate::format::VERSION_NEWEST);
 
         assert_eq!((back.stamp, back.slots(), back.is_big()), (0, INODE_BLOCKS, false));
         assert_eq!(back.blocks.len(), INODE_BLOCKS);
@@ -3132,7 +3658,7 @@ mod tests {
     #[test]
     fn a_stamped_inode_past_its_slots_is_a_big_one() {
         let inode = Inode::big(0, TYPE_FILE, STAMPED_BLOCKS as u64 + 1, vec![40]).stamped(3);
-        let back = Inode::parse(&inode.to_block());
+        let back = Inode::parse(&inode.to_block(), crate::format::VERSION_NEWEST);
 
         assert!(back.is_big());
         assert_eq!(back.blocks, [40]);
@@ -3156,7 +3682,7 @@ mod tests {
         let second = DIR_HEADER + 2 * DIR_ENTRY_SIZE;
         assert_eq!(&block[second..second + 4], &long.as_bytes()[NAME_MAX..NAME_MAX + 4]);
         assert_eq!(get_u32(&block, second + MORE_NAME), TYPE_MORE);
-        let back = DirBlock::parse(&block);
+        let back = DirBlock::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(back.entries, entries);
         assert_eq!(back.entries[1].name_lossy(), long);
         assert!(back.entries[3].is_named(&full));
@@ -3166,12 +3692,12 @@ mod tests {
     #[test]
     fn names_of_up_to_255_bytes_take_up_to_five_version_8_slots() {
         let lengths = [39, 40, 64, 100, 101, 160, 161, 220, 221, LONG_NAME_MAX];
-        let entries: Vec<DirEntry> = lengths.iter().enumerate().map(|(i, &n)| DirEntry::new(&"abcdefghij".repeat(26)[..n], i as u32 + 5, n as u64, TYPE_FILE)).collect();
+        let entries: Vec<DirEntry> = lengths.iter().enumerate().map(|(i, &n)| DirEntry::new(&"abcdefghij".repeat(26)[..n], i as u64 + 5, n as u64, TYPE_FILE)).collect();
         assert_eq!(entries.iter().map(DirEntry::slots8).collect::<Vec<_>>(), [1, 2, 2, 2, 3, 3, 4, 4, 5, 5]);
         assert_eq!(DIR8_NAME_SLOTS, 5);
         let dir = DirBlock::new8(entries.clone(), 0, 0, None);
         assert_eq!(dir.count, 31);
-        let back = DirBlock::parse(&dir.to_block());
+        let back = DirBlock::parse(&dir.to_block(), crate::format::VERSION_NEWEST);
         assert_eq!(back.entries, entries);
         assert_eq!(back.entries[9].name_bytes().len(), LONG_NAME_MAX);
         // Twelve names of 255 bytes fill a block of 63 slots.
@@ -3188,10 +3714,10 @@ mod tests {
         for (i, n) in [LONG_NAME_MAX, 3, 100, 39, 0, 41, 1].into_iter().enumerate() {
             entries.push(match n {
                 0 => DirEntry::UNUSED,
-                n => DirEntry::new(&long[..n], i as u32 + 7, 1000 + i as u64, TYPE_FILE).checked(0x5000 + i as u32),
+                n => DirEntry::new(&long[..n], i as u64 + 7, 1000 + i as u64, TYPE_FILE).checked(0x5000 + i as u32),
             });
         }
-        let back = DirBlock::parse(&DirBlock::new8(entries.clone(), 0, 0, None).to_block());
+        let back = DirBlock::parse(&DirBlock::new8(entries.clone(), 0, 0, None).to_block(), crate::format::VERSION_NEWEST);
         assert_eq!(back.entries, entries);
         assert_eq!(back.entries[1].name, DirEntry::new("LLL", 0, 0, 0).name);
         assert_eq!(back.entries[4], DirEntry::UNUSED);
@@ -3212,27 +3738,30 @@ mod tests {
     #[test]
     fn the_features_word_is_read_from_version_17_on() {
         let mut sb = Superblock::new(4096, 1, 2);
-        sb.reserved[1] = FEATURE_COPIES;
+        sb.features_word = FEATURE_COPIES;
         for (version, copies) in [(15, false), (16, true), (17, true)] {
             assert_eq!(Superblock { version, ..sb }.copies(), copies, "version {version}");
         }
-        assert!(!Superblock { version: 17, reserved: [0, 0], ..sb }.copies());
+        assert!(!Superblock { version: 17, features_word: 0, ..sb }.copies());
         // A feature not known: refused, from 17 on only.
-        let unknown = Superblock { version: 17, reserved: [0, 4], ..sb }.sealed();
+        let unknown = Superblock { version: 17, features_word: 4, ..sb }.sealed();
         assert!(!unknown.is_valid());
         assert!(Superblock { version: 16, ..unknown }.sealed().is_valid());
         assert_eq!(max_blocks(17), MAX_BLOCKS17);
-        assert_eq!(u64::from(MAX_BLOCKS17) * BLOCK_SIZE as u64 >> 30, 10912, "about 10.6 TiB");
+        assert_eq!(MAX_BLOCKS17 * BLOCK_SIZE as u64 >> 30, 10912, "about 10.6 TiB");
         assert_eq!((map9_groups(MAP8_CHUNKS_MAX), map9_groups(MAP8_CHUNKS_MAX + 1)), (0, 1));
         assert_eq!(map9_groups(map8_chunks(MAX_BLOCKS17)), MAP8_CHUNKS_MAX);
     }
 
     #[test]
     fn user_slots_are_known_from_version_21_and_only_on_an_encrypted_volume() {
-        let sb = Superblock { version: VERSION_NEWEST, ..Superblock::new(4096, 1, 2) };
-        let with = |features: u32| Superblock { reserved: [0, features], ..sb }.sealed();
+        // (The newest version an encrypted volume may be: 26 is never
+        // encrypted.)
+        let sb = Superblock { version: VERSION_SOCKETS, ..Superblock::new(4096, 1, 2) };
+        let with = |features: u32| Superblock { features_word: features, ..sb }.sealed();
         let encrypted = FEATURE_ENCRYPTED | FEATURE_VOLUME_ID;
         assert!(with(encrypted | FEATURE_USER_SLOTS).is_valid());
+        assert!(!Superblock { version: VERSION_BIG, ..with(encrypted) }.sealed().is_valid(), "version 26 is never encrypted");
         assert!(!with(FEATURE_USER_SLOTS).is_valid(), "user slots on a plain volume");
         assert!(!with(FEATURE_VOLUME_ID | FEATURE_USER_SLOTS).is_valid());
         // Version 20 knows neither encryption nor user slots.
@@ -3243,7 +3772,7 @@ mod tests {
 
     #[test]
     fn short_names_are_laid_out_as_before() {
-        let entries: Vec<DirEntry> = (0..DIR_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), n + 3, u64::from(n), TYPE_FILE)).collect();
+        let entries: Vec<DirEntry> = (0..DIR_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), u64::from(n) + 3, u64::from(n), TYPE_FILE)).collect();
         let block = DirBlock::new(entries, 0).to_block();
         for n in 0..DIR_ENTRIES {
             let at = DIR_HEADER + n * DIR_ENTRY_SIZE;
@@ -3257,7 +3786,7 @@ mod tests {
     fn a_second_slot_alone_is_an_unused_one() {
         let mut block = DirBlock::new(vec![DirEntry::new("a", 5, 0, TYPE_FILE), DirEntry::new("b", 6, 0, TYPE_FILE)], 0).to_block();
         put_u32(&mut block, DIR_HEADER + MORE_NAME, TYPE_MORE);
-        let dir = DirBlock::parse(&block);
+        let dir = DirBlock::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(dir.entries.len(), 2);
         assert_eq!(dir.entries[0].inode, 0);
         assert!(dir.entries[1].is_named("b"));
@@ -3268,7 +3797,7 @@ mod tests {
         let mut block = DirBlock::new(vec![], 0).to_block();
         put_u32(&mut block, 4, 1_000_000);
 
-        let dir = DirBlock::parse(&block);
+        let dir = DirBlock::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(dir.count, 1_000_000);
         assert_eq!(dir.entries.len(), DIR_ENTRIES);
     }
@@ -3279,7 +3808,7 @@ mod tests {
     fn a_version_8_superblock_round_trips_and_is_checked() {
         let mut sb = Superblock::new(5000, 9, 77);
         sb.version = VERSION_CHECKSUMS;
-        sb.reserved[0] = 88;
+        sb.map_word = 88;
         sb.root_check = 0xDEAD_BEEF;
         sb.map_check = 0x1234_5678;
         let sb = sb.sealed();
@@ -3320,17 +3849,17 @@ mod tests {
         let dir = DirBlock::new8(entries.clone(), 99, 0xBEEF, Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) }));
         assert_eq!(dir.count, 1 + 2 + 1 + 2);
         let block = dir.to_block();
-        let back = DirBlock::parse(&block);
+        let back = DirBlock::parse(&block, crate::format::VERSION_NEWEST);
         assert_eq!(back.entries, entries);
         let kept = Some(DirMeta { meta, modified: 456, attributes: (77, 0xA77A) });
         assert_eq!((back.next, back.next_check, back.meta), (99, 0xBEEF, kept));
-        assert_eq!(dir_meta(&block), kept);
+        assert_eq!(dir_meta(&block, crate::format::VERSION_NEWEST), kept);
         // (Version 23: the attribute block in the block's last 8 bytes.)
         assert_eq!((get_u32(&block, DIR8_ATTRIBUTES_AT), get_u32(&block, BLOCK_SIZE - 4)), (77, 0xA77A));
         // Full: 63 short names fit, one more does not.
-        let full: Vec<DirEntry> = (0..DIR8_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), n + 3, 0, TYPE_FILE)).collect();
+        let full: Vec<DirEntry> = (0..DIR8_ENTRIES as u32).map(|n| DirEntry::new(&format!("f{n}"), u64::from(n) + 3, 0, TYPE_FILE)).collect();
         let block = DirBlock::new8(full.clone(), 0, 0, None).to_block();
-        assert_eq!(DirBlock::parse(&block).entries, full);
+        assert_eq!(DirBlock::parse(&block, crate::format::VERSION_NEWEST).entries, full);
         assert_eq!(DirBlock::capacity(MAGIC_DIR8), 63);
     }
 
@@ -3339,18 +3868,18 @@ mod tests {
         let meta = Meta { owner: 7, group: 8, mode: 0o600, changed: 9, accessed: 10, key: 65535 };
         // Direct, one level of index, two levels.
         for (count, depth) in [(5u64, 0u16), (INODE8_POINTERS as u64 + 1, 1), (INODE8_POINTERS as u64 * INDEX8_POINTERS as u64 + 1, 2)] {
-            let pointers: Vec<(u32, u32)> = (0..Inode::pointers8(count, depth) as u32).map(|n| (100 + n, 0x5000 + n)).collect();
+            let pointers: Vec<(u64, u32)> = (0..Inode::pointers8(count, depth) as u32).map(|n| (100 + u64::from(n), 0x5000 + n)).collect();
             let inode = Inode::new8(count * 4096, TYPE_FILE, count, depth, pointers, meta, 11, 12);
-            let back = Inode::parse(&inode.to_block());
+            let back = Inode::parse(&inode.to_block(), crate::format::VERSION_NEWEST);
             assert_eq!(back, inode, "{count} blocks at depth {depth}");
             assert_eq!(back.is_big(), depth > 0);
         }
         // A size past 4 GiB.
         let big = Inode::new8(6 << 30, TYPE_FILE, 0, 0, Vec::new(), meta, 1, 2);
-        assert_eq!(Inode::parse(&big.to_block()).size, 6 << 30);
+        assert_eq!(Inode::parse(&big.to_block(), crate::format::VERSION_NEWEST).size, 6 << 30);
         // A symbolic link: its target inside.
         let link = Inode::symlink(b"../somewhere/else", Meta::new(MODE_SYMLINK), 3, 4);
-        let back = Inode::parse(&link.to_block());
+        let back = Inode::parse(&link.to_block(), crate::format::VERSION_NEWEST);
         assert_eq!((back.kind, back.target.as_slice(), back.size), (TYPE_SYMLINK, &b"../somewhere/else"[..], 17));
         assert!(back.is_valid() && back.is_timed() && back.is_stamped());
     }
@@ -3381,15 +3910,18 @@ mod tests {
     fn pointers_and_the_map_of_version_8() {
         let mut bytes = [0u8; 24];
         put_pointer(&mut bytes, 4, 0xFFFF_FFF0, 0x0BAD_F00D);
-        assert_eq!(get_pointer(&bytes, 4), Some((0xFFFF_FFF0, 0x0BAD_F00D)));
+        assert_eq!(get_pointer(&bytes, 4, VERSION_SOCKETS), Some((0xFFFF_FFF0, 0x0BAD_F00D)));
         put_u64(&mut bytes, 4, 1 << 40);
-        assert_eq!(get_pointer(&bytes, 4), None, "past u32: no volume here reaches it");
-        assert_eq!(map8_chunks(INLINE8_BITS as u32), 0);
-        assert_eq!(map8_chunks(INLINE8_BITS as u32 + 1), 1);
+        assert_eq!(get_pointer(&bytes, 4, VERSION_SOCKETS), None, "past u32 below version 26: no volume there reaches it");
+        assert_eq!(get_pointer(&bytes, 4, VERSION_BIG), Some((1 << 40, 0x0BAD_F00D)), "any u64 from version 26 on");
+        put_u64(&mut bytes, 4, u64::MAX);
+        assert_eq!(get_pointer(&bytes, 4, VERSION_BIG), Some((u64::MAX, 0x0BAD_F00D)), "past the volume's end is the reader's check");
+        assert_eq!(map8_chunks(INLINE8_BITS as u64), 0);
+        assert_eq!(map8_chunks(INLINE8_BITS as u64 + 1), 1);
         assert_eq!(map8_chunks(MAX_BLOCKS8), MAP8_CHUNKS_MAX);
-        assert_eq!(map8_range(2), (INLINE8_BITS + MAP_BITS, MAP_BITS));
+        assert_eq!(map8_range(2), ((INLINE8_BITS + MAP_BITS) as u64, MAP_BITS as u64));
         // About 32 GiB.
-        assert_eq!(u64::from(MAX_BLOCKS8) * BLOCK_SIZE as u64 >> 30, 32);
+        assert_eq!(MAX_BLOCKS8 * BLOCK_SIZE as u64 >> 30, 32);
     }
 
     #[test]
@@ -3428,9 +3960,9 @@ mod tests {
     }
 
     /// A big list's blocks, the first naming the others as blocks 100 on.
-    fn big_list(list: &[Attribute]) -> (Block, Vec<Block>, Vec<(u32, u32)>) {
+    fn big_list(list: &[Attribute]) -> (Block, Vec<Block>, Vec<(u64, u32)>) {
         let (mut first, more) = big_attributes_blocks(list).unwrap();
-        let pointers: Vec<(u32, u32)> = (0..more.len() as u32).map(|i| (100 + i, block_check(&more[i as usize]))).collect();
+        let pointers: Vec<(u64, u32)> = (0..more.len()).map(|i| (100 + i as u64, block_check(&more[i]))).collect();
         put_big_attributes_more(&mut first, &pointers);
         (first, more, pointers)
     }
@@ -3450,13 +3982,13 @@ mod tests {
             let (first, blocks, pointers) = big_list(list);
             assert_eq!(blocks.len(), more, "{len}");
             assert_eq!(get_u32(&first, 0), MAGIC_BIG_ATTRIBUTES);
-            assert_eq!(big_attributes_more(&first).unwrap().unwrap(), pointers);
-            assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list, "{len}");
+            assert_eq!(big_attributes_more(&first, crate::format::VERSION_NEWEST).unwrap().unwrap(), pointers);
+            assert_eq!(parse_big_attributes(&first, &blocks, crate::format::VERSION_NEWEST).unwrap(), list, "{len}");
             // Its more blocks in another order: not the list.
             if blocks.len() > 1 {
                 let mut swapped = blocks.clone();
                 swapped.swap(0, 1);
-                assert_ne!(parse_big_attributes(&first, &swapped).ok().as_deref(), Some(list), "{len}");
+                assert_ne!(parse_big_attributes(&first, &swapped, crate::format::VERSION_NEWEST).ok().as_deref(), Some(list), "{len}");
             }
         }
         // Several attributes, one straddling the first block's end.
@@ -3466,13 +3998,13 @@ mod tests {
             Attribute::new("c", attribute_type::RAW, &unrepeating(9000, 2)),
         ];
         let (first, blocks, _) = big_list(&list);
-        assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list);
+        assert_eq!(parse_big_attributes(&first, &blocks, crate::format::VERSION_NEWEST).unwrap(), list);
         // All the room: two values of 69424 bytes in all.
         let rest = ATTRIBUTES_ROOM_BIG - (ATTRIBUTE_HEAD + 1 + ATTRIBUTE_VALUE_MAX) - ATTRIBUTE_HEAD - 1;
         let mut list = vec![Attribute::new("x", attribute_type::RAW, &unrepeating(ATTRIBUTE_VALUE_MAX, 3)), Attribute::new("y", attribute_type::RAW, &unrepeating(rest, 4))];
         let (first, blocks, _) = big_list(&list);
         assert_eq!(blocks.len(), ATTRIBUTE_MORE_MAX);
-        assert_eq!(parse_big_attributes(&first, &blocks).unwrap(), list);
+        assert_eq!(parse_big_attributes(&first, &blocks, crate::format::VERSION_NEWEST).unwrap(), list);
         list[1].value.push(0);
         assert!(!attributes_fit(&list));
         assert!(big_attributes_blocks(&list).is_none());
@@ -3486,27 +4018,27 @@ mod tests {
     fn a_damaged_big_list_is_refused() {
         let list = vec![Attribute::new("x", attribute_type::RAW, &unrepeating(10_000, 5))];
         let (first, blocks, _) = big_list(&list);
-        assert!(big_attributes_more(&attributes_block(&[]).unwrap()).is_none(), "a JAA8 is no big list");
-        assert!(parse_big_attributes(&first, &blocks[..1]).is_err(), "a block short");
+        assert!(big_attributes_more(&attributes_block(&[]).unwrap(), crate::format::VERSION_NEWEST).is_none(), "a JAA8 is no big list");
+        assert!(parse_big_attributes(&first, &blocks[..1], crate::format::VERSION_NEWEST).is_err(), "a block short");
         let mut count = first;
         put_u32(&mut count, 12, 3);
-        assert!(big_attributes_more(&count).unwrap().is_err(), "more blocks than its length needs");
+        assert!(big_attributes_more(&count, crate::format::VERSION_NEWEST).unwrap().is_err(), "more blocks than its length needs");
         let mut many = first;
         put_u32(&mut many, 12, ATTRIBUTE_MORE_MAX as u32 + 1);
         put_u32(&mut many, 8, ATTRIBUTES_ROOM_BIG as u32 + BLOCK_SIZE as u32);
-        assert!(big_attributes_more(&many).unwrap().is_err());
+        assert!(big_attributes_more(&many, crate::format::VERSION_NEWEST).unwrap().is_err());
         let mut small = first;
         put_u32(&mut small, 8, (BLOCK_SIZE - BIG_ATTRIBUTES_FIRST) as u32);
-        assert!(big_attributes_more(&small).unwrap().is_err(), "a list one block holds");
+        assert!(big_attributes_more(&small, crate::format::VERSION_NEWEST).unwrap().is_err(), "a list one block holds");
         let mut short = first;
         put_u32(&mut short, 8, 10_000);
-        assert!(parse_big_attributes(&short, &blocks).is_err(), "a length its attribute runs past");
+        assert!(parse_big_attributes(&short, &blocks, crate::format::VERSION_NEWEST).is_err(), "a length its attribute runs past");
         let mut none = first;
         put_pointer(&mut none, BIG_ATTRIBUTES_HEADER, 0, 0);
-        assert!(big_attributes_more(&none).unwrap().is_err(), "a pointer to no block");
+        assert!(big_attributes_more(&none, crate::format::VERSION_NEWEST).unwrap().is_err(), "a pointer to no block");
         let mut counted = first;
         put_u32(&mut counted, 4, 2);
-        assert!(parse_big_attributes(&counted, &blocks).is_err(), "two attributes said, one there");
+        assert!(parse_big_attributes(&counted, &blocks, crate::format::VERSION_NEWEST).is_err(), "two attributes said, one there");
         assert!(parse_attributes(&first).is_err(), "a big list is not read as one block");
     }
 
@@ -3547,10 +4079,10 @@ mod tests {
         inode.attributes = (77, 0xABCD);
         let block = inode.to_block();
         assert_eq!(get_u32(&block, INODE8_ATTRIBUTES_AT), 77);
-        assert_eq!(Inode::parse(&block), inode);
+        assert_eq!(Inode::parse(&block, crate::format::VERSION_NEWEST), inode);
         let mut link = Inode::symlink(b"target", Meta::new(MODE_SYMLINK), 3, 4);
         link.attributes = (5, 6);
-        assert_eq!(Inode::parse(&link.to_block()), link);
+        assert_eq!(Inode::parse(&link.to_block(), crate::format::VERSION_NEWEST), link);
     }
 
     #[test]
@@ -3625,5 +4157,121 @@ mod tests {
         assert_eq!(named("no such type"), None);
         assert_eq!(name_of(u32::from_be_bytes(*b"AB\x01C")), "AB?C");
         assert_eq!(index_key(BOOL, &[1]), Some(alloc::vec![1]));
+    }
+
+    // ---- version 26 (fs-pool-1) ---------------------------------------
+
+    /// The test switch (`HighWindow`), for as long as this lives.
+    struct Window(Option<HighWindow>);
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            set_high_window(self.0.take());
+        }
+    }
+
+    fn window(from: u64, to: u64) -> Window {
+        Window(set_high_window(Some(HighWindow { from, to })))
+    }
+
+    #[test]
+    fn a_record_past_u32_is_a_tfc2_and_one_below_stays_a_tfcr() {
+        let _window = window(1000, 1 << 40);
+        let narrow = CommitRecord { generation: (1 << 32) + 9, blocks: vec![(10, 1), (999, 2)] };
+        let block = narrow.to_block();
+        assert_eq!(get_u32(&block, 0), RECORD_MAGIC);
+        let read = CommitRecord::parse(&block, VERSION_BIG).unwrap();
+        assert_eq!(read.blocks, narrow.blocks);
+        // A TFCR keeps the generation's low word: believed for it alone.
+        assert!(read.is_for((1 << 32) + 9) && read.is_for(9) && !read.is_for(10));
+        let wide = CommitRecord { generation: (1 << 32) + 9, blocks: vec![(10, 1), (1000, 2), (1500, 3)] };
+        let block = wide.to_block();
+        assert_eq!(get_u32(&block, 0), RECORD_MAGIC2);
+        assert_eq!(get_u64(&block, RECORD2_HEADER + 12), 1 << 40, "on the disk past u32");
+        let read = CommitRecord::parse(&block, VERSION_BIG).unwrap();
+        assert_eq!(read.blocks, wide.blocks);
+        assert!(read.is_for((1 << 32) + 9) && !read.is_for(9), "a TFC2 compared whole");
+        assert!(CommitRecord::parse(&block, VERSION_SOCKETS).is_none(), "no TFC2 below 26");
+        // Its CRC covers it.
+        let mut bad = block;
+        bad[RECORD2_HEADER + 3] ^= 1;
+        assert!(CommitRecord::parse(&bad, VERSION_BIG).is_none());
+        // A TFC2 of blocks all below u32 is in no form a writer makes.
+        let mut narrow2 = empty_block();
+        put_u32(&mut narrow2, 0, RECORD_MAGIC2);
+        put_u64(&mut narrow2, 4, 9);
+        put_u32(&mut narrow2, 12, 1);
+        put_pointer(&mut narrow2, RECORD2_HEADER, 10, 1);
+        let crc = block_check(&narrow2[..BLOCK_SIZE - 4]);
+        put_u32(&mut narrow2, BLOCK_SIZE - 4, crc);
+        assert!(CommitRecord::parse(&narrow2, VERSION_BIG).is_none());
+        // What fits each: 510 narrow, 339 wide.
+        assert!(CommitRecord::fits(&vec![(1000, 0); RECORD_MAX2]) && !CommitRecord::fits(&vec![(1000, 0); RECORD_MAX2 + 1]));
+        assert!(CommitRecord::fits(&vec![(999, 0); RECORD_MAX]) && !CommitRecord::fits(&vec![(999, 0); RECORD_MAX + 1]));
+        let full = CommitRecord { generation: 1, blocks: (0..RECORD_MAX2 as u64).map(|n| (1000 + n, n as u32)).collect() };
+        assert_eq!(CommitRecord::parse(&full.to_block(), VERSION_BIG).unwrap().blocks, full.blocks);
+    }
+
+    #[test]
+    fn an_inode_whose_attribute_block_is_past_u32_is_a_jai9() {
+        let _window = window(1000, (1 << 32) + 5);
+        let meta = Meta::new(MODE_FILE);
+        let pointers: Vec<(u64, u32)> = (0..INODE8_POINTERS as u64).map(|n| (2000 + n, n as u32)).collect();
+        for (attributes, magic) in [((999, 7), MAGIC_INODE8), ((1000, 7), MAGIC_INODE9)] {
+            for depth in 0..=4u16 {
+                let count = if depth == 0 { INODE8_POINTERS as u64 } else { Inode::reach8(depth - 1) + 1 };
+                let pointers = pointers[..Inode::pointers8(count, depth)].to_vec();
+                let inode = Inode { attributes, ..Inode::new8(count * 4096, TYPE_FILE, count, depth, pointers.clone(), meta, 3, 4) };
+                let block = inode.to_block();
+                assert_eq!(get_u32(&block, 0), magic);
+                let read = Inode::parse(&block, VERSION_BIG);
+                assert!(read.is_valid() && read.is_v8());
+                assert_eq!((read.attributes, read.depth, read.block_count), (attributes, depth, count));
+                assert_eq!(read.blocks, pointers.iter().map(|p| p.0).collect::<Vec<u64>>());
+                // Levels three and four, and JAI9, are no inode's below 26.
+                let below = Inode::parse(&block, VERSION_SOCKETS);
+                if magic == MAGIC_INODE9 {
+                    assert!(!below.is_valid());
+                } else if depth > max_depth(VERSION_SOCKETS) {
+                    // Kept as it says, for the readers to refuse as damage.
+                    assert_eq!(below.depth, depth);
+                }
+            }
+        }
+        // A link's target and an inline file: 4012 bytes in a JAI9.
+        let link = Inode { attributes: (1000, 1), target: vec![b'x'; INLINE_MAX9], ..Inode::new8(INLINE_MAX9 as u64, TYPE_SYMLINK, 0, 0, Vec::new(), meta, 0, 0) };
+        let read = Inode::parse(&link.to_block(), VERSION_BIG);
+        assert_eq!((read.target.len(), read.attributes), (INLINE_MAX9, (1000, 1)));
+        assert_eq!(Inode::room8(1000), INLINE_MAX9);
+        assert_eq!(Inode::room8(999), INLINE_MAX);
+    }
+
+    #[test]
+    fn a_directory_whose_attribute_block_is_past_u32_is_a_jaf9_of_62_slots() {
+        let _window = window(1000, 1 << 48);
+        let dir = DirMeta { attributes: (1234, 9), ..DirMeta::new(Meta::new(MODE_DIR), 5) };
+        let entries: Vec<DirEntry> = (0..DIR9_ENTRIES).map(|i| DirEntry::new(&format!("f{i}"), 2000 + i as u64, 0, TYPE_FILE)).collect();
+        let block = DirBlock::new8(entries.clone(), 1500, 4, Some(dir)).to_block();
+        assert_eq!(get_u32(&block, 0), MAGIC_DIR9);
+        let read = DirBlock::parse(&block, VERSION_BIG);
+        assert_eq!(read.magic, MAGIC_DIR8, "read as a version-8 block");
+        assert_eq!(read.entries.iter().filter(|e| e.inode != 0).count(), DIR9_ENTRIES);
+        assert_eq!((read.next, read.meta.unwrap().attributes), (1500, (1234, 9)));
+        assert_eq!(dir_meta(&block, VERSION_BIG).unwrap().attributes, (1234, 9));
+        assert_ne!(DirBlock::parse(&block, VERSION_SOCKETS).magic, MAGIC_DIR8, "no directory block below 26");
+        assert_eq!(DirBlock::capacity8(Some(&dir)), DIR9_ENTRIES);
+        assert_eq!(DirBlock::capacity8(Some(&DirMeta { attributes: (999, 9), ..dir })), DIR8_ENTRIES);
+        // Its 63rd slot is no room of a JAF9's.
+        let mut full = entries;
+        full.push(DirEntry::new("one-more", 3000, 0, TYPE_FILE));
+        assert!(!dir_meta_fits(&DirBlock::new8(full, 0, 0, Some(DirMeta { attributes: (999, 9), ..dir })).to_block(), &dir));
+        // A hashed directory's index: JAH9.
+        let mut index = empty_block();
+        put_u32(&mut index, 0, HASH_MAGIC8);
+        put_u32(&mut index, 4, 256);
+        put_dir_meta(&mut index, &dir);
+        assert_eq!(get_u32(&index, 0), HASH_MAGIC9);
+        assert_eq!(dir_meta(&index, VERSION_BIG).unwrap().attributes, (1234, 9));
+        assert!(is_hash8(HASH_MAGIC9, VERSION_BIG) && !is_hash8(HASH_MAGIC9, VERSION_SOCKETS));
     }
 }

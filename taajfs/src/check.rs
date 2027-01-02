@@ -33,16 +33,18 @@ use crate::query::Indexed;
 use crate::format::{
     CommitRecord, block_check, dir_meta, DirMeta, VERSION_DIR_ATTRIBUTES, empty_block, get_pointer, get_u32, map8_chunks, map8_range, map_chunks, map_range,
     valid_buckets, Block, DirBlock, DirEntry, Inode, Superblock, BLOCK_SIZE, FIRST_DATA, HASH8_BUCKETS_MAX,
-    HASH8_HEADER, HASH_HEADER, HASH_MAGIC, HASH_MAGIC8, INDEX8_POINTERS, INDEX_BLOCKS, INODE8_POINTERS, MAGIC,
+    HASH8_HEADER, HASH_HEADER, HASH_MAGIC, INDEX_BLOCKS, MAGIC,
     MAGIC_DIR8, MAP8_HEADER, MAP_HEADER, MAP_MAGIC, MAP_MAGIC8, POINTER, SUPER_A, SUPER_B, SYMLINK_MAX, TYPE_DIR,
     TYPE_FILE, TYPE_SYMLINK, TYPE_SOCKET, VERSION_SOCKETS, VERSION_CHECKSUMS, VERSION_FREE_MAP, TABLE_NAME, TYPE_LINKED, VERSION_LINKS, VERSION_ATTRIBUTES, parse_attributes, VERSION_BIG_ATTRIBUTES, big_attributes_more, parse_big_attributes,
     Attribute, INLINE_MAX, FEATURE_INLINE, VERSION_INLINE, QUOTAS_FILE, FEATURE_QUOTAS, quotas_from_bytes, FEATURE_COMPRESSION, CLUSTER_BLOCKS, marker_of, cluster_stream, INDEX_DIR, NAMES_FILE, VERSION_INDEXES, SNAPSHOTS_DIR, VERSION_SNAPSHOTS, copy_of, MAP_MAGIC9, MAP9_GROUP, map9_groups,
 };
+use crate::format::{is_hash8, max_blocks, max_depth, IndexWalk, Piece, MAP_CHUNKS_MAX, MAX_BLOCKS17, VERSION_BIG};
 use crate::bitmap::Bitmap;
+use crate::jama;
 use crate::volume::{Volume, MAX_DEPTH};
 
 /// A block's number and the CRC32 its pointer carries (0: none).
-pub type Ptr = (u32, u32);
+pub type Ptr = (u64, u32);
 
 /// The most blocks one chain of directory blocks has (the volume's
 /// MAX_DIR_BLOCKS): more is a loop.
@@ -82,10 +84,10 @@ pub enum Kind {
     Indexes,
     /// The copy (version 16, J116) of metadata block `0` is not what was
     /// written; the block is. Repair writes the copy again from it.
-    Copy(u32),
+    Copy(u64),
     /// Metadata block `0` is not what was written, and its copy is: the
     /// walk read the copy. Repair writes the block again from it.
-    Mend(u32),
+    Mend(u64),
     /// The quotas' file (version 18, J117) does not say what the tree
     /// has each owner use, or cannot be read: repair counts again.
     Quotas,
@@ -102,7 +104,7 @@ pub struct Problem {
     /// Where: the path of the entry or directory ("" is the root; "-"
     /// for the free map, which is no path).
     pub path: String,
-    pub block: Option<u32>,
+    pub block: Option<u64>,
     pub what: String,
     pub kind: Kind,
 }
@@ -110,10 +112,10 @@ pub struct Problem {
 /// What a walk meets, in order, for whoever prints it.
 pub enum Event<'a> {
     /// A hashed directory's index: its block, buckets used and in all.
-    HashIndex { depth: usize, block: u32, used: usize, buckets: usize, meta: Option<DirMeta> },
+    HashIndex { depth: usize, block: u64, used: usize, buckets: usize, meta: Option<DirMeta> },
     /// A block of a directory (`first`: the directory's first, which on
     /// version 8 holds its metadata).
-    DirBlock { depth: usize, block: u32, dir: &'a DirBlock, first: bool },
+    DirBlock { depth: usize, block: u64, dir: &'a DirBlock, first: bool },
     /// An entry that is a directory, before what is in it.
     Directory { depth: usize, entry: &'a DirEntry },
     /// A file or a symbolic link, its inode as read, and how many of its
@@ -142,8 +144,8 @@ pub struct Walker<'d, D: BlockDevice> {
     /// The newest time an inode holds.
     pub newest: u64,
     /// Blocks whose owner is wanted (`owners`), and who it is.
-    wanted: BTreeSet<u32>,
-    owners: BTreeMap<u32, String>,
+    wanted: BTreeSet<u64>,
+    owners: BTreeMap<u64, String>,
     /// Hard links (J109): each number named, and the paths of its names;
     /// each file in the inode table, its link count and path; the
     /// number of the table's file being walked.
@@ -190,7 +192,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     pub fn new(device: &'d mut D, sb: Superblock) -> Walker<'d, D> {
         Walker {
             device,
-            reached: Bitmap::new(sb.total_blocks as usize),
+            reached: Bitmap::new(sb.total_blocks),
             sb,
             verify_data: true,
             problems: Vec::new(),
@@ -221,7 +223,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// How many blocks the tree reaches.
     pub fn reached_count(&self) -> u64 {
-        u64::from(self.reached.count())
+        self.reached.count()
     }
 
     /// The device the walk reads.
@@ -230,8 +232,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     }
 
     /// Whether the walk so far reached block `number`.
-    pub fn is_reached(&self, number: u32) -> bool {
-        self.reached.get(number as usize) == Some(true)
+    pub fn is_reached(&self, number: u64) -> bool {
+        self.reached.get(number) == Some(true)
     }
 
     /// Whether the volume may hold sockets' nodes (version 25).
@@ -243,7 +245,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         self.sb.version >= VERSION_CHECKSUMS
     }
 
-    fn problem(&mut self, depth: usize, path: &str, block: Option<u32>, what: String, kind: Kind, visit: &mut dyn FnMut(Event)) {
+    fn problem(&mut self, depth: usize, path: &str, block: Option<u64>, what: String, kind: Kind, visit: &mut dyn FnMut(Event)) {
         let problem = Problem { path: path.to_string(), block, what, kind };
         visit(Event::Problem { depth, problem: &problem });
         self.problems.push(problem);
@@ -280,9 +282,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         }
         let copy = copy_of(total, number);
         let seen = self.is_reached(copy);
-        self.reached.set(copy as usize, true);
+        self.reached.set(copy, true);
         if let Some(tree) = &mut self.tree {
-            tree.set(copy as usize, true);
+            tree.set(copy, true);
         }
         if seen && primary.is_ok() {
             return primary;
@@ -309,13 +311,13 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
 
     /// Marks block `number` reached by `path`; false if it was already -
     /// by another file, or another directory.
-    fn mark(&mut self, number: u32, path: &str) -> bool {
+    fn mark(&mut self, number: u64, path: &str) -> bool {
         if self.wanted.contains(&number) {
             self.owners.entry(number).or_insert_with(|| path.to_string());
         }
-        let first = self.reached.set(number as usize, true);
+        let first = self.reached.set(number, true);
         match &mut self.tree {
-            Some(tree) => tree.set(number as usize, true),
+            Some(tree) => tree.set(number, true),
             None => first,
         }
     }
@@ -348,7 +350,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         let snapshots = core::mem::take(&mut self.snapshots);
         let counts = (self.files, self.directories, self.links);
         for (name, root) in snapshots {
-            self.tree = Some(Bitmap::new(self.sb.total_blocks as usize));
+            self.tree = Some(Bitmap::new(self.sb.total_blocks));
             (self.has_indexes, self.attributes) = (false, Vec::new());
             let before = self.problems.len();
             if self.directory(root, "", 0, &mut |_| {}) {
@@ -395,11 +397,14 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         };
         self.dir_attributes(&block, path, depth, visit);
         let magic = get_u32(&block, 0);
-        if magic != HASH_MAGIC && magic != HASH_MAGIC8 {
+        // (A JAH9 index, version 26, is a JAH8 one but for where it
+        // names the directory's attribute block.)
+        let eight = is_hash8(magic, self.sb.version);
+        if magic != HASH_MAGIC && !eight {
             return self.chain(first, Some(block), path, depth, true, visit);
         }
         let count = get_u32(&block, 4) as usize;
-        let fits = if magic == HASH_MAGIC8 {
+        let fits = if eight {
             self.eight() && count <= HASH8_BUCKETS_MAX
         } else {
             self.sb.version >= VERSION_FREE_MAP
@@ -413,13 +418,13 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             return false;
         }
         let buckets: Vec<Ptr> = (0..count)
-            .map(|b| match magic {
-                HASH_MAGIC8 => get_pointer(&block, HASH8_HEADER + POINTER * b).unwrap_or((u32::MAX, 0)),
-                _ => (get_u32(&block, HASH_HEADER + 4 * b), 0),
+            .map(|b| match eight {
+                true => get_pointer(&block, HASH8_HEADER + POINTER * b, self.sb.version).unwrap_or((u64::from(u32::MAX), 0)),
+                false => (u64::from(get_u32(&block, HASH_HEADER + 4 * b)), 0),
             })
             .collect();
         let used = buckets.iter().filter(|b| b.0 != 0).count();
-        visit(Event::HashIndex { depth, block: first.0, used, buckets: count, meta: dir_meta(&block) });
+        visit(Event::HashIndex { depth, block: first.0, used, buckets: count, meta: dir_meta(&block, self.sb.version) });
         for bucket in buckets.into_iter().filter(|b| b.0 != 0) {
             self.chain(bucket, None, path, depth, false, visit);
         }
@@ -433,7 +438,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// kept - not the directory removed, as a file whose attribute block
     /// is damaged is, which would lose all under it.
     fn dir_attributes(&mut self, first: &Block, path: &str, depth: usize, visit: &mut dyn FnMut(Event)) {
-        let Some(DirMeta { attributes: (number, check), .. }) = dir_meta(first) else { return };
+        let Some(DirMeta { attributes: (number, check), .. }) = dir_meta(first, self.sb.version) else { return };
         if number == 0 {
             return;
         }
@@ -454,9 +459,9 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// version 24 those a big one names, bytes of the list. Its
     /// attributes and how many blocks they take; or the block that is
     /// wrong, and why.
-    fn attribute_list(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<(Vec<Attribute>, u64), (Option<u32>, String)> {
+    fn attribute_list(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<(Vec<Attribute>, u64), (Option<u64>, String)> {
         let block = self.attribute_block((number, check), path)?;
-        let Some(more) = big_attributes_more(&block) else {
+        let Some(more) = big_attributes_more(&block, self.sb.version) else {
             let list = parse_attributes(&block).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
             return Ok((list, 1));
         };
@@ -468,13 +473,13 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
         for &pointer in &more {
             blocks.push(self.attribute_block(pointer, path)?);
         }
-        let list = parse_big_attributes(&block, &blocks).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
+        let list = parse_big_attributes(&block, &blocks, self.sb.version).map_err(|why| (Some(number), format!("its attribute block: {why}")))?;
         Ok((list, 1 + more.len() as u64))
     }
 
     /// One block of an attribute list: in the volume, read through its
     /// check, and no other's.
-    fn attribute_block(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, (Option<u32>, String)> {
+    fn attribute_block(&mut self, (number, check): Ptr, path: &str) -> core::result::Result<Block, (Option<u64>, String)> {
         if number < FIRST_DATA || number >= self.sb.total_blocks {
             return Err((Some(number), format!("its attribute block, {number}, is outside the volume")));
         }
@@ -514,7 +519,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                     }
                 },
             };
-            let dir = DirBlock::parse(&block);
+            let dir = DirBlock::parse(&block, self.sb.version);
             if dir.magic != MAGIC && !(dir.magic == MAGIC_DIR8 && self.eight()) {
                 self.problem(depth, path, Some(next.0), format!("block {} is not a directory block{lost}", next.0), kind, visit);
                 return !(first && whole);
@@ -610,7 +615,12 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             TYPE_SOCKET if self.sockets() => self.file(entry, &path, at, visit),
             TYPE_LINKED if links => {
                 visit(Event::Linked { depth, entry });
-                self.named.entry(entry.inode).or_default().push(path);
+                // (A number past u32 is none the inode table holds: its
+                // names are hex u32s. No version-8 pointer reads as one.)
+                match u32::try_from(entry.inode) {
+                    Ok(number) => self.named.entry(number).or_default().push(path),
+                    Err(_) => self.problem(at, &path, Some(entry.inode), "a name for a file number past what the inode table holds".into(), Kind::Damaged, visit),
+                }
             }
             kind => self.problem(at, &path, Some(entry.inode), format!("an entry of a kind this volume does not hold ({kind})"), Kind::Damaged, visit),
         }
@@ -733,7 +743,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, Some(entry.inode), format!("its inode, block {}, is another name's too", entry.inode), Kind::Damaged, visit);
             return;
         }
-        let inode = Inode::parse(&raw);
+        let inode = Inode::parse(&raw, self.sb.version);
         let valid = inode.is_valid() && (!inode.is_v8() || self.eight());
         if !valid {
             visit(Event::File { depth: depth - 1, entry, inode: &inode, holes: 0 });
@@ -791,8 +801,11 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             self.problem(depth, path, Some(entry.inode), format!("the directory says a {}, its inode a {}", says(entry.kind), says(inode.kind)), Kind::Damaged, visit);
             return;
         }
+        // (What its inode holds of a target or an inline file: JAI9's 4012
+        // bytes where its attribute block is past u32, else JAI8's 4016.)
+        let room = Inode::room8(inode.attributes.0);
         if inode.kind == TYPE_SYMLINK {
-            if inode.size == 0 || inode.size as usize > SYMLINK_MAX || inode.block_count != 0 {
+            if inode.size == 0 || inode.size > room.min(SYMLINK_MAX) as u64 || inode.block_count != 0 {
                 self.problem(depth, path, Some(entry.inode), format!("a symbolic link of {} bytes and {} blocks", inode.size, inode.block_count), Kind::Damaged, visit);
                 return;
             }
@@ -802,8 +815,8 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 return;
             }
         } else if inode.inline.is_some() {
-            if inode.size > INLINE_MAX as u64 {
-                self.problem(depth, path, Some(entry.inode), format!("an inline file of {} bytes, more than its inode holds ({INLINE_MAX})", inode.size), Kind::Inline, visit);
+            if inode.size > room.min(INLINE_MAX) as u64 {
+                self.problem(depth, path, Some(entry.inode), format!("an inline file of {} bytes, more than its inode holds ({})", inode.size, room.min(INLINE_MAX)), Kind::Inline, visit);
                 return;
             }
         } else if inode.size > inode.block_count.saturating_mul(BLOCK_SIZE as u64) {
@@ -818,7 +831,7 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
     /// The index and data blocks of a file, each marked reached, checked
     /// and - `verify_data` - its data read through its check. How many
     /// holes; or the block that is wrong, and why.
-    fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u32>, String)> {
+    fn layout(&mut self, inode: &Inode, path: &str) -> core::result::Result<u64, (Option<u64>, String)> {
         // Its attribute block (version 10): read through its check, of
         // its kind, and its own.
         let (number, check) = inode.attributes;
@@ -843,70 +856,78 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
             return Ok(0);
         }
         let count = inode.block_count;
-        let mut data: Vec<Ptr> = Vec::new();
+        let mut data = DataWalk { compression: self.sb.features() & FEATURE_COMPRESSION != 0, ..DataWalk::default() };
         if !inode.is_v8() {
             if !inode.is_big() {
-                data = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                let pointers: Vec<Ptr> = inode.blocks.iter().map(|&b| (b, 0)).collect();
+                self.data_run(&mut data, &pointers, path)?;
             } else {
                 if count > (inode.slots() * INDEX_BLOCKS) as u64 || inode.blocks.len() as u64 != count.div_ceil(INDEX_BLOCKS as u64) {
                     return Err((None, format!("it says it has {count} blocks, which its index cannot")));
                 }
-                for &index in &inode.blocks {
+                for (i, &index) in inode.blocks.iter().enumerate() {
                     let block = self.read((index, 0)).map_err(|why| (Some(index), format!("an index block: {why}")))?;
                     if !self.mark(index, path) {
                         return Err((Some(index), format!("its index block {index} is another file's too")));
                     }
-                    let here = (count as usize - data.len()).min(INDEX_BLOCKS);
-                    data.extend((0..here).map(|i| (get_u32(&block, i * 4), 0)));
+                    let here = (count - i as u64 * INDEX_BLOCKS as u64).min(INDEX_BLOCKS as u64) as usize;
+                    let pointers: Vec<Ptr> = (0..here).map(|i| (u64::from(get_u32(&block, i * 4)), 0)).collect();
+                    self.data_run(&mut data, &pointers, path)?;
                 }
             }
         } else {
             let depth = u32::from(inode.depth);
-            let per = INDEX8_POINTERS as u64;
-            if depth > 2 || count > INODE8_POINTERS as u64 * per.pow(depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
+            if inode.depth > max_depth(self.sb.version) || count > Inode::reach8(inode.depth) || inode.blocks.len() != Inode::pointers8(count, inode.depth) {
                 return Err((None, format!("it says it has {count} blocks under {depth} levels of index, which its pointers cannot")));
             }
-            let mut level: Vec<Ptr> = inode.blocks.iter().copied().zip(inode.checks.iter().copied()).collect();
-            for below in (0..depth).rev() {
-                let wanted = count.div_ceil(per.pow(below)) as usize;
-                let mut next = Vec::with_capacity(wanted);
-                for &pointer in &level {
-                    let here = (wanted - next.len()).min(INDEX8_POINTERS);
-                    if pointer.0 == 0 {
-                        next.resize(next.len() + here, (0, 0));
-                        continue;
+            // Down the index a block at a time (fs-pool-1): memory for
+            // its depth, not for the file's pointers.
+            let mut walk = IndexWalk::new(inode);
+            while let Some(piece) = walk.next() {
+                match piece {
+                    Piece::Index { pointer, entries } => {
+                        let block = self.read_meta(pointer, path).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
+                        if !self.mark(pointer.0, path) {
+                            return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
+                        }
+                        let pointers = (0..entries)
+                            .map(|i| get_pointer(&block, i * POINTER, self.sb.version).ok_or((Some(pointer.0), format!("index block {} names a block past the volume", pointer.0))))
+                            .collect::<core::result::Result<Vec<Ptr>, _>>()?;
+                        walk.enter(pointers);
                     }
-                    let block = self.read_meta(pointer, path).map_err(|why| (Some(pointer.0), format!("an index block: {why}")))?;
-                    if !self.mark(pointer.0, path) {
-                        return Err((Some(pointer.0), format!("its index block {} is another file's too", pointer.0)));
-                    }
-                    for i in 0..here {
-                        let p = get_pointer(&block, i * POINTER).ok_or((Some(pointer.0), format!("index block {} names a block past the volume", pointer.0)))?;
-                        next.push(p);
-                    }
+                    Piece::Data { pointers, .. } => self.data_run(&mut data, &pointers, path)?,
+                    Piece::Hole { count, .. } => self.data_hole(&mut data, count)?,
                 }
-                level = next;
             }
-            data = level;
         }
-        // Compressed clusters (J117): each of its shape, and - reading the
-        // data - its stream whole.
-        let compression = self.sb.features() & FEATURE_COMPRESSION != 0;
-        if compression {
-            self.clusters(&data)?;
+        // The last compressed cluster, perhaps of fewer slots.
+        if !data.cluster.is_empty() {
+            let cluster = core::mem::take(&mut data.cluster);
+            self.cluster(data.at, &cluster)?;
         }
-        let mut holes = 0;
-        for &(number, check) in &data {
+        Ok(data.holes)
+    }
+
+    /// A run of a file's data pointers, the next in order: each marked
+    /// reached, checked and - `verify_data` - read through its check;
+    /// each, compressed, a slot of its cluster.
+    fn data_run(&mut self, data: &mut DataWalk, pointers: &[Ptr], path: &str) -> core::result::Result<(), (Option<u64>, String)> {
+        if data.compression {
+            for &pointer in pointers {
+                self.data_run_cluster(data, pointer)?;
+            }
+        }
+        for &(number, check) in pointers {
             if number == 0 && check != 0 {
-                if compression && marker_of((number, check)).is_some() {
+                if data.compression && marker_of((number, check)).is_some() {
                     continue;
                 }
                 return Err((None, format!("a hole with a check, {check:#x}")));
             }
             if number == 0 {
-                holes += 1;
-                if let Some(kept) = &mut self.keeping {
-                    kept.extend_from_slice(&[0; BLOCK_SIZE]);
+                data.holes += 1;
+                if self.keeping.is_some() {
+                    self.keep_zeros(1)?;
                 }
                 continue;
             }
@@ -926,39 +947,93 @@ impl<'d, D: BlockDevice> Walker<'d, D> {
                 self.read((number, check)).map_err(|why| (Some(number), format!("a data block: {why}")))?;
             }
         }
-        Ok(holes)
+        Ok(())
+    }
+
+    /// A hole of `count` blocks in a file read whole (`keeping`): damage.
+    /// The files read whole - the indexes (`write_tree`, which refuses a
+    /// node never written) and the quotas (`write_whole`, every block
+    /// written) - are written without holes, so a hole in one is not
+    /// something TaajFS wrote, and keeping its zeros would let a damaged
+    /// inode that says 2^40 blocks of holes take 4 PiB of memory: what a
+    /// file read whole holds is then each a block the walk reached.
+    fn keep_zeros(&mut self, count: u64) -> core::result::Result<(), (Option<u64>, String)> {
+        Err((None, format!("a hole of {count} blocks in a file read whole, which is written without holes")))
+    }
+
+    /// `count` data blocks under a hole of the index: holes, and - the
+    /// file compressed - slots of no cluster, the whole clusters among
+    /// them passed over without a slot each.
+    fn data_hole(&mut self, data: &mut DataWalk, count: u64) -> core::result::Result<(), (Option<u64>, String)> {
+        data.holes += count;
+        if self.keeping.is_some() {
+            self.keep_zeros(count)?;
+        }
+        if !data.compression {
+            return Ok(());
+        }
+        let mut left = count;
+        while left > 0 && !data.cluster.is_empty() {
+            self.data_run_cluster(data, (0, 0))?;
+            left -= 1;
+        }
+        let whole = left / CLUSTER_BLOCKS as u64 * CLUSTER_BLOCKS as u64;
+        data.at += whole;
+        for _ in whole..left {
+            self.data_run_cluster(data, (0, 0))?;
+        }
+        Ok(())
+    }
+
+    /// One more slot of the cluster under way.
+    fn data_run_cluster(&mut self, data: &mut DataWalk, pointer: Ptr) -> core::result::Result<(), (Option<u64>, String)> {
+        data.cluster.push(pointer);
+        if data.cluster.len() == CLUSTER_BLOCKS {
+            let cluster = core::mem::take(&mut data.cluster);
+            self.cluster(data.at, &cluster)?;
+            data.at += CLUSTER_BLOCKS as u64;
+        }
+        Ok(())
     }
 }
 
+/// A walk of a file's data pointers, so far (`Walker::layout`): the
+/// holes, and - the volume compressing - the slots of the cluster under
+/// way and where it starts.
+#[derive(Default)]
+struct DataWalk {
+    compression: bool,
+    holes: u64,
+    cluster: Vec<Ptr>,
+    at: u64,
+}
+
 impl<D: BlockDevice> Walker<'_, D> {
-    /// The compressed clusters among a file's data pointers `data`: in
-    /// each cluster of CLUSTER_BLOCKS slots (the last perhaps fewer), a
+    /// A compressed cluster (J117) among a file's data pointers, at data
+    /// block `at`: CLUSTER_BLOCKS slots (the last perhaps fewer), a
     /// marker only last, after the stream's m blocks, and as many markers
     /// as the rest, each saying m; the stream decompressing, when data is
     /// verified.
-    fn clusters(&mut self, data: &[Ptr]) -> core::result::Result<(), (Option<u32>, String)> {
-        for (c, slots) in data.chunks(CLUSTER_BLOCKS).enumerate() {
-            let at = c * CLUSTER_BLOCKS;
-            let Some(m) = slots.last().copied().and_then(marker_of) else {
-                if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
-                    return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i)));
-                }
-                continue;
-            };
-            if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
-                return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+    fn cluster(&mut self, at: u64, slots: &[Ptr]) -> core::result::Result<(), (Option<u64>, String)> {
+        let Some(m) = slots.last().copied().and_then(marker_of) else {
+            if let Some(i) = slots.iter().position(|&p| marker_of(p).is_some()) {
+                return Err((None, format!("data block {} is a compressed cluster's marker, in a cluster that is not one", at + i as u64)));
             }
-            if self.verify_data {
-                let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
-                for &pointer in &slots[..m] {
-                    if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
-                        return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
-                    }
-                    let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
-                    raw.extend_from_slice(&block);
+            return Ok(());
+        };
+        if m >= slots.len() || slots[..m].iter().any(|p| p.0 == 0) || slots[m..].iter().any(|&p| marker_of(p) != Some(m)) {
+            return Err((None, format!("the compressed cluster at data block {at} is not of a compressed cluster's shape")));
+        }
+        if self.verify_data {
+            let mut raw = Vec::with_capacity(m * BLOCK_SIZE);
+            for &pointer in &slots[..m] {
+                if pointer.0 < FIRST_DATA || pointer.0 >= self.sb.total_blocks {
+                    return Err((Some(pointer.0), format!("a data block, {}, is outside the volume", pointer.0)));
                 }
-                cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
+                let block = self.read(pointer).map_err(|why| (Some(pointer.0), format!("a compressed block: {why}")))?;
+                raw.extend_from_slice(&block);
             }
+            cluster_stream(&raw, slots.len()).map_err(|why| (Some(slots[0].0), why))?;
         }
         Ok(())
     }
@@ -968,21 +1043,50 @@ impl<D: BlockDevice> Walker<'_, D> {
 #[derive(Debug, Clone, Copy)]
 pub struct Slot {
     pub letter: char,
-    pub number: u32,
+    pub number: u64,
     pub sb: Option<Superblock>,
 }
 
 /// The free map on the disk, read: the blocks it marks, its own blocks.
 pub struct Map {
     pub(crate) marked: Bitmap,
-    pub blocks: Vec<u32>,
+    pub blocks: Vec<u64>,
     pub eight: bool,
+    /// A JAMA map (version 26, `jama`): its shape.
+    pub radix: Option<Radix>,
+}
+
+/// A JAMA map's shape, as `tfstool dump` tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Radix {
+    /// Its root's level.
+    pub height: u16,
+    /// Its nodes below the root.
+    pub nodes: u64,
+    /// Its leaves that are not holes, and how many a volume this size has.
+    pub leaves: u64,
+    pub of: u64,
 }
 
 impl Map {
     /// Whether the map marks block `number` in use.
-    pub fn is_marked(&self, number: u32) -> bool {
-        self.marked.get(number as usize) == Some(true)
+    pub fn is_marked(&self, number: u64) -> bool {
+        self.marked.get(number) == Some(true)
+    }
+
+    /// The map against what `walker` reached, the superblocks and the
+    /// map's own blocks: those in use that the map says are free, in
+    /// order, and how many it marks that nothing reaches (lost). Page by
+    /// page, so in memory and time as the used part of the volume, not
+    /// its size.
+    pub fn against<D: BlockDevice>(&self, walker: &Walker<'_, D>) -> (Vec<u64>, u64) {
+        let mut expected = walker.reached.clone();
+        for number in [SUPER_A, SUPER_B].into_iter().chain(self.blocks.iter().copied()) {
+            expected.set(number, true);
+        }
+        let unmarked = self.marked.freed_since(&expected);
+        let lost = expected.freed_since(&self.marked).len() as u64;
+        (unmarked, lost)
     }
 }
 
@@ -990,7 +1094,7 @@ impl Map {
 /// through its checks.
 pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<Map, String> {
     let total = sb.total_blocks;
-    let read = |device: &mut D, number: u32, check: u32| -> core::result::Result<Block, String> {
+    let read = |device: &mut D, number: u64, check: u32| -> core::result::Result<Block, String> {
         if !(FIRST_DATA..total).contains(&number) {
             return Err(format!("block {number} is outside the volume"));
         }
@@ -1004,6 +1108,26 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     let index_number = sb.free_map();
     let index = read(device, index_number, sb.map_check)?;
     let magic = get_u32(&index, 0);
+    // Version 26's radix map: every rule of its one form (`jama::read`).
+    if magic == jama::MAP_MAGICA {
+        if sb.version < VERSION_BIG {
+            return Err(format!("block {index_number} is a radix map's root, below version 26"));
+        }
+        let mut marked = Bitmap::new(total);
+        let mut read_all = |pointers: &[(u64, u32)]| pointers.iter().map(|&(number, check)| read(device, number, check)).collect();
+        let tree = jama::read((index_number, sb.map_check), &index, total, &mut marked, &mut read_all, &|why: &'static str| why.to_string())?;
+        let mut blocks: Vec<u64> = core::iter::once(index_number).chain(tree.blocks().map(|(number, _)| number)).collect();
+        if sb.copies() {
+            let copies: Vec<u64> = blocks.iter().map(|&number| copy_of(total, number)).collect();
+            blocks.extend(copies);
+        }
+        let radix = Radix { height: tree.height, nodes: tree.nodes.len() as u64, leaves: tree.leaves.len() as u64, of: jama::leaves(total) };
+        return Ok(Map { marked, blocks, eight: true, radix: Some(radix) });
+    }
+    // JAM9 reaches MAX_BLOCKS17: a bigger volume's map is JAMA.
+    if total > MAX_BLOCKS17 {
+        return Err(format!("block {index_number} is not a radix map's root, which a volume this size has"));
+    }
     let eight = (magic == MAP_MAGIC8 || magic == MAP_MAGIC9) && sb.version >= VERSION_CHECKSUMS;
     if !eight && magic != MAP_MAGIC {
         return Err(format!("block {index_number} is not a free map's index"));
@@ -1015,38 +1139,43 @@ pub fn read_map<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result
     if eight && two != (magic == MAP_MAGIC9) {
         return Err(format!("block {index_number} is a free map's index of the wrong layout for a volume this size"));
     }
+    // (The layout before version 8 names at most MAP_CHUNKS_MAX: a
+    // volume bigger than that has none of it.)
+    if !eight && chunks > MAP_CHUNKS_MAX {
+        return Err(format!("block {index_number} is a free map's index of a layout too small for a volume this size"));
+    }
     if get_u32(&index, 4) as usize != chunks {
         return Err(format!("its index says {} chunks; a volume this size has {chunks}", get_u32(&index, 4)));
     }
     let range = |chunk| if eight { map8_range(chunk) } else { map_range(chunk) };
-    let mut marked = Bitmap::new(total as usize);
+    let mut marked = Bitmap::new(total);
     let header = if eight { MAP8_HEADER } else { MAP_HEADER };
     marked.read_bits(range(0), &index[header..]).map_err(|()| "it marks a block past the end".to_string())?;
     let mut blocks = vec![index_number];
     let mut groups = Vec::new();
     for group in 0..if two { map9_groups(chunks) } else { 0 } {
-        let (number, check) = get_pointer(&index, 16 + POINTER * group).unwrap_or((u32::MAX, 0));
+        let (number, check) = get_pointer(&index, 16 + POINTER * group, sb.version).unwrap_or((u64::from(u32::MAX), 0));
         groups.push(read(device, number, check)?);
         blocks.push(number);
     }
     for chunk in 1..=chunks {
         let (number, check) = if two {
-            get_pointer(&groups[(chunk - 1) / MAP9_GROUP], POINTER * ((chunk - 1) % MAP9_GROUP)).unwrap_or((u32::MAX, 0))
+            get_pointer(&groups[(chunk - 1) / MAP9_GROUP], POINTER * ((chunk - 1) % MAP9_GROUP), sb.version).unwrap_or((u64::from(u32::MAX), 0))
         } else if eight {
-            get_pointer(&index, 16 + POINTER * (chunk - 1)).unwrap_or((u32::MAX, 0))
+            get_pointer(&index, 16 + POINTER * (chunk - 1), sb.version).unwrap_or((u64::from(u32::MAX), 0))
         } else {
-            (get_u32(&index, 16 + 4 * (chunk - 1)), 0)
+            (u64::from(get_u32(&index, 16 + 4 * (chunk - 1))), 0)
         };
         let block = read(device, number, check)?;
-        marked.read_bits(range(chunk), &block).map_err(|()| "it marks a block past the end".to_string())?;
+        marked.read_bits(range(chunk as u64), &block).map_err(|()| "it marks a block past the end".to_string())?;
         blocks.push(number);
     }
     // (Version 16: each with its copy.)
     if sb.copies() {
-        let copies: Vec<u32> = blocks.iter().map(|&number| copy_of(total, number)).collect();
+        let copies: Vec<u64> = blocks.iter().map(|&number| copy_of(total, number)).collect();
         blocks.extend(copies);
     }
-    Ok(Map { marked, blocks, eight })
+    Ok(Map { marked, blocks, eight, radix: None })
 }
 
 /// What a check found.
@@ -1055,7 +1184,7 @@ pub struct Report {
     /// Which of `slots` is live: the newest valid one.
     pub live: usize,
     pub version: u32,
-    pub total: u32,
+    pub total: u64,
     pub problems: Vec<Problem>,
     pub files: u64,
     pub directories: u64,
@@ -1086,7 +1215,7 @@ pub struct Report {
     /// block of a record it passed over (taajfs-fallback-1). Not a
     /// problem - the map is safe - and a repair keeps them marked; said,
     /// so an admin knows of the bad sectors.
-    pub kept_out: Vec<u32>,
+    pub kept_out: Vec<u64>,
 }
 
 impl Report {
@@ -1127,7 +1256,7 @@ pub const RECORD_TRIES: u32 = 4;
 /// loses one commit at most, where refusing would leave the volume - the
 /// system's own - unmountable at every boot (taajfs-fallback-1). The Err
 /// is for the words the mount and fsck say.
-pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u32, crate::device::DeviceError)> {
+pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::result::Result<bool, (u64, crate::device::DeviceError)> {
     let Some((number, check)) = sb.record() else {
         return Ok(true);
     };
@@ -1135,7 +1264,7 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
         return Ok(false);
     }
     let mut block = empty_block();
-    let read = |device: &mut D, number: u32, block: &mut Block| {
+    let read = |device: &mut D, number: u64, block: &mut Block| {
         let mut last = None;
         for _ in 0..RECORD_TRIES {
             match device.read_block(number, block) {
@@ -1154,10 +1283,10 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
     if !read(device, number, &mut block)? || block_check(&block) != check {
         return Ok(false);
     }
-    let Some(record) = CommitRecord::parse(&block) else {
+    let Some(record) = CommitRecord::parse(&block, sb.version) else {
         return Ok(false);
     };
-    if record.generation != sb.generation {
+    if !record.is_for(sb.generation) {
         return Ok(false);
     }
     for &(number, check) in record.blocks.iter() {
@@ -1178,7 +1307,7 @@ pub fn record_read<D: BlockDevice>(device: &mut D, sb: &Superblock) -> core::res
 /// device did not give (`record_read`'s Err), that block and why, in
 /// words: the mount and fsck say it as a fallback, and the mount keeps
 /// the block out of use - a bad sector (taajfs-fallback-1).
-pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<(u32, String)>) {
+pub fn live_slot<D: BlockDevice>(device: &mut D, a: &Superblock, b: &Superblock) -> (usize, Option<(u64, String)>) {
     let (newer, older) = if b.generation > a.generation { (1, 0) } else { (0, 1) };
     let sbs = [a, b];
     let newer_read = record_read(device, sbs[newer]);
@@ -1212,7 +1341,7 @@ struct Watched<'a, D: BlockDevice> {
 }
 
 impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> core::result::Result<(), crate::device::DeviceError> {
         let result = self.inner.read_block(number, buffer);
         if let Err(error) = &result {
             // A seal that does not hold is damage, as a checksum is.
@@ -1222,7 +1351,7 @@ impl<D: BlockDevice> BlockDevice for Watched<'_, D> {
         }
         result
     }
-    fn write_block(&mut self, _: u32, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
+    fn write_block(&mut self, _: u64, _: &Block) -> core::result::Result<(), crate::device::DeviceError> {
         Err(crate::device::DeviceError::new("a check writes nothing"))
     }
     fn flush(&mut self) -> core::result::Result<(), crate::device::DeviceError> {
@@ -1289,12 +1418,21 @@ pub fn slots_why<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot;
 
 /// `slots_why`, and the block of a passed-over record that did not read
 /// (`live_slot`), which a mount keeps out of use and so does a repair.
-fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>, Option<u32>), String> {
+fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2], usize, Option<String>, Option<u64>), String> {
     let mut slots = [Slot { letter: 'A', number: SUPER_A, sb: None }, Slot { letter: 'B', number: SUPER_B, sb: None }];
     for slot in slots.iter_mut() {
         let mut block = empty_block();
         if device.read_block(slot.number, &mut block).is_ok() && Superblock::block_is_valid(&block) {
             slot.sb = Some(Superblock::parse(&block));
+        }
+    }
+    // A slot of more blocks than this code makes or mounts (version 26
+    // may say up to MAX_BLOCKS26; `max_blocks` is what its maps reach
+    // here): refused, as a mount refuses it (BadSize) - its walk would
+    // need a map of that many bits.
+    for sb in slots.iter().filter_map(|slot| slot.sb) {
+        if sb.total_blocks > max_blocks(sb.version) {
+            return Err(format!("a volume of {} blocks, more than this code mounts or checks ({})", sb.total_blocks, max_blocks(sb.version)));
         }
     }
     let live = match (slots[0].sb, slots[1].sb) {
@@ -1327,7 +1465,7 @@ fn slots_pick<D: BlockDevice>(device: &mut D) -> core::result::Result<([Slot; 2]
 
 /// What a mount that fell back says (fs's console, fsck's line): the
 /// slot taken, the slot passed over, and why.
-pub fn fallback_words(taken: char, taken_generation: u32, passed: char, passed_generation: u32, why: &str) -> String {
+pub fn fallback_words(taken: char, taken_generation: u64, passed: char, passed_generation: u64, why: &str) -> String {
     let lost = if passed_generation > taken_generation { format!(" - what slot {passed}'s commit changed is lost,") } else { String::from(" -") };
     format!("slot {taken} (generation {taken_generation}) taken, not slot {passed} (generation {passed_generation}): {why}{lost} and the next commit writes over slot {passed}")
 }
@@ -1368,19 +1506,19 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
             problems.push(Problem { path: QUOTAS_FILE.into(), block: None, what, kind: Kind::Quotas });
         }
     }
-    reached.set(SUPER_A as usize, true);
-    reached.set(SUPER_B as usize, true);
+    reached.set(SUPER_A, true);
+    reached.set(SUPER_B, true);
     // The live commit's record (version 22): the map keeps it used.
     if let Some((record, _)) = sb.record() {
-        reached.set(record as usize, true);
+        reached.set(record, true);
     }
     // A block of the passed-over record that did not read: kept out of
     // use, as the mount keeps it - reached, so a repair keeps it marked.
-    let mut kept_out: Vec<u32> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
+    let mut kept_out: Vec<u64> = bad.filter(|&number| number < sb.total_blocks).into_iter().collect();
     for &number in &kept_out {
-        reached.set(number as usize, true);
+        reached.set(number, true);
     }
-    let mut in_use = u64::from(reached.count());
+    let mut in_use = reached.count();
 
     // The free map against the tree.
     if sb.free_map() != 0 {
@@ -1390,19 +1528,11 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 in_use += map.blocks.len() as u64;
                 let mut expected = reached.clone();
                 for &number in &map.blocks {
-                    expected.set(number as usize, true);
+                    expected.set(number, true);
                 }
-                let mut leaked = Vec::new();
-                let mut unmarked = BTreeSet::new();
-                for n in 0..sb.total_blocks as usize {
-                    match (map.marked.get(n), expected.get(n)) {
-                        (Some(true), Some(false)) => leaked.push(n as u32),
-                        (Some(false), Some(true)) => {
-                            unmarked.insert(n as u32);
-                        }
-                        _ => {}
-                    }
-                }
+                // Compared page by page: those either has in use only.
+                let mut leaked = expected.freed_since(&map.marked);
+                let unmarked: BTreeSet<u64> = map.marked.freed_since(&expected).into_iter().collect();
                 // Damage hides what is under it: its blocks are not
                 // reached, and are not lost but the damage's own - and
                 // repair, writing the map again, frees them anyway.
@@ -1414,7 +1544,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
                 leaked.retain(|&number| match device.read_block(number, &mut block) {
                     Err(error) if error.what != crate::seal::SEAL_FAILED && error.what != crate::seal::KEY_ABSENT => {
                         kept_out.push(number);
-                        reached.set(number as usize, true);
+                        reached.set(number, true);
                         false
                     }
                     _ => true,
@@ -1485,7 +1615,7 @@ pub fn check<D: BlockDevice>(device: &mut D) -> core::result::Result<Report, Str
 }
 
 /// Block numbers as ranges: "3-7, 12, 40-41", the first few.
-fn ranges(numbers: &[u32]) -> String {
+fn ranges(numbers: &[u64]) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut i = 0;
     while i < numbers.len() && out.len() < 8 {
@@ -1669,8 +1799,11 @@ pub fn repair<D: BlockDevice>(mut device: D) -> core::result::Result<(D, Vec<Str
             if failed.is_some() || removed.iter().any(|gone| problem.path == *gone) {
                 continue;
             }
-            match volume.truncate(&problem.path, INLINE_MAX as u64) {
-                Ok(()) => done.push(format!("{}: cut to the {INLINE_MAX} bytes its inode holds", problem.path)),
+            // (What its inode holds: JAI9's 4012 bytes where its attribute
+            // block is past u32, JAI8's 4016 else.)
+            let room = volume.lookup(&problem.path).and_then(|file| volume.read_inode((file.inode, file.check))).map_or(INLINE_MAX, |inode| Inode::room8(inode.attributes.0).min(INLINE_MAX));
+            match volume.truncate(&problem.path, room as u64) {
+                Ok(()) => done.push(format!("{}: cut to the {room} bytes its inode holds", problem.path)),
                 Err(error) => failed = Some(format!("{}: {error}", problem.path)),
             }
         }
@@ -1821,12 +1954,12 @@ mod tests {
         check(device).expect("checkable")
     }
 
-    fn flip(device: &mut MemDevice, number: u32) {
+    fn flip(device: &mut MemDevice, number: u64) {
         device.blocks[number as usize][100] ^= 0x40;
     }
 
-    fn inode_at(device: &MemDevice, number: u32) -> Inode {
-        Inode::parse(&device.blocks[number as usize])
+    fn inode_at(device: &MemDevice, number: u64) -> Inode {
+        Inode::parse(&device.blocks[number as usize], crate::format::VERSION_NEWEST)
     }
 
     /// The problems' paths and kinds.
@@ -1897,7 +2030,7 @@ mod tests {
             let report = checked(&mut device);
             assert!(report.is_clean(), "version {version}: {:?}", report.problems);
             assert_eq!(report.version, version);
-            assert_eq!(report.in_use, u64::from(used), "version {version}: the blocks in use are the volume's");
+            assert_eq!(report.in_use, used, "version {version}: the blocks in use are the volume's");
             files.insert(version, (report.files, report.directories));
         }
         files
@@ -1920,7 +2053,7 @@ mod tests {
     fn volumes_of_earlier_versions_check_clean() {
         versions_check_clean(&[1, 4, 7, 8, 10, 11, 12, 13]);
         // Made as version 8 straight away, its map past the index's bits.
-        let total = (INLINE8_BITS + 500) as u32;
+        let total = (INLINE8_BITS + 500) as u64;
         let mut device = MemDevice::new(total);
         format8(&mut device, total).unwrap();
         let mut v = Volume::mount(device).unwrap();
@@ -1954,10 +2087,10 @@ mod tests {
         let data = inode_at(&device, deep).blocks[0];
         // A bucket of h: the first one in use.
         let bucket = (0..256)
-            .filter_map(|b| get_pointer(&device.blocks[h.inode as usize], HASH8_HEADER + POINTER * b))
+            .filter_map(|b| get_pointer(&device.blocks[h.inode as usize], HASH8_HEADER + POINTER * b, crate::format::VERSION_NEWEST))
             .find(|p| p.0 != 0)
             .unwrap();
-        let bucket_names: Vec<String> = DirBlock::parse(&device.blocks[bucket.0 as usize]).entries.iter().filter(|e| e.inode != 0).map(|e| e.name_lossy()).collect();
+        let bucket_names: Vec<String> = DirBlock::parse(&device.blocks[bucket.0 as usize], crate::format::VERSION_NEWEST).entries.iter().filter(|e| e.inode != 0).map(|e| e.name_lossy()).collect();
         for block in [small, data, index, bucket.0] {
             flip(&mut device, block);
         }
@@ -2070,10 +2203,10 @@ mod tests {
         }
         let first = v.lookup("chain").unwrap().inode;
         let mut device = v.into_device();
-        let second = DirBlock::parse(&device.blocks[first as usize]).next;
-        let third = DirBlock::parse(&device.blocks[second as usize]).next;
+        let second = DirBlock::parse(&device.blocks[first as usize], crate::format::VERSION_NEWEST).next;
+        let third = DirBlock::parse(&device.blocks[second as usize], crate::format::VERSION_NEWEST).next;
         assert_ne!(third, 0);
-        let kept: Vec<String> = DirBlock::parse(&device.blocks[first as usize]).entries.iter().map(|e| e.name_lossy()).collect();
+        let kept: Vec<String> = DirBlock::parse(&device.blocks[first as usize], crate::format::VERSION_NEWEST).entries.iter().map(|e| e.name_lossy()).collect();
         device.blocks[second as usize] = empty_block();
         let report = checked(&mut device);
         assert_eq!(found(&report), [("chain".into(), Kind::Directory)], "{:?}", report.problems);
@@ -2094,7 +2227,7 @@ mod tests {
         let root = v.superblock().root_dir;
         let mut device = v.into_device();
         // d/e becomes a name for the root: a loop.
-        let mut dir = DirBlock::parse(&device.blocks[d as usize]);
+        let mut dir = DirBlock::parse(&device.blocks[d as usize], crate::format::VERSION_NEWEST);
         for entry in dir.entries.iter_mut().filter(|e| e.is_named("e")) {
             entry.inode = root;
         }
@@ -2159,7 +2292,7 @@ mod tests {
 
     /// Version 7's blocks carry no checks: damage is what a block says,
     /// forged here as a bad disk or a bad writer would leave it.
-    fn forge_inode(device: &mut MemDevice, number: u32, change: impl FnOnce(&mut Inode)) {
+    fn forge_inode(device: &mut MemDevice, number: u64, change: impl FnOnce(&mut Inode)) {
         let mut inode = inode_at(device, number);
         change(&mut inode);
         device.blocks[number as usize] = inode.to_block();
@@ -2181,7 +2314,7 @@ mod tests {
         // An entry naming a block that is not an inode (a free one, never
         // written); one naming another file's inode; one of a kind
         // version 7 does not hold (a symbolic link).
-        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        let mut dir = DirBlock::parse(&device.blocks[root as usize], crate::format::VERSION_NEWEST);
         for entry in dir.entries.iter_mut() {
             match entry.name_lossy().as_str() {
                 "not-inode" => entry.inode = total - 3,
@@ -2231,7 +2364,7 @@ mod tests {
             ("is outside the volume", &|d: &mut MemDevice| {
                 let live = if Superblock::parse(&d.blocks[1]).generation > Superblock::parse(&d.blocks[0]).generation { 1 } else { 0 };
                 let mut sb = Superblock::parse(&d.blocks[live]);
-                sb.reserved[0] = sb.total_blocks + 3;
+                sb.map_word = sb.total_blocks + 3;
                 d.blocks[live] = sb.sealed().to_block();
             }),
         ];
@@ -2271,7 +2404,7 @@ mod tests {
         let v = populated(4);
         let root = v.superblock().root_dir;
         let mut device = v.into_device();
-        let mut dir = DirBlock::parse(&device.blocks[root as usize]);
+        let mut dir = DirBlock::parse(&device.blocks[root as usize], crate::format::VERSION_NEWEST);
         for entry in dir.entries.iter_mut().filter(|e| e.is_named("small")) {
             entry.size = 5;
         }

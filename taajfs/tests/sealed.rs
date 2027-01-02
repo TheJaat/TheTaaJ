@@ -102,12 +102,12 @@ fn unwrap(wrapping: &[u8; 32], wrapped: &[u8; WRAPPED_SIZE]) -> Option<[u8; 32]>
 type Disk = Sealed<MemDevice, Test>;
 
 /// A new encrypted volume on a disk of `blocks`, mounted.
-fn made(crypto: &Test, blocks: u32) -> Volume<Disk> {
+fn made(crypto: &Test, blocks: u64) -> Volume<Disk> {
     let mut c = crypto.clone();
     let mut master = [0u8; 32];
     c.random(&mut master);
     let wrapped = wrap(&mut c, &WRAPPING, &master);
-    let mut sealed = Sealed::create(MemDevice::new(blocks), c, u64::from(blocks), &master, ID, KEY_NAME, &wrapped).unwrap();
+    let mut sealed = Sealed::create(MemDevice::new(blocks), c, blocks, &master, ID, KEY_NAME, &wrapped).unwrap();
     let total = sealed.blocks();
     format_encrypted(&mut sealed, total, ID).unwrap();
     let v = Volume::mount(sealed).unwrap();
@@ -253,15 +253,15 @@ impl CloneBlocks for MemDevice {
 /// A device that remembers which blocks were read.
 struct Reads {
     inner: MemDevice,
-    read: Rc<RefCell<HashSet<u32>>>,
+    read: Rc<RefCell<HashSet<u64>>>,
 }
 
 impl BlockDevice for Reads {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.read.borrow_mut().insert(number);
         self.inner.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.inner.write_block(number, buffer)
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -318,7 +318,7 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
         for directory in ["", "docs"] {
             whole.snapshot_list("before", directory).unwrap();
         }
-        let mut reached: HashSet<u32> = read.borrow().clone();
+        let mut reached: HashSet<u64> = read.borrow().clone();
         // A block never written reads as zeros, whatever is there: the
         // volume reads one (its device's last block, to find its size).
         let mut sealed = whole.into_device();
@@ -328,7 +328,7 @@ fn a_flipped_bit_in_any_block_is_found_or_read_from_a_copy_and_never_read_as_dat
         // Under coverage, a quarter of those besides the superblocks: every
         // kind is still damaged, many of each.
         let sample = if covering() { 4 } else { 1 };
-        for number in 0..disk.blocks.len() as u32 {
+        for number in 0..disk.blocks.len() as u64 {
             let live = reached.contains(&number);
             // Every block the reading reaches, the superblocks and the
             // whole seal tree; one in eight of the rest.
@@ -484,7 +484,7 @@ fn what_an_encrypted_volume_does_not_do_it_says() {
     // two copies (about 3.1%).
     assert_eq!(volume_blocks(7), None);
     let (blocks, region) = volume_blocks(1 << 20).unwrap();
-    assert!(u64::from(blocks) + region <= 1 << 20 && region < (1 << 20) / 30, "{blocks} {region}");
+    assert!(blocks + region <= 1 << 20 && region < (1 << 20) / 30, "{blocks} {region}");
 }
 
 #[test]
@@ -540,7 +540,7 @@ fn through_a_cache_blocks_go_in_runs_and_a_scrub_mends_a_damaged_copy() {
 fn a_new_encrypted_volume_refuses_what_it_cannot_be() {
     let crypto = Test::new();
     let wrapped = [0u8; WRAPPED_SIZE];
-    let make = |id: [u8; 16], name: &str, blocks: u32| Sealed::create(MemDevice::new(blocks), crypto.clone(), u64::from(blocks), &[1; 32], id, name, &wrapped).err();
+    let make = |id: [u8; 16], name: &str, blocks: u64| Sealed::create(MemDevice::new(blocks), crypto.clone(), blocks, &[1; 32], id, name, &wrapped).err();
     assert!(matches!(make([0; 16], KEY_NAME, 64), Some(OpenError::Damaged(_))), "no volume id");
     assert!(matches!(make(ID, "", 64), Some(OpenError::Damaged(_))), "no key name");
     assert!(matches!(make(ID, &"k".repeat(65), 64), Some(OpenError::Damaged(_))), "a key name too long");
@@ -552,7 +552,7 @@ fn a_new_encrypted_volume_refuses_what_it_cannot_be() {
 
 /// The places of every piece of the committed seal tree on `disk`, in
 /// each copy.
-fn pieces(crypto: &Test, disk: &MemDevice) -> Vec<Vec<u32>> {
+fn pieces(crypto: &Test, disk: &MemDevice) -> Vec<Vec<u64>> {
     let mut sealed = Sealed::open(disk.clone_blocks(), crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
     sealed.committed_pieces().unwrap()
 }
@@ -830,7 +830,7 @@ fn high(crypto: &Test) -> MemDevice {
 }
 
 /// The volume's size, as the superblock the mount took says.
-fn size_of(crypto: &Test, disk: &MemDevice) -> u32 {
+fn size_of(crypto: &Test, disk: &MemDevice) -> u64 {
     mounted(crypto, disk.clone_blocks()).unwrap().superblock().total_blocks
 }
 
@@ -1070,7 +1070,7 @@ fn a_cut_at_every_write_of_an_encrypted_grow_leaves_the_old_size_or_the_new() {
     }
 }
 
-fn cut_through_a_grow(crypto: &Test, start: &MemDevice, target: u32) {
+fn cut_through_a_grow(crypto: &Test, start: &MemDevice, target: u64) {
     let crypto = crypto.clone();
     let start = start.clone_blocks();
     let before = read_whole(&crypto, start.clone_blocks()).unwrap();
@@ -1216,17 +1216,17 @@ fn an_encrypted_volume_with_copies_or_one_seal_copy_grows_too() {
 /// A disk some of whose blocks cannot be read (taajfs-tests-1).
 struct Failing {
     inner: MemDevice,
-    bad: HashSet<u32>,
+    bad: HashSet<u64>,
 }
 
 impl BlockDevice for Failing {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         if self.bad.contains(&number) {
             return Err(DeviceError::new("an unreadable sector"));
         }
         self.inner.read_block(number, buffer)
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.inner.write_block(number, buffer)
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
@@ -1240,7 +1240,7 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
     let start = disk(filled(&crypto));
     let expected = tree(&mut mounted(&crypto, start.clone_blocks()).unwrap()).unwrap();
     let places = pieces(&crypto, &start);
-    let open = |bad: HashSet<u32>| {
+    let open = |bad: HashSet<u64>| {
         let failing = Failing { inner: start.clone_blocks(), bad };
         Volume::mount(Sealed::open(failing, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap())
     };
@@ -1249,7 +1249,7 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
     assert_eq!(tree(&mut v).unwrap(), expected);
     // Both copies of every leaf unreadable: what is under them is not
     // read - an error the disk gave, never other data.
-    let leaves: HashSet<u32> = places.iter().flatten().copied().collect();
+    let leaves: HashSet<u64> = places.iter().flatten().copied().collect();
     match open(leaves) {
         Err(Error::Device(error)) => assert!(error.to_string().contains("unreadable"), "{error}"),
         Err(other) => panic!("not the disk's error: {other}"),
@@ -1268,11 +1268,11 @@ fn a_seal_tree_piece_unreadable_in_one_copy_is_read_from_the_other_and_in_both_i
     // The scrub, on the same disk: each such piece counted lost, and it
     // goes on - it does not stop at the first (as it did before). Every
     // copy unread: the disk's error still.
-    let unread: HashSet<u32> = places.iter().map(|p| p[0]).collect();
+    let unread: HashSet<u64> = places.iter().map(|p| p[0]).collect();
     let mut sealed = Sealed::open(Failing { inner: damaged.clone_blocks(), bad: unread.clone() }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
     let counts = sealed.scrub_seals().expect("the scrub goes on past a piece unread in one copy");
     assert!(counts.lost >= 1, "{counts:?}");
-    let all: HashSet<u32> = places.iter().flatten().copied().collect();
+    let all: HashSet<u64> = places.iter().flatten().copied().collect();
     let mut sealed = Sealed::open(Failing { inner: start.clone_blocks(), bad: all }, crypto.clone(), |_, _, w| unwrap(&WRAPPING, w)).unwrap();
     assert!(sealed.scrub_seals().is_err(), "no copy of the root read: the disk's error");
     let failing = Failing { inner: damaged, bad: unread };
@@ -1364,4 +1364,25 @@ fn a_wiped_removal_on_an_encrypted_volume_says_it_only_removed() {
     let mut v = mounted(&crypto, disk(v)).unwrap();
     assert!(v.lookup("disk.key").is_err());
     assert_eq!(v.wipe_owed().unwrap(), None);
+}
+
+#[test]
+fn an_encrypted_volume_is_not_grown_past_max_blocks17_nor_raised_to_26() {
+    // Version 26 (fs-pool-1) is never an encrypted volume's: its MAC
+    // does not cover the generation's high word, its seals keep u32
+    // generations. A grow past where 26 begins is refused, with its own
+    // error, before anything is written.
+    let crypto = Test::new();
+    let mut v = made(&crypto, 1024);
+    v.put("kept.txt", b"before").unwrap();
+    let before = disk(v);
+    let mut v = mounted(&crypto, before.clone_blocks()).unwrap();
+    let total = v.superblock().total_blocks;
+    assert!(matches!(v.resize(taajfs::format::MAX_BLOCKS17 + 1), Err(Error::Encrypted(_))));
+    assert!(matches!(v.allow_big(), Err(Error::Encrypted(_))));
+    assert_eq!((v.superblock().total_blocks, v.superblock().version), (total, VERSION_ENCRYPTED));
+    assert_eq!(raw(&disk(v)), raw(&before), "nothing written");
+    let mut v = mounted(&crypto, before).unwrap();
+    let file = v.lookup("kept.txt").unwrap();
+    assert_eq!(v.read_all(&file).unwrap(), b"before");
 }

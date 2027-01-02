@@ -41,8 +41,9 @@ impl FileDevice {
         Ok((FileDevice { file, start }, partition.map(|(first, _)| first)))
     }
 
-    fn byte_offset(&self, number: u32) -> u64 {
-        self.start + u64::from(number) * BLOCK_SIZE as u64
+    fn byte_offset(&self, number: u64) -> u64 {
+        // (Saturating: a number past the image is a seek that fails.)
+        self.start.saturating_add(number.saturating_mul(BLOCK_SIZE as u64))
     }
 }
 
@@ -54,7 +55,7 @@ fn device_error(what: &'static str) -> impl Fn(io::Error) -> DeviceError {
 impl BlockDevice for FileDevice {
     /// Past the end of the file reads as zeros, as in the C tool: that
     /// is what an unwritten part of a fresh image looks like.
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         let error = device_error("reading the image");
         self.file.seek(SeekFrom::Start(self.byte_offset(number))).map_err(&error)?;
 
@@ -71,7 +72,7 @@ impl BlockDevice for FileDevice {
         Ok(())
     }
 
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         let error = device_error("writing the image");
         self.file.seek(SeekFrom::Start(self.byte_offset(number))).map_err(&error)?;
         // `write_all` keeps writing until every byte is out or an error
@@ -94,9 +95,9 @@ impl BlockDevice for FileDevice {
     /// KEEP_SIZE: the file as long as before, the hole reading as
     /// zeros). Elsewhere, or where the host's file system cannot, an
     /// error - which the volume takes as "not done", nothing more.
-    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+    fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
         let offset = self.byte_offset(first);
-        let length = u64::from(count) * BLOCK_SIZE as u64;
+        let length = count * BLOCK_SIZE as u64;
         punch_hole(&self.file, offset, length).map_err(device_error("punching a hole in the image"))
     }
 }

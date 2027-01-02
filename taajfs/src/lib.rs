@@ -2,6 +2,8 @@
 //! underneath.
 //!
 //!   format  - the on-disk structures, bytes <-> values; no I/O
+//!   jama    - version 26's free map past about 10.6 TiB: a radix tree
+//!             of bitmap leaves with holes and counts (fs-pool-1)
 //!   device  - where blocks come from: the BlockDevice trait, and a disk
 //!             in memory for tests (which can pretend to lose power)
 //!   volume  - mount, read, and copy-on-write changes
@@ -37,6 +39,7 @@ pub mod cache;
 pub mod check;
 pub mod device;
 pub mod format;
+pub mod jama;
 pub mod lz4;
 pub mod names;
 pub mod partition;
@@ -56,5 +59,83 @@ pub use cache::Cache;
 pub(crate) fn covering() -> bool {
     std::env::var_os("TAAJ_COVERAGE").is_some()
 }
-pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice};
-pub use volume::{format as format_volume, format17 as format_volume17, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};
+pub use device::{discard_pieces, BlockDevice, CachingDisk, DeviceError, MemDevice, SparseCachingDisk};
+pub use volume::{format as format_volume, format17 as format_volume17, format26 as format_volume26, format8 as format_volume8, format_encrypted, format_encrypted_with, Error, FileInfo, HeldVersion, Metadata, Scrub, ScrubCounts, Trim, View, Volume, WipeBegun, Wiped, Reseal};
+
+/// The test build's allocator (fs-pool-1): the system's, counting the
+/// bytes each thread has in use and the most it had since a mark, so a
+/// test of a huge sparse file asserts the memory a change took, not only
+/// that it finished under the machine's cap. Each test runs on a thread
+/// of its own; memory freed on another thread than it was taken on is
+/// counted there (a count may go below 0).
+#[cfg(test)]
+pub(crate) mod heap {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static NOW: Cell<i64> = const { Cell::new(0) };
+        static PEAK: Cell<i64> = const { Cell::new(0) };
+    }
+
+    fn add(bytes: i64) {
+        // (`try_with`: nothing to count while a thread is torn down.)
+        let _ = NOW.try_with(|now| {
+            let in_use = now.get() + bytes;
+            now.set(in_use);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(in_use)));
+        });
+    }
+
+    struct Counting;
+
+    // SAFETY: every call is the system allocator's, as it was asked;
+    // the count beside it allocates nothing.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let at = unsafe { System.alloc(layout) };
+            if !at.is_null() {
+                add(layout.size() as i64);
+            }
+            at
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let at = unsafe { System.alloc_zeroed(layout) };
+            if !at.is_null() {
+                add(layout.size() as i64);
+            }
+            at
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(at, layout) };
+            add(-(layout.size() as i64));
+        }
+
+        unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let moved = unsafe { System.realloc(at, layout, size) };
+            if !moved.is_null() {
+                add(size as i64 - layout.size() as i64);
+            }
+            moved
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// A mark: what this thread has in use now, from which `most_since`
+    /// counts.
+    pub(crate) fn mark() -> i64 {
+        let now = NOW.get();
+        PEAK.set(now);
+        now
+    }
+
+    /// The most bytes this thread had in use since `mark`, past what it
+    /// had then.
+    pub(crate) fn most_since(mark: i64) -> u64 {
+        u64::try_from(PEAK.get() - mark).unwrap_or(0)
+    }
+}

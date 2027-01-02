@@ -107,6 +107,13 @@ impl Line {
     pub fn in_place(&self) -> bool {
         !self.exposed.load(Ordering::Acquire) && matches!(self.state.load(Ordering::Acquire), FREE | BUSY)
     }
+
+    /// In place, this program's alone, and with nothing under way and
+    /// nothing that may still come (fs-cache-1): a channel that can be
+    /// parked, and taken back as a line `on` again.
+    pub fn idle(&self) -> bool {
+        !self.exposed.load(Ordering::Acquire) && self.state.load(Ordering::Acquire) == FREE
+    }
 }
 
 impl Default for Line {
@@ -130,6 +137,28 @@ mod tests {
         assert!(line.take());
         line.give_back();
         assert!(line.in_place());
+    }
+
+    /// fs-cache-1: only a line in place, free and this program's alone is
+    /// idle - one a closed file's channel may be parked with.
+    #[test]
+    fn only_a_free_unexposed_line_in_place_is_idle() {
+        let line = Line::on();
+        assert!(line.idle());
+        assert!(line.take());
+        assert!(!line.idle(), "an exchange under way");
+        line.give_back();
+        assert!(line.idle());
+        line.expose();
+        assert!(!line.idle(), "a copy given away");
+        assert!(!Line::off().idle(), "not in place");
+        let lost = Line::on();
+        assert!(lost.take());
+        lost.lose();
+        assert!(!lost.idle(), "an answer may still come");
+        assert!(lost.take_stale());
+        lost.emptied();
+        assert!(!lost.idle(), "lost for good");
     }
 
     #[test]

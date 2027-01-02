@@ -63,6 +63,7 @@
 #define FILES_OP_DROP_CACHE 119
 #define FILES_OP_RING 120
 #define FILES_OP_CHANGES 121
+#define FILES_OP_REMOVE_KIND 122
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -105,7 +106,7 @@ static inline size_t files_read_encode(unsigned char *out, size_t room, const vo
     return at;
 }
 
-/* `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. Handles: answer. Its length, or 0 if it does not fit. */
+/* `data` written into `name` at offset `number` (or APPEND), made if not there: a Written. From fs-meta-1 (an addition to version 3) fs answers it with the Described of the file after the write, whose first word is the Written's count, the new size: a client that reads only the Written reads the same; a writer keeps the rest as the answer to a Stat of the file, tagged as J115 says (Changes) with the count after it if that is one more than before it. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_write_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -135,7 +136,7 @@ static inline size_t files_truncate_encode(unsigned char *out, size_t room, cons
     return at;
 }
 
-/* `name` removed; a directory only if empty. `number` 1 (k184-wipe-1, `rm --wipe`, for key material): a file - not a directory (IsDirectory), not one open (Busy), not through a user's view (NotPermitted: it writes over the whole free space, as Trim's wipe) - removed and its bytes wiped: the removal and a record that a wipe of the free space is owed go to the disk in one commit, the wipe is stepped between requests, and a crash leaves it owed to the next mount. Answered 0x57495045 ("WIPE", u64 LE) then a byte: 0 the wipe under way, 1 the same but another name or a snapshot still reaches the bytes, 2 removed only (an encrypted volume's free blocks hold nothing readable). A service from before this removes and answers nothing: not wiped. NotSupported where there is no disk of TaajFS's. Handles: answer. Its length, or 0 if it does not fit. */
+/* `name` removed; a directory only if empty. `number` 0: where the service keeps an intent log (fs-meta-1), held as a plain write is - answered before its commit, on the disk within 50 ms or at the next fsync or other change (POSIX's unlink); `number` 2 (REMOVE_COMMIT): on the disk before its answer, for a program that orders other steps after it (a service from before commits every Remove before its answer); bits 4 (REMOVE_FILE) and 8 (REMOVE_DIRECTORY), as RemoveKind's below - which is how a client asks them: a service from before fs-small-1 ignores them here. `number` 1 (k184-wipe-1, `rm --wipe`, for key material): a file - not a directory (IsDirectory), not one open (Busy), not through a user's view (NotPermitted: it writes over the whole free space, as Trim's wipe) - removed and its bytes wiped: the removal and a record that a wipe of the free space is owed go to the disk in one commit, the wipe is stepped between requests, and a crash leaves it owed to the next mount. Answered 0x57495045 ("WIPE", u64 LE) then a byte: 0 the wipe under way, 1 the same but another name or a snapshot still reaches the bytes, 2 removed only (an encrypted volume's free blocks hold nothing readable). A service from before this removes and answers nothing: not wiped. NotSupported where there is no disk of TaajFS's. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t files_remove_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -300,7 +301,7 @@ static inline size_t files_write_from_encode(unsigned char *out, size_t room, co
     return at;
 }
 
-/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table. Flag 1024 (SOCKETS, unix-named-2), with TWIN: a twin for the client's named sockets' requests, which go on no other channel: Busy only with the open-files table full. Handles: answer, node. Its length, or 0 if it does not fit. */
+/* What `name` names, as a channel of its own (`node`): `number` is open's flags. A Described of it. Flag 128 (NOFOLLOW, version 3): a symbolic link as the last name is refused IsLink (30), in this request, not followed; links on the way are. Flag 256 (HERE, j115-13): the client will ask requests on `node` answered in place; a service that cannot refuses the Open BadRequest, having done nothing, as one from before does - asked again without it. Flag 512 (TWIN, j115-13), with the name "" and only HERE besides: a second channel to the directory the request came on, the same in path, rights and view - a client's private root for its path requests in place; refused BadRequest where not served so, Busy past three quarters of the open-files table. Flag 1024 (SOCKETS, unix-named-2), with TWIN: a twin for the client's named sockets' requests, which go on no other channel: Busy only with the open-files table full. Flag 2048 (FIRST, fs-meta-1, an addition to version 3): the Described is followed by the whole file, read in this request, if it is a plain file of 1 to 4096 bytes opened only to read and not through a user's view - nothing more otherwise; a client whose kept Stat answers (Changes) say the file is unchanged answers its reads from those bytes. A service from before refuses the flag BadRequest, having done nothing, and is asked again without it. Handles: answer, node. Its length, or 0 if it does not fit. */
 static inline size_t files_open_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
 {
     size_t at = 0;
@@ -905,6 +906,21 @@ static inline size_t files_changes_encode(unsigned char *out, size_t room, const
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 121))
+        return 0;
+    if (!taaj_put_text16(out, room, &at, name, name_length))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, number))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
+        return 0;
+    return at;
+}
+
+/* Remove with unlink's or rmdir's check (fs-small-1, an addition to version 3), laid out as Remove and served as Remove with its `number`: bit 4 (REMOVE_FILE) only if `name` itself - a symbolic link as itself - is not a directory, IsDirectory and nothing removed if it is; bit 8 (REMOVE_DIRECTORY) only if it is one, NotDirectory if not; one of the two, with bit 2 (REMOVE_COMMIT) or without - neither, both, or any other bit is BadRequest. Checked in the same request as the removal, so a directory put there between a look and the removal is never taken by unlink. A request of its own, not Remove's bits alone, so that a service from before refuses it (BadRequest) rather than removing a directory unlink was asked: a client then looks (Stat) and removes (Remove) as before, and remembers the channel for a while. Not through a ring (BadRequest there). Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t files_remove_kind_encode(unsigned char *out, size_t room, const void *name, size_t name_length, uint64_t number, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 122))
         return 0;
     if (!taaj_put_text16(out, room, &at, name, name_length))
         return 0;

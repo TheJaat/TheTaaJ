@@ -324,22 +324,22 @@ impl Drop for Arena {
 /// One shard's blocks (J78): what the whole cache was before, for the
 /// blocks whose numbers fall in it.
 struct Shard {
-    blocks: BTreeMap<u32, Entry>,
+    blocks: BTreeMap<u64, Entry>,
     /// The numbers of the entries held to be written (`Entry::dirty`),
     /// kept beside them: a flush walks these, not every block kept -
     /// with j115-9's cache of up to a quarter of fs's memory (~122,000
     /// blocks at 2 GiB) the walk made each commit about 33 times dearer
     /// (cargo64's incremental build 4 s -> 15 s, full-1222).
-    held: BTreeSet<u32>,
+    held: BTreeSet<u64>,
     arena: Arena,
     /// Every `Kind::Meta` entry, by when it was last used (`Entry::used`,
     /// a clock that only grows, so each key is one entry's): the oldest
     /// first.
-    order: BTreeMap<u64, u32>,
+    order: BTreeMap<u64, u64>,
     /// The data share's entries read once, and those read again: each
     /// by last use, as `order` (cache-data-1).
-    probation: BTreeMap<u64, u32>,
-    protected: BTreeMap<u64, u32>,
+    probation: BTreeMap<u64, u64>,
+    protected: BTreeMap<u64, u64>,
     capacity: usize,
     /// The most blocks kept now: `capacity`, or less while a limit is
     /// set (j115-9).
@@ -396,7 +396,7 @@ impl Shard {
     }
 
     /// The order of use an entry of `kind` is in.
-    fn order_of(&mut self, kind: Kind) -> &mut BTreeMap<u64, u32> {
+    fn order_of(&mut self, kind: Kind) -> &mut BTreeMap<u64, u64> {
         match kind {
             Kind::Meta => &mut self.order,
             Kind::Probation => &mut self.probation,
@@ -439,7 +439,7 @@ impl Shard {
     /// place in its order - and, if it was read once in a run, to the
     /// protected part (the oldest protected one back on probation, past
     /// the protected part's bound). Its slot.
-    fn touch(&mut self, number: u32) -> Option<u32> {
+    fn touch(&mut self, number: u64) -> Option<u32> {
         self.clock += 1;
         let clock = self.clock;
         let entry = self.blocks.get_mut(&number)?;
@@ -470,13 +470,13 @@ impl Shard {
 
     /// The block of data to let go first: the oldest on probation, else
     /// the oldest protected.
-    fn oldest_data(&self) -> Option<u32> {
+    fn oldest_data(&self) -> Option<u64> {
         self.probation.first_key_value().or_else(|| self.protected.first_key_value()).map(|(_, &number)| number)
     }
 
     /// The metadata block to let go first: the oldest not held to be
     /// written.
-    fn oldest_clean_meta(&self) -> Option<u32> {
+    fn oldest_clean_meta(&self) -> Option<u64> {
         self.order.values().copied().find(|number| self.blocks.get(number).is_some_and(|entry| !entry.dirty))
     }
 
@@ -517,7 +517,7 @@ impl Shard {
     /// `Cache::drop_clean` for this shard: every block not held to be
     /// written let go, their pages told to the hook. How many.
     fn drop_clean(&mut self) -> usize {
-        let clean: Vec<u32> = self.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
+        let clean: Vec<u64> = self.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
         let gone: Vec<u32> = clean.into_iter().filter_map(|number| self.forget(number)).collect();
         let count = gone.len();
         self.discard_slots(gone);
@@ -546,7 +546,7 @@ impl Shard {
     /// Keeps block `number` of a run just read from the device, on
     /// probation - if it can without letting go of anything but data.
     /// Whether it was kept (not if it is kept already).
-    fn keep_data(&mut self, number: u32, data: &[u8], generation: u64) -> bool {
+    fn keep_data(&mut self, number: u64, data: &[u8], generation: u64) -> bool {
         if self.share() == 0 || self.blocks.contains_key(&number) {
             return false;
         }
@@ -567,7 +567,7 @@ impl Shard {
     /// bytes now of `generation`, evicting the least recently used block
     /// that is written already if the shard is full - after writing this
     /// shard's held blocks to `device`, if none is.
-    fn remember<D: BlockDevice>(&mut self, number: u32, data: &Block, dirty: bool, generation: u64, device: &Lock<D>) -> Result<(), DeviceError> {
+    fn remember<D: BlockDevice>(&mut self, number: u64, data: &Block, dirty: bool, generation: u64, device: &Lock<D>) -> Result<(), DeviceError> {
         if dirty {
             self.writes += 1;
         }
@@ -621,7 +621,7 @@ impl Shard {
     /// Block `number` no longer kept: its entry, its place in the order
     /// of use, and its slot, all let go together. The slot, if it was
     /// kept.
-    fn forget(&mut self, number: u32) -> Option<u32> {
+    fn forget(&mut self, number: u64) -> Option<u32> {
         let entry = self.blocks.remove(&number)?;
         self.held.remove(&number);
         self.order_of(entry.kind).remove(&entry.used);
@@ -632,9 +632,9 @@ impl Shard {
     /// This shard's blocks held to be written, written (a shard full of
     /// them, making room): see `write_held`.
     fn write_back<D: BlockDevice>(&mut self, device: &Lock<D>) -> Result<(), DeviceError> {
-        let numbers: Vec<u32> = self.held.iter().copied().collect();
+        let numbers: Vec<u64> = self.held.iter().copied().collect();
         let written = {
-            let held: Vec<(u32, &Block)> = numbers.iter().map(|number| (*number, self.arena.get(self.blocks[number].slot))).collect();
+            let held: Vec<(u64, &Block)> = numbers.iter().map(|number| (*number, self.arena.get(self.blocks[number].slot))).collect();
             write_held(&mut *device.lock(), &held, false)
         };
         self.written(&numbers, written.is_ok());
@@ -643,7 +643,7 @@ impl Shard {
 
     /// Blocks `numbers`, held, now written (`ok`): clean. Or not: what
     /// the device has there is not known, and they are forgotten.
-    fn written(&mut self, numbers: &[u32], ok: bool) {
+    fn written(&mut self, numbers: &[u64], ok: bool) {
         for &number in numbers {
             if ok {
                 if let Some(entry) = self.blocks.get_mut(&number) {
@@ -661,24 +661,28 @@ impl Shard {
 /// written to `device`: in runs of neighbouring blocks, all at once as
 /// the device can; with `durable`, through `write_runs_durable`
 /// (j115-commit-2).
-fn write_held<D: BlockDevice>(device: &mut D, held: &[(u32, &Block)], durable: bool) -> Result<(), DeviceError> {
+fn write_held<D: BlockDevice>(device: &mut D, held: &[(u64, &Block)], durable: bool) -> Result<(), DeviceError> {
     if held.is_empty() {
         return Ok(());
     }
-    let size = core::mem::size_of::<Block>();
-    let mut runs: Vec<(u32, Vec<u8>)> = Vec::new();
+    // Runs of neighbouring blocks, each the blocks where they lie: the
+    // device copies them once, to where they go (fs-bulk-1), not first
+    // into buffers of their own here.
+    let mut runs: Vec<(u64, Vec<&Block>)> = Vec::new();
     for &(number, data) in held {
         match runs.last_mut() {
-            Some((first, bytes)) if *first as usize + bytes.len() / size == number as usize && bytes.len() / size < RUN_MAX => bytes.extend_from_slice(&data[..]),
-            _ => runs.push((number, data.to_vec())),
+            Some((first, blocks)) if *first + blocks.len() as u64 == number && blocks.len() < RUN_MAX => blocks.push(data),
+            _ => runs.push((number, alloc::vec![data])),
         }
     }
-    let views: Vec<(u32, &[u8])> = runs.iter().map(|(first, bytes)| (*first, &bytes[..])).collect();
-    if durable {
-        device.write_runs_durable(&views)
-    } else {
-        device.write_runs(&views)
-    }
+    let views: Vec<(u64, &[&Block])> = runs.iter().map(|(first, blocks)| (*first, &blocks[..])).collect();
+    device.write_block_runs(&views, durable)
+}
+
+/// The shard of `count` (a power of two) block `number` is in: its low
+/// bits, masked as a u64 before they are an index.
+fn shard_of(number: u64, count: usize) -> usize {
+    (number & (count as u64 - 1)) as usize
 }
 
 /// How many times a miss reads the device again when a block was put in
@@ -693,7 +697,7 @@ type Kept = Option<(u64, Option<u32>)>;
 /// A test's hook between a sum made outside the lock and its record
 /// (`record`): what may happen in between, made to happen.
 #[cfg(test)]
-type Between<D> = Box<dyn Fn(&Cache<D>, u32) + Send + Sync>;
+type Between<D> = Box<dyn Fn(&Cache<D>, u64) + Send + Sync>;
 
 pub struct Cache<D: BlockDevice> {
     device: Lock<D>,
@@ -772,8 +776,8 @@ impl<D: BlockDevice> Cache<D> {
         }
     }
 
-    fn shard(&self, number: u32) -> &Lock<Shard> {
-        &self.shards[number as usize & (self.shards.len() - 1)]
+    fn shard(&self, number: u64) -> &Lock<Shard> {
+        &self.shards[shard_of(number, self.shards.len())]
     }
 
     /// A new generation for bytes put in an entry.
@@ -900,10 +904,9 @@ impl<D: BlockDevice> Cache<D> {
 
     /// `data` held as block `number`, to be written (`&mut`: the writer),
     /// with `check` kept if it is given.
-    fn hold(&mut self, number: u32, data: &Block, check: Option<u32>) -> Result<(), DeviceError> {
+    fn hold(&mut self, number: u64, data: &Block, check: Option<u32>) -> Result<(), DeviceError> {
         let generation = self.next_generation();
-        let mask = self.shards.len() - 1;
-        let shard = self.shards[number as usize & mask].get_mut();
+        let shard = self.shards[shard_of(number, self.shards.len())].get_mut();
         shard.remember(number, data, true, generation, &self.device)?;
         if let (Some(check), Some(entry)) = (check, shard.blocks.get_mut(&number)) {
             entry.checked = Some(check);
@@ -922,7 +925,7 @@ impl<D: BlockDevice> Cache<D> {
     fn write_back_as(&mut self, durable: bool) -> Result<(), DeviceError> {
         let Cache { device, shards, .. } = self;
         let (numbers, written) = {
-            let mut held: Vec<(u32, &Block)> = Vec::new();
+            let mut held: Vec<(u64, &Block)> = Vec::new();
             for shard in shards.iter_mut() {
                 let shard: &Shard = shard.get_mut();
                 held.extend(shard.held.iter().map(|&number| (number, shard.arena.get(shard.blocks[&number].slot))));
@@ -931,19 +934,19 @@ impl<D: BlockDevice> Cache<D> {
                 return if durable { device.get_mut().flush() } else { Ok(()) };
             }
             held.sort_unstable_by_key(|&(number, _)| number);
-            let numbers: Vec<u32> = held.iter().map(|&(number, _)| number).collect();
+            let numbers: Vec<u64> = held.iter().map(|&(number, _)| number).collect();
             (numbers, write_held(device.get_mut(), &held, durable))
         };
-        let mask = shards.len() - 1;
+        let count = shards.len();
         for number in numbers {
-            shards[number as usize & mask].get_mut().written(&[number], written.is_ok());
+            shards[shard_of(number, count)].get_mut().written(&[number], written.is_ok());
         }
         written
     }
 
     /// Block `number` into `buffer`: from memory, or from the device and
     /// then kept. What was found (`Kept`).
-    fn fetch(&self, number: u32, buffer: &mut Block) -> Result<Kept, DeviceError> {
+    fn fetch(&self, number: u64, buffer: &mut Block) -> Result<Kept, DeviceError> {
         let shard = self.shard(number);
         let mut tries = 0;
         loop {
@@ -997,7 +1000,7 @@ impl<D: BlockDevice> Cache<D> {
     /// `number` taken when its entry was of `generation`, kept on the
     /// entry - only if it still is: else its bytes are not the ones
     /// summed, and nothing is kept (J78: they are summed again next time).
-    fn record(&self, number: u32, generation: u64, check: u32) {
+    fn record(&self, number: u64, generation: u64, check: u32) {
         #[cfg(test)]
         if let Some(between) = &self.between {
             between(self, number);
@@ -1016,7 +1019,7 @@ impl<D: BlockDevice> Cache<D> {
     /// fs-cache-2). Then, given `checks`, each block judged as
     /// `read_checked_block` judges one - outside every lock. The first
     /// block that does not match, by its place in the run.
-    fn fetch_run(&self, first: u32, buffer: &mut [u8], checks: Option<&[u32]>, keep: bool) -> Result<Option<usize>, DeviceError> {
+    fn fetch_run(&self, first: u64, buffer: &mut [u8], checks: Option<&[u32]>, keep: bool) -> Result<Option<usize>, DeviceError> {
         let size = core::mem::size_of::<Block>();
         let count = buffer.len() / size;
         let mut kept: Vec<Kept> = Vec::new();
@@ -1027,12 +1030,12 @@ impl<D: BlockDevice> Cache<D> {
         let mut n = 0;
         while n < count {
             {
-                let mut held = self.shard(first + n as u32).lock();
-                if let Some(slot) = held.touch(first + n as u32) {
+                let mut held = self.shard(first + n as u64).lock();
+                if let Some(slot) = held.touch(first + n as u64) {
                     buffer[n * size..(n + 1) * size].copy_from_slice(&held.arena.get(slot)[..]);
                     self.hits.fetch_add(1, Relaxed);
                     if checks.is_some() {
-                        let entry = &held.blocks[&(first + n as u32)];
+                        let entry = &held.blocks[&(first + n as u64)];
                         kept[n] = Some((entry.generation, entry.checked));
                     }
                     n += 1;
@@ -1045,21 +1048,21 @@ impl<D: BlockDevice> Cache<D> {
             }
             let mut end = n + 1;
             while end < count {
-                let held = self.shard(first + end as u32).lock();
-                if held.blocks.contains_key(&(first + end as u32)) {
+                let held = self.shard(first + end as u64).lock();
+                if held.blocks.contains_key(&(first + end as u64)) {
                     break;
                 }
                 writes.push(held.writes);
                 end += 1;
             }
-            self.device.lock().read_blocks(first + n as u32, &mut buffer[n * size..end * size])?;
+            self.device.lock().read_blocks(first + n as u64, &mut buffer[n * size..end * size])?;
             self.misses.fetch_add((end - n) as u64, Relaxed);
             #[cfg(test)]
             if let Some(missed) = &self.missed {
-                missed(self, first + n as u32);
+                missed(self, first + n as u64);
             }
             for k in n..end {
-                let number = first + k as u32;
+                let number = first + k as u64;
                 let bytes = &mut buffer[k * size..(k + 1) * size];
                 let mut held = self.shard(number).lock();
                 if let Some(entry) = held.blocks.get(&number) {
@@ -1113,7 +1116,7 @@ impl<D: BlockDevice> Cache<D> {
                 continue;
             }
             if let Some((generation, _)) = kept {
-                self.record(first + n as u32, generation, check);
+                self.record(first + n as u64, generation, check);
             }
         }
         Ok(bad)
@@ -1124,7 +1127,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// Every read has its `&self` form (J78): see the module.
     const SHARED: bool = true;
 
-    fn read_block_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block_shared(&self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.fetch(number, buffer).map(|_| ())
     }
 
@@ -1133,7 +1136,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// copy given - and a match is kept, if the entry still holds those
     /// bytes (`record`). A block not here is read from the device and
     /// kept, as `read_block` does.
-    fn read_checked_block_shared(&self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+    fn read_checked_block_shared(&self, number: u64, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         let kept = self.fetch(number, buffer)?;
         if kept.is_some_and(|(_, checked)| checked == Some(check)) {
             self.sums_saved.fetch_add(1, Relaxed);
@@ -1151,7 +1154,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// (cache-data-1: on probation, as the module says - not at the cost
     /// of the blocks every request needs, the tree, the directories and
     /// the inodes). A run that fails is not kept.
-    fn read_blocks_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks_shared(&self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.fetch_run(first, buffer, None, true).map(|_| ())
     }
 
@@ -1159,7 +1162,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// not kept (fs-cache-2): no slot taken for them, so no page of the
     /// arena touched for the first time, and nothing the cache holds
     /// let go to make room. Those it holds already are given from memory.
-    fn read_blocks_once_shared(&self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks_once_shared(&self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.fetch_run(first, buffer, None, false).map(|_| ())
     }
 
@@ -1170,14 +1173,14 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// does not match keeps no check - read again, it is summed again.
     /// Every block is read and kept as `read_blocks` does, whatever the
     /// sums say: the caller throws the whole run away on a mismatch.
-    fn read_checked_blocks_shared(&self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+    fn read_checked_blocks_shared(&self, first: u64, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
         self.fetch_run(first, buffer, Some(checks), true)
     }
 
     /// A block held to be written: what is held (it is what the medium
     /// will have). Any other: forgotten here, and read from the device -
     /// a scrub asks what the disk holds, not what this cache remembers.
-    fn read_medium_shared(&self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_medium_shared(&self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         {
             let mut held = self.shard(number).lock();
             match held.blocks.get(&number) {
@@ -1194,35 +1197,35 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     }
 
     /// Held, as a write: sealed with the volume's key when it goes.
-    fn mend_shared(&self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn mend_shared(&self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.device.lock().key_block(number, 0);
         let generation = self.next_generation();
         self.shard(number).lock().remember(number, buffer, true, generation, &self.device)
     }
 
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.read_block_shared(number, buffer)
     }
 
-    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.read_blocks_shared(first, buffer)
     }
 
-    fn read_blocks_once(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks_once(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.read_blocks_once_shared(first, buffer)
     }
 
-    fn read_checked_blocks(&mut self, first: u32, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
+    fn read_checked_blocks(&mut self, first: u64, buffer: &mut [u8], checks: &[u32]) -> Result<Option<usize>, DeviceError> {
         self.read_checked_blocks_shared(first, buffer, checks)
     }
 
-    fn read_checked_block(&mut self, number: u32, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
+    fn read_checked_block(&mut self, number: u64, buffer: &mut Block, check: u32) -> Result<bool, DeviceError> {
         self.read_checked_block_shared(number, buffer, check)
     }
 
     /// Held, as `write_block`, with its check kept: read back, it is not
     /// summed again.
-    fn write_checked_block(&mut self, number: u32, buffer: &Block, check: u32) -> Result<(), DeviceError> {
+    fn write_checked_block(&mut self, number: u64, buffer: &Block, check: u32) -> Result<(), DeviceError> {
         self.hold(number, buffer, Some(check))
     }
 
@@ -1234,21 +1237,21 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
 
     /// Held, to be written at the next flush (or when the cache needs
     /// the room).
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         self.hold(number, buffer, None)
     }
 
-    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_medium(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         self.read_medium_shared(number, buffer)
     }
 
     /// The blocks forgotten here too - what the device has there is no
     /// longer known - then the device told.
-    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+    fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
         let end = first.saturating_add(count);
         for shard in self.shards.iter_mut() {
             let shard = shard.get_mut();
-            let gone: Vec<u32> = shard.blocks.range(first..end).map(|(&number, _)| number).collect();
+            let gone: Vec<u64> = shard.blocks.range(first..end).map(|(&number, _)| number).collect();
             for number in gone {
                 shard.forget(number);
             }
@@ -1260,7 +1263,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.get_mut().discards()
     }
 
-    fn blocks(&mut self) -> Option<u32> {
+    fn blocks(&mut self) -> Option<u64> {
         self.device.get_mut().blocks()
     }
 
@@ -1280,7 +1283,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.drop_clean()
     }
 
-    fn key_block(&mut self, number: u32, user: u16) {
+    fn key_block(&mut self, number: u64, user: u16) {
         self.device.get_mut().key_block(number, user)
     }
 
@@ -1303,10 +1306,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// Blocks `numbers`, free again before any commit used them: let go,
     /// those held to be written with them - never written. Then the
     /// device's own.
-    fn drop_unwritten(&mut self, numbers: &[u32]) {
-        let mask = self.shards.len() - 1;
+    fn drop_unwritten(&mut self, numbers: &[u64]) {
+        let count = self.shards.len();
         for &number in numbers {
-            self.shards[number as usize & mask].get_mut().forget(number);
+            self.shards[shard_of(number, count)].get_mut().forget(number);
         }
         self.device.get_mut().drop_unwritten(numbers)
     }
@@ -1316,7 +1319,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     fn forget_cached(&mut self) {
         for shard in self.shards.iter_mut() {
             let shard = shard.get_mut();
-            let clean: Vec<u32> = shard.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
+            let clean: Vec<u64> = shard.blocks.iter().filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
             for number in clean {
                 shard.forget(number);
             }
@@ -1329,7 +1332,7 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.get_mut().scrub_own()
     }
 
-    fn shrinks_to(&mut self) -> Option<u32> {
+    fn shrinks_to(&mut self) -> Option<u64> {
         self.device.get_mut().shrinks_to()
     }
 
@@ -1352,10 +1355,10 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
     /// must read its new blocks from the device, not old copies kept
     /// here. Held writes past the end are the volume's error, and stay
     /// for the flush to report.
-    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn shrink_own(&mut self, total: u64) -> Result<(), DeviceError> {
         for shard in self.shards.iter_mut() {
             let shard = shard.get_mut();
-            let past: Vec<u32> = shard.blocks.range(total..).filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
+            let past: Vec<u64> = shard.blocks.range(total..).filter(|(_, entry)| !entry.dirty).map(|(&number, _)| number).collect();
             for number in past {
                 shard.forget(number);
             }
@@ -1363,11 +1366,11 @@ impl<D: BlockDevice> BlockDevice for Cache<D> {
         self.device.get_mut().shrink_own(total)
     }
 
-    fn grows_from(&mut self) -> Option<u32> {
+    fn grows_from(&mut self) -> Option<u64> {
         self.device.get_mut().grows_from()
     }
 
-    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn grow_own(&mut self, total: u64) -> Result<(), DeviceError> {
         self.device.get_mut().grow_own(total)
     }
 }
@@ -1410,37 +1413,37 @@ mod tests {
     }
 
     impl Counting {
-        fn new(blocks: u32) -> Counting {
+        fn new(blocks: u64) -> Counting {
             Counting { inner: MemDevice::new(blocks), reads: 0, writes: 0, runs: 0, written_runs: 0, discards: false }
         }
     }
 
     impl BlockDevice for Counting {
-        fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+        fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
             self.runs += 1;
             self.inner.read_blocks(first, buffer)
         }
-        fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
             self.reads += 1;
             self.inner.read_block(number, buffer)
         }
-        fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
             self.writes += 1;
             self.inner.write_block(number, buffer)
         }
-        fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
+        fn write_blocks(&mut self, first: u64, buffer: &[u8]) -> Result<(), DeviceError> {
             self.written_runs += 1;
             let mut block = empty_block();
             for (n, part) in buffer.chunks_exact(BLOCK_SIZE).enumerate() {
                 block.copy_from_slice(part);
-                self.write_block(first + n as u32, &block)?;
+                self.write_block(first + n as u64, &block)?;
             }
             Ok(())
         }
         fn flush(&mut self) -> Result<(), DeviceError> {
             self.inner.flush()
         }
-        fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+        fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
             if self.discards {
                 self.inner.discard(first, count)?;
             }
@@ -1598,11 +1601,11 @@ mod tests {
     fn the_index_evicts_what_a_scan_of_every_entry_did() {
         // The model: (number, last used, held), and the old eviction.
         struct Model {
-            entries: alloc::vec::Vec<(u32, u64, bool)>,
+            entries: alloc::vec::Vec<(u64, u64, bool)>,
             clock: u64,
         }
         impl Model {
-            fn touch(&mut self, number: u32) -> bool {
+            fn touch(&mut self, number: u64) -> bool {
                 match self.entries.iter_mut().find(|e| e.0 == number) {
                     Some(entry) => {
                         self.clock += 1;
@@ -1612,7 +1615,7 @@ mod tests {
                     None => false,
                 }
             }
-            fn remember(&mut self, number: u32, held: bool) {
+            fn remember(&mut self, number: u64, held: bool) {
                 self.clock += 1;
                 if let Some(entry) = self.entries.iter_mut().find(|e| e.0 == number) {
                     entry.1 = self.clock;
@@ -1645,7 +1648,7 @@ mod tests {
         };
         let mut block = empty_block();
         for step in 0..5000 {
-            let number = next(24) as u32;
+            let number = next(24);
             match next(10) {
                 0..=4 => {
                     cache.read_block(number, &mut block).unwrap();
@@ -1655,7 +1658,7 @@ mod tests {
                     }
                 }
                 5 => {
-                    let count = 1 + next(4) as u32;
+                    let count = 1 + next(4);
                     let first = number.min(24 - count);
                     let mut run = alloc::vec![0u8; count as usize * BLOCK_SIZE];
                     cache.read_blocks(first, &mut run).unwrap();
@@ -1677,8 +1680,8 @@ mod tests {
                     model.entries.iter_mut().for_each(|e| e.2 = false);
                 }
             }
-            let mut kept: alloc::vec::Vec<u32> = cache.s().blocks.keys().copied().collect();
-            let mut expected: alloc::vec::Vec<u32> = model.entries.iter().map(|e| e.0).collect();
+            let mut kept: alloc::vec::Vec<u64> = cache.s().blocks.keys().copied().collect();
+            let mut expected: alloc::vec::Vec<u64> = model.entries.iter().map(|e| e.0).collect();
             expected.sort_unstable();
             kept.sort_unstable();
             assert_eq!(kept, expected, "step {step}: the blocks kept");
@@ -1838,7 +1841,7 @@ mod tests {
         // oldest of all.
         cache.read_block(4, &mut block).unwrap();
         consistent(&cache);
-        let mut kept: Vec<u32> = cache.s().blocks.keys().copied().collect();
+        let mut kept: Vec<u64> = cache.s().blocks.keys().copied().collect();
         kept.sort_unstable();
         assert_eq!(kept, [1, 2, 4]);
     }
@@ -1850,7 +1853,7 @@ mod tests {
         // read back is what was written.
         let mut cache = Cache::new(Counting::new(64), 5);
         let mut block = empty_block();
-        for round in 0..200u32 {
+        for round in 0..200u64 {
             let number = (round * 7) % 40;
             let mut data = empty_block();
             data[0] = round as u8;
@@ -1884,7 +1887,7 @@ mod tests {
         }
         let mut cache = Cache::new(Counting::new(256), 64).with_room(6, no_room);
         let mut block = empty_block();
-        for round in 0..300u32 {
+        for round in 0..300u64 {
             let number = (round * 13) % 200;
             let mut data = empty_block();
             data[0] = round as u8;
@@ -1905,8 +1908,8 @@ mod tests {
         consistent(&cache);
         assert!(cache.s().arena.fresh <= 6);
         cache.flush().unwrap();
-        for number in 0..200u32 {
-            let rounds: Vec<u32> = (0..300u32).filter(|round| (round * 13) % 200 == number).collect();
+        for number in 0..200u64 {
+            let rounds: Vec<u64> = (0..300u64).filter(|round| (round * 13) % 200 == number).collect();
             if let Some(&last) = rounds.last() {
                 cache.device_mut().inner.read_block(number, &mut block).unwrap();
                 assert_eq!((block[0], block[BLOCK_SIZE - 1]), (last as u8, number as u8), "block {number} on the device");
@@ -1963,7 +1966,7 @@ mod tests {
             false
         }
         let mut cache = Cache::new(Counting::new(64), 32).with_room(4, no_room);
-        for number in 0..20u32 {
+        for number in 0..20u64 {
             cache.write_block(number, &filled(number as u8 + 1)).unwrap();
             consistent(&cache);
             assert!(cache.s().blocks.len() <= 4);
@@ -1971,7 +1974,7 @@ mod tests {
         assert!(cache.d().writes > 0, "nothing written early");
         cache.flush().unwrap();
         let mut block = empty_block();
-        for number in 0..20u32 {
+        for number in 0..20u64 {
             cache.device_mut().inner.read_block(number, &mut block).unwrap();
             assert_eq!(block, filled(number as u8 + 1), "block {number}");
         }
@@ -1988,16 +1991,16 @@ mod tests {
         let mut device = MemDevice::new(4096);
         format(&mut device, 4096).unwrap();
         let mut volume = Volume::mount(Cache::new(device, 2048).with_room(64, no_room)).unwrap();
-        let piece = |n: u32| alloc::vec![(n % 251) as u8 + 1; 64 * BLOCK_SIZE];
+        let piece = |n: u64| alloc::vec![(n % 251) as u8 + 1; 64 * BLOCK_SIZE];
         volume.put("swap", &alloc::vec![0u8; 512 * BLOCK_SIZE]).unwrap();
-        for n in 0..24u32 {
-            volume.write_at("swap", u64::from(n % 8) * 64 * BLOCK_SIZE as u64, &piece(n)).unwrap();
+        for n in 0..24u64 {
+            volume.write_at("swap", (n % 8) * 64 * BLOCK_SIZE as u64, &piece(n)).unwrap();
             assert!(volume.device().len() <= 64, "{} blocks with no room", volume.device().len());
         }
         let info = volume.lookup("swap").unwrap();
         let bytes = volume.read_all(&info).unwrap();
-        for slot in 0..8u32 {
-            let last = (0..24u32).filter(|n| n % 8 == slot).last().unwrap();
+        for slot in 0..8u64 {
+            let last = (0..24u64).filter(|n| n % 8 == slot).last().unwrap();
             let at = slot as usize * 64 * BLOCK_SIZE;
             assert!(bytes[at..at + 64 * BLOCK_SIZE] == piece(last)[..], "piece {slot}");
         }
@@ -2047,7 +2050,7 @@ mod tests {
         let mut cache = Cache::with_data_share(Counting::new(16), 16, 8);
         let blocks = [filled(2), filled(3), filled(4)];
         for (n, block) in blocks.iter().enumerate() {
-            cache.device_mut().inner.write_block(2 + n as u32, block).unwrap();
+            cache.device_mut().inner.write_block(2 + n as u64, block).unwrap();
         }
         let checks: Vec<u32> = blocks.iter().map(|b| block_check(b)).collect();
         let mut run = alloc::vec![0u8; 3 * BLOCK_SIZE];
@@ -2087,7 +2090,7 @@ mod tests {
         let mut cache = Cache::with_data_share(Counting::new(16), 4, 2);
         let good = [filled(5), filled(6)];
         for (n, block) in good.iter().enumerate() {
-            cache.device_mut().inner.write_block(1 + n as u32, block).unwrap();
+            cache.device_mut().inner.write_block(1 + n as u64, block).unwrap();
         }
         let checks = [block_check(&good[0]), block_check(&good[1])];
         let mut run = alloc::vec![0u8; 2 * BLOCK_SIZE];
@@ -2152,7 +2155,7 @@ mod tests {
 
     /// A device of `blocks` blocks, block n filled with n's low byte + 1,
     /// whose discards reach the blocks.
-    fn numbered(blocks: u32) -> Counting {
+    fn numbered(blocks: u64) -> Counting {
         let mut device = Counting::new(blocks);
         device.discards = true;
         for n in 0..blocks {
@@ -2161,7 +2164,7 @@ mod tests {
         device
     }
 
-    fn read_run<D: BlockDevice>(cache: &mut Cache<D>, first: u32, count: usize) -> Vec<u8> {
+    fn read_run<D: BlockDevice>(cache: &mut Cache<D>, first: u64, count: usize) -> Vec<u8> {
         let mut run = alloc::vec![0u8; count * BLOCK_SIZE];
         cache.read_blocks(first, &mut run).unwrap();
         run
@@ -2288,7 +2291,7 @@ mod tests {
         cache
     }
 
-    fn reads_back<D: BlockDevice>(cache: &mut Cache<D>, number: u32, expected: &Block, path: &str) {
+    fn reads_back<D: BlockDevice>(cache: &mut Cache<D>, number: u64, expected: &Block, path: &str) {
         let mut block = empty_block();
         cache.read_block(number, &mut block).unwrap();
         assert_eq!(&block, expected, "{path}: block {number} read alone");
@@ -2470,16 +2473,16 @@ mod tests {
             seed % below
         };
         let mut block = empty_block();
-        let mut end = 48u32;
+        let mut end = 48u64;
         for step in 0..20000 {
-            let number = next(end as u64) as u32;
+            let number = next(end);
             match next(16) {
                 0..=4 => {
                     cache.read_block(number, &mut block).unwrap();
                     assert_eq!(block, filled(truth[number as usize]), "step {step}: block {number}");
                 }
                 5..=9 => {
-                    let count = 1 + next(8) as u32;
+                    let count = 1 + next(8);
                     let first = number.min(end - count.min(end));
                     let count = count.min(end - first);
                     let run = read_run(&mut cache, first, count as usize);
@@ -2509,7 +2512,7 @@ mod tests {
                     // Shrunk to 32..48 blocks, what lies past it changed
                     // underneath (as a grow would find it), then grown.
                     cache.flush().unwrap();
-                    let total = 32 + next(17) as u32;
+                    let total = 32 + next(17);
                     cache.shrink_own(total).unwrap();
                     for n in total..48 {
                         cache.device_mut().inner.blocks[n as usize] = filled(0x40 + (n as u8 & 0x3f));
@@ -2596,8 +2599,8 @@ mod tests {
 
     /// Every block the cache keeps is the device's, or what was written
     /// to it here and is held.
-    fn kept_blocks_are_right(cache: &mut Cache<Counting>, held: &[(u32, Block)]) {
-        let numbers: Vec<u32> = cache.s().blocks.keys().copied().collect();
+    fn kept_blocks_are_right(cache: &mut Cache<Counting>, held: &[(u64, Block)]) {
+        let numbers: Vec<u64> = cache.s().blocks.keys().copied().collect();
         for number in numbers {
             let mut block = empty_block();
             cache.read_block(number, &mut block).unwrap();
@@ -2630,7 +2633,7 @@ mod tests {
         // reach 6. The metadata and the held write stay.
         assert_eq!(cache.set_limit(Some(6)), 3);
         consistent(&cache);
-        let kept: Vec<u32> = cache.s().blocks.keys().copied().collect();
+        let kept: Vec<u64> = cache.s().blocks.keys().copied().collect();
         assert_eq!(kept, [0, 1, 2, 3, 5, 11]);
         assert!(cache.s().blocks[&5].dirty);
         kept_blocks_are_right(&mut cache, &[(5, written)]);
@@ -2950,14 +2953,14 @@ mod tests {
             };
             let mut block = empty_block();
             for step in 0..4000 {
-                let number = next(96) as u32;
+                let number = next(96);
                 match next(10) {
                     0..=3 => {
                         cache.read_block(number, &mut block).unwrap();
                         assert_eq!(block, filled(truth[number as usize]), "{shards} shards, step {step}: block {number}");
                     }
                     4..=5 => {
-                        let count = (next(8) + 1).min(96 - number as u64) as usize;
+                        let count = (next(8) + 1).min(96 - number) as usize;
                         let run = read_run(&mut cache, number, count);
                         for n in 0..count {
                             assert_eq!(block_of(&run, n), &filled(truth[number as usize + n])[..], "{shards} shards, step {step}: run block {n}");
@@ -3019,9 +3022,9 @@ mod tests {
     fn readers_and_menders_at_once_never_see_a_torn_block_or_a_stale_check() {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::Arc;
-        const BLOCKS: u32 = 64;
+        const BLOCKS: u64 = 64;
         // Two versions of each block, each all one byte.
-        let version = |number: u32, v: u64| filled((number as u8).wrapping_mul(2).wrapping_add(v as u8 + 1));
+        let version = |number: u64, v: u64| filled((number as u8).wrapping_mul(2).wrapping_add(v as u8 + 1));
         let mut device = Counting::new(BLOCKS);
         for n in 0..BLOCKS {
             device.inner.blocks[n as usize] = version(n, 0);
@@ -3040,7 +3043,7 @@ mod tests {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
-                    let number = (seed % u64::from(BLOCKS - 4)) as u32;
+                    let number = seed % (BLOCKS - 4);
                     let v = (seed >> 20) % 2;
                     let check = block_check(&version(number, v));
                     match (seed >> 30) % 3 {
@@ -3074,7 +3077,7 @@ mod tests {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
-                    let number = (seed % u64::from(BLOCKS)) as u32;
+                    let number = seed % BLOCKS;
                     if seed.is_multiple_of(3) {
                         cache.read_medium_shared(number, &mut block).unwrap();
                     } else {
@@ -3108,7 +3111,7 @@ mod tests {
         use std::sync::{Arc, RwLock};
         let cache = Arc::new(RwLock::new(Cache::with_shards(Counting::new(32), 16, 8, 4)));
         let mut threads = Vec::new();
-        for t in 0..3u32 {
+        for t in 0..3u64 {
             let cache = cache.clone();
             threads.push(std::thread::spawn(move || {
                 let mut block = empty_block();
@@ -3155,7 +3158,7 @@ mod tests {
     fn a_flush_with_nothing_held_still_flushes_what_was_written_before() {
         let mut cache = Cache::new(crate::device::CachingDisk::new(vec![empty_block(); 64], None), 4);
         let mut block = empty_block();
-        for n in 0..12u32 {
+        for n in 0..12u64 {
             block.fill(n as u8);
             cache.write_block(n, &block).unwrap();
         }
@@ -3169,15 +3172,15 @@ mod tests {
         cache.flush().unwrap();
         assert_eq!(cache.d().flushes, flushes + 1);
         // A block written past the cache (made room for), then nothing held.
-        for n in 20..30u32 {
+        for n in 20..30u64 {
             block.fill(n as u8);
             cache.write_block(n, &block).unwrap();
         }
-        let evicted_then_held: Vec<u32> = cache.s().held.iter().copied().collect();
+        let evicted_then_held: Vec<u64> = cache.s().held.iter().copied().collect();
         assert!(!evicted_then_held.is_empty());
         cache.flush().unwrap();
         assert!(cache.d().cached.is_empty(), "the disk's cache not flushed");
-        for n in (0..12u32).chain(20..30) {
+        for n in (0..12u64).chain(20..30) {
             assert!(cache.d().blocks[n as usize].iter().all(|&b| b == n as u8), "block {n} not on the medium");
         }
     }
@@ -3217,7 +3220,7 @@ mod tests {
         let written = filled(0xee);
         cache.write_block(15, &written).unwrap();
         read_run(&mut cache, 40, 3); // the data share (3 of 6): full
-        let before: Vec<u32> = cache.s().blocks.keys().copied().collect();
+        let before: Vec<u64> = cache.s().blocks.keys().copied().collect();
         let runs = cache.d().runs;
         let mut run = alloc::vec![0u8; 8 * BLOCK_SIZE];
         cache.read_blocks_once(10, &mut run).unwrap();

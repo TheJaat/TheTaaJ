@@ -94,13 +94,56 @@ pub type Handle = u64;
 /// is the same on every CPU.
 #[inline(always)]
 pub fn syscall(number: u64, a: u64, b: u64, c: u64) -> u64 {
+    if waits(number, c, 0) {
+        files::before_wait();
+    }
     syscall6(number, a, b, c, 0, 0, 0)
 }
 
 /// The raw system call with five arguments.
 #[inline(always)]
 pub fn syscall5(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    if waits(number, c, d) {
+        files::before_wait();
+    }
     syscall6(number, a, b, c, d, e, 0)
+}
+
+/// Whether system call `number` (its third argument `c`, its fourth `d`)
+/// may wait (fs-cache-1): for a message, an answer, a process, a lock, a
+/// time - every wait but a look that does not (a deadline of 0, `poll`) -
+/// or ends its thread, which may leave the rest of the program at rest.
+/// Before each, the closed files the file client keeps open are closed
+/// (`files::before_wait`): a program at rest holds none. `number` is a
+/// constant where these are called, so the test costs nothing for any
+/// other call.
+#[inline(always)]
+fn waits(number: u64, c: u64, d: u64) -> bool {
+    match number {
+        call::OBJECT_WAIT_UNTIL | call::OBJECT_WAIT_FOR => c != 0,
+        call::PORT_WAIT => d != 0,
+        call::SLEEP
+        | call::SLEEP_UNTIL
+        | call::CHANNEL_RECEIVE
+        | call::INTERRUPT_WAIT
+        | call::PROCESS_WAIT
+        | call::PROCESS_WAIT_EVENTS
+        | call::OBJECT_WAIT
+        // Its deadline of 0 is no deadline at all (abi::call).
+        | call::OBJECT_WAIT_FOR_NS
+        | call::OBJECT_WAIT_UNLESS
+        | call::FUTEX_WAIT
+        | call::FUTEX_WAIT_NS
+        | call::FUTEX_WAIT_SHARED
+        | call::CHANNEL_CALL
+        | call::CHANNEL_CALL_REPLY
+        | call::CHANNEL_REPLY_RECEIVE
+        | call::PORT_REPLY_RECEIVE
+        | call::CHANNEL_CALL_REGS
+        | call::CHANNEL_REPLY_RECEIVE_REGS
+        | call::THREAD_EXIT => true,
+        _ => false,
+    }
 }
 
 /// The raw system call with six arguments. On x86 the `syscall`
@@ -1981,6 +2024,7 @@ pub fn call_regs(channel: Handle, request: &[u8], reply: &mut [u8]) -> Result<us
         return Err(CallReplyError { error: Error::InvalidArgument, sent: false });
     }
     let words = abi::regs::pack(request);
+    files::before_wait();
     let (made, out) = syscall6_regs(call::CHANNEL_CALL_REGS, [channel, request.len() as u64, words[0], words[1], words[2], words[3]]);
     // An old kernel left the registers as they were: `out[0]` is then
     // the request's length, never SENT's 1 unless it was 1 byte long -
@@ -2024,6 +2068,7 @@ pub fn reply_receive_regs(channel: Handle, answer: Option<&[u8]>, buffer: &mut [
             Some(bytes) => (bytes.len() as u64, abi::regs::pack(bytes)),
             None => (abi::regs::NO_ANSWER, [0; abi::regs::WORDS]),
         };
+        files::before_wait();
         let (made, out) = syscall6_regs(call::CHANNEL_REPLY_RECEIVE_REGS, [channel, length, words[0], words[1], words[2], words[3]]);
         let sent = out[0] == abi::regs::SENT;
         match abi::decode(made) {

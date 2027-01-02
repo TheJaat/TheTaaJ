@@ -28,6 +28,9 @@
  *                    asks the same (small_create_nosync is without it)
  *   small_stat       stat of each, in a mixed order - us a file
  *   small_read       open, read 4 KiB, close - us a file
+ *   small_reopen     the same, of one file again and again (fs-cache-1:
+ *                    what a program that reads one file again costs) -
+ *                    us a time
  *   small_unlink     unlink of each - us a file
  *   big_write        BIG MiB in 64 KiB writes, then fsync - MB/s
  *   big_write_1m     the same in 1 MiB writes - MB/s
@@ -242,6 +245,59 @@ static int small_files(const char *dir, int durable, const char *create_name)
         close(fd);
     }
     result("small_read", (now_us() - start) / SMALL_COUNT, "us");
+    small_name(name, sizeof name, dir, 0);
+    start = now_us();
+    for (int n = 0; n < SMALL_COUNT; n++) {
+        int fd = open(name, O_RDONLY);
+        if (fd < 0 || read(fd, buffer, SMALL_SIZE) != SMALL_SIZE) {
+            failed("small reopen");
+            if (fd >= 0)
+                close(fd);
+            return 1;
+        }
+        close(fd);
+    }
+    result("small_reopen", (now_us() - start) / SMALL_COUNT, "us");
+    return 0;
+}
+
+/* Whatever of the small* loops' files is left, and their directory, gone:
+ * after a loop, or a failed one (an unlink of what is not there fails
+ * quietly). */
+static void small_clear(const char *dir)
+{
+    char name[512];
+    for (int n = 0; n < SMALL_COUNT; n++) {
+        small_name(name, sizeof name, dir, n);
+        unlink(name);
+    }
+    snprintf(name, sizeof name, "%s/tb-small", dir);
+    rmdir(name);
+}
+
+/* The SMALL_COUNT files small_files makes with fsync, nothing timed: the
+ * small* loops' files. */
+static int small_make(const char *dir)
+{
+    char name[512];
+    snprintf(name, sizeof name, "%s/tb-small", dir);
+    if (mkdir(name, 0755) != 0 && errno != EEXIST) {
+        failed("mkdir");
+        return 1;
+    }
+    memset(buffer, 'x', SMALL_SIZE);
+    for (int n = 0; n < SMALL_COUNT; n++) {
+        small_name(name, sizeof name, dir, n);
+        int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int ok = fd >= 0 && write(fd, buffer, SMALL_SIZE) == SMALL_SIZE && fsync(fd) == 0;
+        if (fd >= 0)
+            close(fd);
+        if (!ok) {
+            failed("small make");
+            small_clear(dir);
+            return 1;
+        }
+    }
     return 0;
 }
 
@@ -386,8 +442,15 @@ static int files(const char *dir)
  * read (open, read 4 KiB, close), readall (open, read 4 KiB, read to
  * the end, close: what cat and fread do), pread (one descriptor, the
  * same 4 KiB read again and again: fs-pages-2), unlink (create and
- * close, then unlink: both timed). Prints how many and the microseconds
- * each: not a result of the table. */
+ * close, then unlink: both timed), bigwrite (64 KiB writes to one
+ * file, fsynced and cut back to nothing every 64 MiB: big_write's
+ * pattern, fs-bulk-1), bigread (a file of BIG_MIB MiB - or of N MiB,
+ * bigreadN - read in 64 KiB reads, opened again at its end: big_read's
+ * pattern, fs-bulk-2), smallstat, smallread, smallunlink (the rows
+ * small_stat, small_read and small_unlink: SMALL_COUNT files made with
+ * fsync, each looked at, read or removed in turn - the files made again
+ * once all are removed, that time not counted: fs-small-1). Prints how
+ * many and the microseconds each: not a result of the table. */
 static int loop(const char *what, const char *dir, int seconds)
 {
     char name[480], file[512];
@@ -398,9 +461,19 @@ static int loop(const char *what, const char *dir, int seconds)
     snprintf(name, sizeof name, "%s/tb-loop", dir);
     file[0] = 0;
     memset(buffer, 'x', SMALL_SIZE);
-    int fd = -1;
+    int fd = -1, reading = -1;
     struct stat st;
-    if (!strcmp(what, "append")) {
+    int bigwrite = !strcmp(what, "bigwrite");
+    int bigread = !strncmp(what, "bigread", 7);
+    int split = !strcmp(what, "smallreadsplit");
+    int small = !strcmp(what, "smallstat") || !strcmp(what, "smallread") || !strcmp(what, "smallunlink") || split;
+    double skipped = 0, parts[3] = {0, 0, 0};
+    if (bigwrite || bigread) {
+        /* The same bytes big_write writes, not zeros. */
+        for (size_t i = 0; i < sizeof big; i++)
+            big[i] = (char)(i * 31 + 7);
+    }
+    if (!strcmp(what, "append") || bigwrite) {
         fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) {
             failed("loop open");
@@ -416,11 +489,32 @@ static int loop(const char *what, const char *dir, int seconds)
             return 1;
         }
         close(made);
+    } else if (bigread) {
+        int made = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int ok = made >= 0;
+        for (long n = 0; ok && n < (what[7] ? atol(what + 7) : (long)BIG_MIB) * 16; n++)
+            ok = write(made, big, CHUNK) == CHUNK;
+        if (!ok || fsync(made) != 0) {
+            failed("loop make");
+            if (made >= 0)
+                close(made);
+            unlink(name);
+            return 1;
+        }
+        close(made);
+        reading = open(name, O_RDONLY);
+        if (reading < 0) {
+            failed("loop open");
+            unlink(name);
+            return 1;
+        }
+    } else if (small) {
+        if (small_make(dir))
+            return 1;
     } else if (strcmp(what, "create") && strcmp(what, "unlink")) {
-        printf("taajbench loop: WHAT is append, create, stat, read, readall, pread or unlink\n");
+        printf("taajbench loop: WHAT is append, bigwrite, bigread, create, stat, read, readall, pread, unlink, smallstat, smallread, smallreadsplit or smallunlink\n");
         return 1;
     }
-    int reading = -1;
     if (!strcmp(what, "pread")) {
         /* A program's first few path requests go on its shared channel
          * to the file service; from the fourth its private root is open
@@ -441,12 +535,52 @@ static int loop(const char *what, const char *dir, int seconds)
     while (at < end) {
         for (int i = 0; i < 64; i++, count++) {
             int ok = 1;
-            if (fd >= 0) {
+            if (fd >= 0 && bigwrite) {
+                ok = write(fd, big, CHUNK) == CHUNK;
+                if (ok && (count + 1) % (BIG_MIB * 16) == 0)
+                    ok = fsync(fd) == 0 && ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
+            } else if (fd >= 0) {
                 ok = write(fd, buffer, SMALL_SIZE) == SMALL_SIZE;
                 if (ok && (count + 1) % 1024 == 0)
                     ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0;
+            } else if (small) {
+                int n = (int)(count % SMALL_COUNT);
+                if (what[5] == 's') {
+                    small_name(file, sizeof file, dir, (int)((count * 7919) % SMALL_COUNT));
+                    ok = stat(file, &st) == 0 && st.st_size == SMALL_SIZE;
+                } else if (what[5] == 'r') {
+                    small_name(file, sizeof file, dir, n);
+                    double t0 = split ? now_us() : 0;
+                    int r = open(file, O_RDONLY);
+                    double t1 = split ? now_us() : 0;
+                    ok = r >= 0 && read(r, buffer, SMALL_SIZE) == SMALL_SIZE;
+                    double t2 = split ? now_us() : 0;
+                    if (r >= 0)
+                        close(r);
+                    if (split) {
+                        parts[0] += t1 - t0;
+                        parts[1] += t2 - t1;
+                        parts[2] += now_us() - t2;
+                    }
+                } else {
+                    if (n == 0 && count > 0) {
+                        double made = now_us();
+                        ok = !small_make(dir);
+                        skipped += now_us() - made;
+                    }
+                    small_name(file, sizeof file, dir, n);
+                    ok = ok && unlink(file) == 0;
+                }
             } else if (!strcmp(what, "stat")) {
                 ok = stat(name, &st) == 0 && st.st_size == SMALL_SIZE;
+            } else if (bigread) {
+                ssize_t got = read(reading, buffer, CHUNK);
+                if (got == 0) {
+                    close(reading);
+                    reading = open(name, O_RDONLY);
+                    got = reading >= 0 ? read(reading, buffer, CHUNK) : -1;
+                }
+                ok = got == CHUNK;
             } else if (reading >= 0) {
                 ok = pread(reading, buffer, SMALL_SIZE, 0) == SMALL_SIZE;
             } else if (!strcmp(what, "read") || !strcmp(what, "readall")) {
@@ -472,6 +606,8 @@ static int loop(const char *what, const char *dir, int seconds)
                     close(reading);
                 unlink(file);
                 unlink(name);
+                if (small)
+                    small_clear(dir);
                 return 1;
             }
         }
@@ -482,7 +618,12 @@ static int loop(const char *what, const char *dir, int seconds)
     if (reading >= 0)
         close(reading);
     unlink(name);
+    if (small)
+        small_clear(dir);
+    at -= skipped;
     printf("taajbench: loop %s %ld in %.0f ms: %.2f us each\n", what, count, (at - start) / 1e3, (at - start) / (double)count);
+    if (split)
+        printf("taajbench: open %.2f, read %.2f, close %.2f us each\n", parts[0] / count, parts[1] / count, parts[2] / count);
     return 0;
 }
 

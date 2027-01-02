@@ -962,8 +962,8 @@ mod tests {
     // ---- told of a roll back, a clone made or deleted (j114-rest-1) ------
 
     fn disk(blocks: u32) -> crate::disk::DiskStore<taajfs::MemDevice> {
-        let mut device = taajfs::MemDevice::new(blocks);
-        taajfs::format_volume(&mut device, blocks).unwrap();
+        let mut device = taajfs::MemDevice::new(u64::from(blocks));
+        taajfs::format_volume(&mut device, u64::from(blocks)).unwrap();
         crate::disk::DiskStore::mount(device).unwrap()
     }
 

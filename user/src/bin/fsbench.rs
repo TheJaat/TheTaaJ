@@ -542,7 +542,7 @@ fn read_parts(files: &Files, size: usize, count: usize, name: &impl Fn(usize) ->
 /// times through the service, it says how much of them is TaajFS.
 fn in_memory() -> Result<(), (&'static str, FileError)> {
     // 16 MiB: room for the files' inodes and directory blocks.
-    const BLOCKS: u32 = (16 << 20) / taajfs::format::BLOCK_SIZE as u32;
+    const BLOCKS: u64 = (16 << 20) / taajfs::format::BLOCK_SIZE as u64;
     const FILES: usize = 1000;
     let failed = |what| (what, FileError::Refused(taaj::files::Status::BadRequest));
     let block = vec![0x5au8; taajfs::format::BLOCK_SIZE];

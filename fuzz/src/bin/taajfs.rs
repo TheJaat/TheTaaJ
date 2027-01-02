@@ -12,7 +12,7 @@ use taajfs::device::{BlockDevice, MemDevice};
 use taajfs::format::BLOCK_SIZE;
 use taajfs::volume::{format, Volume};
 
-const BLOCKS: u32 = 64;
+const BLOCKS: u64 = 64;
 
 fn volume() -> MemDevice {
     let mut device = MemDevice::new(BLOCKS);

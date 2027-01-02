@@ -71,10 +71,10 @@ mod tests {
     }
 
     impl BlockDevice for Recording {
-        fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+        fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
             self.inner.read_block(number, buffer)
         }
-        fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+        fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
             self.log.borrow_mut().push(Step::Write);
             self.inner.write_block(number, buffer)
         }

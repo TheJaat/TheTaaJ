@@ -229,55 +229,55 @@ macro_rules! each {
 }
 
 impl BlockDevice for Disk {
-    fn read_block(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_block(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         each!(self, d => d.read_block(number, buffer))
     }
-    fn write_block(&mut self, number: u32, buffer: &Block) -> Result<(), DeviceError> {
+    fn write_block(&mut self, number: u64, buffer: &Block) -> Result<(), DeviceError> {
         each!(self, d => d.write_block(number, buffer))
     }
     fn flush(&mut self) -> Result<(), DeviceError> {
         each!(self, d => d.flush())
     }
-    fn read_blocks(&mut self, first: u32, buffer: &mut [u8]) -> Result<(), DeviceError> {
+    fn read_blocks(&mut self, first: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         each!(self, d => d.read_blocks(first, buffer))
     }
-    fn write_blocks(&mut self, first: u32, buffer: &[u8]) -> Result<(), DeviceError> {
+    fn write_blocks(&mut self, first: u64, buffer: &[u8]) -> Result<(), DeviceError> {
         each!(self, d => d.write_blocks(first, buffer))
     }
-    fn write_runs(&mut self, runs: &[(u32, &[u8])]) -> Result<(), DeviceError> {
+    fn write_runs(&mut self, runs: &[(u64, &[u8])]) -> Result<(), DeviceError> {
         each!(self, d => d.write_runs(runs))
     }
-    fn discard(&mut self, first: u32, count: u32) -> Result<(), DeviceError> {
+    fn discard(&mut self, first: u64, count: u64) -> Result<(), DeviceError> {
         each!(self, d => d.discard(first, count))
     }
     fn discards(&mut self) -> bool {
         each!(self, d => d.discards())
     }
-    fn blocks(&mut self) -> Option<u32> {
+    fn blocks(&mut self) -> Option<u64> {
         match self {
             Disk::Plain(d) => d.blocks(),
             Disk::Sealed(d, _) => BlockDevice::blocks(&mut **d),
         }
     }
-    fn read_medium(&mut self, number: u32, buffer: &mut Block) -> Result<(), DeviceError> {
+    fn read_medium(&mut self, number: u64, buffer: &mut Block) -> Result<(), DeviceError> {
         each!(self, d => d.read_medium(number, buffer))
     }
     fn scrub_own(&mut self) -> Result<Option<(u64, u64, u64)>, DeviceError> {
         each!(self, d => d.scrub_own())
     }
-    fn shrinks_to(&mut self) -> Option<u32> {
+    fn shrinks_to(&mut self) -> Option<u64> {
         match self {
             Disk::Plain(d) => d.shrinks_to(),
             Disk::Sealed(d, _) => d.shrinks_to(),
         }
     }
-    fn shrink_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn shrink_own(&mut self, total: u64) -> Result<(), DeviceError> {
         each!(self, d => d.shrink_own(total))
     }
-    fn grows_from(&mut self) -> Option<u32> {
+    fn grows_from(&mut self) -> Option<u64> {
         each!(self, d => d.grows_from())
     }
-    fn grow_own(&mut self, total: u32) -> Result<(), DeviceError> {
+    fn grow_own(&mut self, total: u64) -> Result<(), DeviceError> {
         each!(self, d => d.grow_own(total))
     }
     fn rewrite_own_slots(&mut self) -> bool {
