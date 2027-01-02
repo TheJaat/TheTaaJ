@@ -38,6 +38,7 @@ pub const OP_SCALE: u8 = 32;
 pub const OP_ACCENT: u8 = 36;
 pub const OP_SHAPE: u8 = 37;
 pub const OP_TRANSPARENCY: u8 = 38;
+pub const OP_THEMES: u8 = 39;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -979,6 +980,41 @@ impl Transparency {
     }
 }
 
+/// The cursor's and the icons' themes (look-2): the cursor's theme (0 thetaaj, 1 dark), its size 1 to 4, the icons' theme (0 thetaaj, 1 mono); 255 in any leaves that part as it is. High contrast draws its own cursor and mono icons whatever they say; the lock keeps the thetaaj cursor at the size chosen. Kept by settingsd as desktop.themes. (Provisional: the next free on 2027-01-01.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Themes {
+    pub cursor: u8,
+    pub size: u8,
+    pub icons: u8,
+}
+
+impl Themes {
+    pub const OP: u8 = 39;
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        put_u8(out, &mut at, self.cursor)?;
+        put_u8(out, &mut at, self.size)?;
+        put_u8(out, &mut at, self.icons)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        let cursor = get_u8(message, &mut at)?;
+        let size = get_u8(message, &mut at)?;
+        let icons = get_u8(message, &mut at)?;
+        (at == message.len()).then_some(Themes { cursor, size, icons })
+    }
+}
+
 /// The terminal's answer to Size: `kind` is SIZE (10) again, then its columns and rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizeAnswer {
@@ -1043,6 +1079,7 @@ pub enum Request<'a> {
     Accent(Accent),
     Shape(Shape),
     Transparency(Transparency),
+    Themes(Themes),
 }
 
 impl<'a> Request<'a> {
@@ -1080,6 +1117,7 @@ impl<'a> Request<'a> {
             Accent::OP => Accent::decode(message).map(Request::Accent),
             Shape::OP => Shape::decode(message).map(Request::Shape),
             Transparency::OP => Transparency::decode(message).map(Request::Transparency),
+            Themes::OP => Themes::decode(message).map(Request::Themes),
             _ => None,
         }
     }
@@ -1242,6 +1280,11 @@ mod written_tests {
         assert_eq!(Transparency::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::Transparency(sent)));
         assert_eq!(Transparency::decode(&out[..n + 1]), None);
+        let sent = Themes { cursor: 7, size: 7, icons: 7 };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(Themes::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::Themes(sent)));
+        assert_eq!(Themes::decode(&out[..n + 1]), None);
         let sent = SizeAnswer { kind: 7, columns: 0x1234, rows: 0x1234 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(SizeAnswer::decode(&out[..n]), Some(sent));

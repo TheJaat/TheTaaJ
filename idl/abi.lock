@@ -1096,3 +1096,4 @@ display 1 Accent 36 red:u8 green:u8 blue:u8
 display 1 Transparency 38 on:u8
 display 1 Shape 37 corners:u8 shadow:u8
 window 1 Accent reply kind:u8 red:u8 green:u8 blue:u8
+display 1 Themes 39 cursor:u8 size:u8 icons:u8

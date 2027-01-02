@@ -220,6 +220,22 @@ impl<'a> Image<'a> {
     pub fn get(&self, x: i32, y: i32) -> Option<u32> {
         self.bounds().contains(x, y).then(|| self.pixels[y as usize * self.stride + x as usize])
     }
+
+    /// Whether `from` of this image holds exactly the pixels of `other`
+    /// (look-2: a kept blur is used again only over what it was made
+    /// from). False if `from` is not all inside this image, or is not
+    /// `other`'s size. A row at a time, as slices: the compiler's own
+    /// comparison of memory, many bytes at once.
+    pub fn same(&self, from: Rect, other: &Image) -> bool {
+        if from.clip(&self.bounds()) != from || (from.width, from.height) != (other.width, other.height) {
+            return false;
+        }
+        (0..from.height as usize).all(|row| {
+            let mine = (from.y as usize + row) * self.stride + from.x as usize;
+            let theirs = row * other.stride;
+            self.pixels[mine..mine + from.width as usize] == other.pixels[theirs..theirs + from.width as usize]
+        })
+    }
 }
 
 /// Whether `length` pixels hold `height` rows of `width`, `stride` apart.
@@ -288,6 +304,19 @@ impl<'a> Surface<'a> {
         if self.bounds().contains(x, y) {
             self.pixels[y as usize * self.stride + x as usize] = pixel;
         }
+    }
+
+    /// The pixels of row `y` from column `x`, `count` of them, if all are
+    /// on the surface (look-2: the cursor's sprite saves and puts back
+    /// what it covers a row at a time).
+    pub fn line(&mut self, x: i32, y: i32, count: u32) -> Option<&mut [u32]> {
+        let bounds = self.bounds();
+        if count == 0 {
+            return Some(&mut []);
+        }
+        let last = i32::try_from(count - 1).ok().and_then(|more| x.checked_add(more));
+        let whole = bounds.contains(x, y) && last.is_some_and(|last| bounds.contains(last, y));
+        whole.then(|| self.row(x, y, count))
     }
 
     /// The pixels of row `y` from column `x`, `count` of them - inside
@@ -1904,6 +1933,36 @@ mod tests {
                 assert_eq!(pixels[y * 10 + x], expected, "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn a_line_is_given_only_if_all_of_it_is_on_the_surface() {
+        let mut pixels = [7u32; 4 * 3];
+        let mut surface = Surface::new(&mut pixels, 4, 3, 4).unwrap();
+        surface.line(1, 2, 3).unwrap().fill(9);
+        assert_eq!(surface.get(3, 2), Some(9));
+        assert_eq!(surface.get(0, 2), Some(7));
+        assert!(surface.line(2, 0, 3).is_none());
+        assert!(surface.line(-1, 0, 2).is_none());
+        assert!(surface.line(0, 3, 1).is_none());
+        assert_eq!(surface.line(9, 9, 0).map(|line| line.len()), Some(0));
+    }
+
+    #[test]
+    fn same_compares_a_part_with_a_whole_image() {
+        let pixels: Vec<u32> = (0..6 * 5).map(|n| 1000 + n).collect();
+        let image = Image::new(&pixels, 6, 5, 6).unwrap();
+        // (1, 1) to (3, 2) of it, with a stride of its own.
+        let part = [1007, 1008, 1009, 0, 1013, 1014, 1015, 0];
+        let other = Image::new(&part, 3, 2, 4).unwrap();
+        assert!(image.same(Rect::new(1, 1, 3, 2), &other));
+        assert!(!image.same(Rect::new(0, 1, 3, 2), &other), "other pixels");
+        assert!(!image.same(Rect::new(1, 1, 2, 2), &other), "another size");
+        assert!(!image.same(Rect::new(4, 4, 3, 2), &other), "not all inside");
+        let changed = [1007, 1008, 1009, 0, 1013, 1014, 1016, 0];
+        assert!(!image.same(Rect::new(1, 1, 3, 2), &Image::new(&changed, 3, 2, 4).unwrap()), "its last pixel");
+        // Nothing is nothing.
+        assert!(image.same(Rect::new(0, 0, 0, 0), &Image::new(&[], 0, 0, 0).unwrap()));
     }
 
     #[test]

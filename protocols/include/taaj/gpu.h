@@ -73,7 +73,7 @@ static inline size_t gpu_power_encode(unsigned char *out, size_t room, uint8_t o
     return at;
 }
 
-/* Display to driver (k229-1): the arrow's tip at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered. Handles: none. Its length, or 0 if it does not fit. */
+/* Display to driver (k229-1): the pointer's hot spot (look-2: the arrow's tip, or a shape's middle) at (x, y) of the screen's resource on the cursor plane, the shape last sent; `shown` 0 hides it. mark is 0xFFFFFFFD. The driver shows it on the scanout whose rectangle holds (x, y), at (x, y) less that rectangle's corner; before any Shape, or without a cursor plane, it is only remembered. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t gpu_cursor_encode(unsigned char *out, size_t room, uint32_t mark, uint32_t x, uint32_t y, uint32_t shown)
 {
     size_t at = 0;
@@ -103,7 +103,7 @@ static inline size_t gpu_hello_encode(unsigned char *out, size_t room, uint32_t 
     return at;
 }
 
-/* Display to driver (k229-1): the arrow's picture, `width` x `height` (1 to 64 each) pixels of 32-bit ARGB, alpha in the top byte (0 clear, 255 solid), row after row; (hot_x, hot_y) its tip, inside it. mark is 0xFFFFFFFB. Sent when the shape changes (a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown. Handles: none. Its length, or 0 if it does not fit. */
+/* Display to driver (k229-1): the pointer's picture, `width` x `height` (1 to 64 each; the display sends at most 60, as 64x64 and the record pass a message's 16 KiB) pixels of 32-bit ARGB, alpha in the top byte - straight, not premultiplied (look-2: smooth edges, alpha the pixel's cover) - row after row; (hot_x, hot_y) its hot spot (the arrow's tip, a shape's middle), inside it. mark is 0xFFFFFFFB. Sent when the shape, its look or its size changes (look-2; a monitor of another scale), and again after each Hello answered 1. Shown at the last Cursor's place, if it was shown. Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t gpu_shape_encode(unsigned char *out, size_t room, uint32_t mark, uint16_t width, uint16_t height, uint16_t hot_x, uint16_t hot_y, uint32_t unused, const void *pixels, size_t pixels_length)
 {
     size_t at = 0;

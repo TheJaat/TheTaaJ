@@ -223,6 +223,176 @@ pub fn frost(surface: &mut Surface, rect: Rect, tint: u32, alpha: u8, format: &F
     true
 }
 
+/// Frosted glass kept from one composition to the next (look-2, the
+/// design's "blurred menu" cache): the pixels it was made over, and the
+/// glass made of them - the blur with the tint laid over it, whole, at
+/// the surface's resolution. Used again only over exactly the pixels it
+/// was made of (`Image::same`, a compare of memory, a tenth of a blur's
+/// time), so it never needs telling what changed under it: a window
+/// that drew there, a notification, anything. Made ahead, while nothing
+/// moves, from what the screen shows where the menu will open (the
+/// display's `prepare_menu`): then opening the menu blurs nothing.
+///
+/// Two buffers of the area's size (a 300x818 menu: 1.9 MiB), a third
+/// while an animation's frames defer (`settle`, `let_pending_go`), asked with
+/// `try_reserve` - never needed: without them the glass is made each
+/// time, as before. Let go with the display's other caches when memory
+/// runs low.
+#[derive(Default)]
+pub struct Glass {
+    under: Vec<u32>,
+    glass: Vec<u32>,
+    /// What `glass` is: where it is on the screen, its tint and the
+    /// tint's opacity. None: nothing kept.
+    made: Option<(Rect, u32, u8)>,
+    /// What lay under it when an animation's frame found the glass stale
+    /// and laid it anyway (`frost`'s `defer`): the glass is made of this
+    /// after that frame (`settle`). Empty: nothing waits.
+    pending: Vec<u32>,
+    pending_for: Option<(Rect, u32, u8)>,
+}
+
+/// How `Glass::frost` drew.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Frosted {
+    /// The glass kept was laid: nothing blurred.
+    Kept,
+    /// Blurred now (and kept, if it could be).
+    Made,
+    /// The kept glass laid over what is no longer what it was made of,
+    /// in an animation's frame: made again after it (`settle`).
+    Stale,
+    /// Nothing drawn: a format of bits, or no memory (`frost`'s false).
+    Not,
+}
+
+impl Glass {
+    /// The bytes it holds.
+    pub fn bytes(&self) -> usize {
+        (self.under.capacity() + self.glass.capacity() + self.pending.capacity()) * 4
+    }
+
+    /// Whether the glass kept is for `place` on the screen, `tint` at
+    /// `alpha`, and was made of what `rect` of `source` holds now.
+    pub fn fits(&self, source: &Image, rect: Rect, place: Rect, tint: u32, alpha: u8) -> bool {
+        self.made == Some((place, tint, alpha))
+            && Image::new(&self.under, rect.width, rect.height, rect.width as usize).is_some_and(|under| source.same(rect, &under))
+    }
+
+    /// The glass made of `rect` of `source` (all of it inside), for
+    /// `place` on the screen, and kept. False - nothing kept - for a
+    /// format of bits or if the memory is not there.
+    pub fn make(&mut self, source: &Image, rect: Rect, place: Rect, tint: u32, alpha: u8, format: &Format, pool: &mut Pool) -> bool {
+        self.made = None;
+        let count = rect.width as usize * rect.height as usize;
+        if rect.is_empty() || rect.clip(&source.bounds()) != rect || !format.bytes() || !room(&mut self.under, count) || !room(&mut self.glass, count) {
+            return false;
+        }
+        let stride = rect.width as usize;
+        if let Some(mut under) = Surface::new(&mut self.under, rect.width, rect.height, stride) {
+            under.copy(source, rect, 0, 0);
+        }
+        // Blurred from `under` itself, not a copy of it (as `frost` must
+        // make): lent as the picture, and taken back.
+        let picture = Picture { width: rect.width, height: rect.height, pixels: core::mem::take(&mut self.under) };
+        let blurred = picture.blurred(pool);
+        self.under = picture.pixels;
+        let Some(blurred) = blurred else { return false };
+        // The tint, then the blur over it at what the tint leaves, as
+        // `frost` lays them.
+        if let (Some(mut glass), Some(image)) = (Surface::new(&mut self.glass, rect.width, rect.height, stride), Image::new(&blurred.pixels, rect.width, rect.height, stride)) {
+            let whole = glass.bounds();
+            glass.fill(whole, tint);
+            glass.blend(&image, whole, 0, 0, 255 - alpha, format);
+        }
+        pool.give(blurred.pixels);
+        self.made = Some((place, tint, alpha));
+        true
+    }
+
+    /// `rect` of `surface` (at `place` on the screen) made frosted
+    /// glass of `tint` at `alpha`, as `frost` makes it: the kept glass
+    /// laid if it fits what is there, else made now and kept. A `rect`
+    /// not all on the surface is frosted as `frost` does, not kept.
+    ///
+    /// With `defer` (an animation's frame, whose budget is 2 ms: the
+    /// menu fading in over a window that opens or closes under it, and
+    /// so changes under it at every frame), glass kept for the same
+    /// place and tint is laid even though what is under it changed, and
+    /// what is there now kept for `settle` to make the glass of after
+    /// the frame: the change shows a frame later (10 ms), and the frame
+    /// never blurs - as compositors use the last frame's blur.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frost(&mut self, surface: &mut Surface, rect: Rect, place: Rect, tint: u32, alpha: u8, format: &Format, pool: &mut Pool, defer: bool) -> Frosted {
+        let made = |done: bool| if done { Frosted::Made } else { Frosted::Not };
+        if rect.clip(&surface.bounds()) != rect {
+            return made(frost(surface, rect, tint, alpha, format, pool));
+        }
+        let key = (place, tint, alpha);
+        let how = if self.fits(&surface.image(), rect, place, tint, alpha) {
+            Frosted::Kept
+        } else if defer && self.made == Some(key) && room(&mut self.pending, rect.width as usize * rect.height as usize) {
+            if let Some(mut pending) = Surface::new(&mut self.pending, rect.width, rect.height, rect.width as usize) {
+                pending.copy(&surface.image(), rect, 0, 0);
+            }
+            self.pending_for = Some(key);
+            Frosted::Stale
+        } else if self.make(&surface.image(), rect, place, tint, alpha, format, pool) {
+            Frosted::Made
+        } else {
+            return made(frost(surface, rect, tint, alpha, format, pool));
+        };
+        if let Some(glass) = Image::new(&self.glass, rect.width, rect.height, rect.width as usize) {
+            surface.copy(&glass, glass.bounds(), rect.x, rect.y);
+        }
+        how
+    }
+
+    /// Room asked ahead for what a deferred frame keeps (`count`
+    /// pixels): the display asks on the press that opens the menu, so
+    /// no frame of its fade asks memory.
+    pub fn reserve_pending(&mut self, count: usize) {
+        let _ = room(&mut self.pending, count);
+    }
+
+    /// What a deferred frame kept (`frost`'s `defer`) given back: the
+    /// menu closed, no frame defers again soon.
+    pub fn let_pending_go(&mut self) {
+        if self.pending_for.is_none() {
+            self.pending = Vec::new();
+        }
+    }
+
+    /// The glass made of what a deferred frame found under it (`frost`'s
+    /// `defer`), if one did: where it is on the screen, to be drawn again
+    /// there - also if it could not be made (no memory: the stale glass
+    /// is then dropped, and the next composition, not deferred, makes it
+    /// or draws as without). None if nothing waited.
+    pub fn settle(&mut self, format: &Format, pool: &mut Pool) -> Option<Rect> {
+        let (place, tint, alpha) = self.pending_for.take()?;
+        let pending = core::mem::take(&mut self.pending);
+        let made = Image::new(&pending, place.width, place.height, place.width as usize).is_some_and(|source| self.make(&source, source.bounds(), place, tint, alpha, format, pool));
+        if !made {
+            self.made = None;
+        }
+        self.pending = pending;
+        Some(place)
+    }
+}
+
+/// `pixels` made `count` long, the memory asked for only if it holds
+/// fewer: false if it is not there.
+fn room(pixels: &mut Vec<u32>, count: usize) -> bool {
+    if pixels.capacity() < count {
+        pixels.clear();
+        if pixels.try_reserve_exact(count).is_err() {
+            return false;
+        }
+    }
+    pixels.resize(count, 0);
+    true
+}
+
 /// What text must reach on what it is drawn on (WCAG AA, 4.5:1, with
 /// `gui::accent`'s room for its tables).
 const AA: u32 = 455;
@@ -297,6 +467,108 @@ mod tests {
         assert!(!frost(&mut small, whole, 0, 200, &rgb565, &mut Pool::default()));
         assert!(!frost(&mut small, Rect::new(10, 10, 4, 4), 0, 200, &format, &mut Pool::default()));
         assert!(pixels.iter().all(|&p| p == 5));
+    }
+
+    #[test]
+    fn kept_glass_is_the_same_glass_and_only_over_what_it_was_made_of() {
+        let format = Format::XRGB8888;
+        let scene = |pixels: &mut Vec<u32>| {
+            let mut surface = Surface::new(pixels, 64, 48, 64).unwrap();
+            surface.fill(Rect::new(0, 0, 64, 48), 0x0010_2030);
+            surface.fill(Rect::new(20, 0, 30, 48), 0x00F0_E0D0);
+        };
+        let rect = Rect::new(8, 6, 40, 30);
+        let place = rect.offset(100, 200);
+        // What `frost` draws, once.
+        let mut want = alloc::vec![0u32; 64 * 48];
+        scene(&mut want);
+        assert!(frost(&mut Surface::new(&mut want, 64, 48, 64).unwrap(), rect, 0x0020_3040, 200, &format, &mut Pool::default()));
+        let mut glass = Glass::default();
+        let mut pool = Pool::default();
+        let mut pixels = alloc::vec![0u32; 64 * 48];
+        // Made the first time, laid the second: the same pixels both times.
+        for expected in [Frosted::Made, Frosted::Kept] {
+            scene(&mut pixels);
+            let mut surface = Surface::new(&mut pixels, 64, 48, 64).unwrap();
+            assert_eq!(glass.frost(&mut surface, rect, place, 0x0020_3040, 200, &format, &mut pool, false), expected);
+            assert_eq!(pixels, want);
+        }
+        assert!(glass.bytes() >= 2 * 40 * 30 * 4);
+        // One pixel under it changed: made again, of the change.
+        scene(&mut pixels);
+        pixels[20 * 64 + 30] = 0x00FF_0000;
+        let mut changed = pixels.clone();
+        assert!(frost(&mut Surface::new(&mut changed, 64, 48, 64).unwrap(), rect, 0x0020_3040, 200, &format, &mut Pool::default()));
+        assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool, false), Frosted::Made);
+        assert_eq!(pixels, changed);
+        // Another tint, opacity or place: made again.
+        for (tint, alpha, at) in [(0x0020_3041, 200, place), (0x0020_3040, 201, place), (0x0020_3040, 200, place.offset(1, 0))] {
+            scene(&mut pixels);
+            assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, at, tint, alpha, &format, &mut pool, false), Frosted::Made);
+        }
+        // Made ahead from an image (the display's back buffer), then laid.
+        let mut ahead = Glass::default();
+        scene(&mut pixels);
+        assert!(ahead.make(&Image::new(&pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool));
+        assert!(ahead.fits(&Image::new(&pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200));
+        assert_eq!(ahead.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool, false), Frosted::Kept);
+        assert_eq!(pixels, want);
+        // Past the surface's edge: frosted as `frost` does, not kept.
+        let mut edge = Glass::default();
+        scene(&mut pixels);
+        let mut cut = pixels.clone();
+        assert!(frost(&mut Surface::new(&mut cut, 64, 48, 64).unwrap(), Rect::new(40, 40, 40, 40), 0x0020_3040, 200, &format, &mut Pool::default()));
+        assert_eq!(edge.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), Rect::new(40, 40, 40, 40), place, 0x0020_3040, 200, &format, &mut pool, false), Frosted::Made);
+        assert_eq!((pixels == cut, edge.bytes()), (true, 0));
+        // A format of bits: nothing drawn, nothing kept.
+        let rgb565 = Format { red_size: 5, red_shift: 11, green_size: 6, green_shift: 5, blue_size: 5, blue_shift: 0 };
+        scene(&mut pixels);
+        let before = pixels.clone();
+        assert_eq!(edge.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0, 200, &rgb565, &mut pool, false), Frosted::Not);
+        assert!(!edge.make(&Image::new(&before, 64, 48, 64).unwrap(), rect, place, 0, 200, &rgb565, &mut pool));
+        assert_eq!(pixels, before);
+        assert!(!edge.make(&Image::new(&before, 64, 48, 64).unwrap(), Rect::new(0, 0, 0, 0), place, 0, 200, &format, &mut pool));
+        assert_eq!(edge.settle(&format, &mut pool), None, "nothing waits");
+    }
+
+    #[test]
+    fn a_deferred_frame_lays_the_kept_glass_and_the_new_is_made_after() {
+        let format = Format::XRGB8888;
+        let rect = Rect::new(4, 4, 40, 30);
+        let place = rect.offset(10, 20);
+        let mut pixels = alloc::vec![0x0030_6090u32; 64 * 48];
+        let mut glass = Glass::default();
+        let mut pool = Pool::default();
+        // Nothing kept yet: made, deferred or not.
+        assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool, true), Frosted::Made);
+        let first = pixels.clone();
+        // What is under it changes: the frame lays the old glass...
+        let mut changed = alloc::vec![0x0030_6090u32; 64 * 48];
+        changed[10 * 64 + 10] = 0x00FF_FFFF;
+        let mut pixels = changed.clone();
+        assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool, true), Frosted::Stale);
+        assert_eq!(pixels, first, "the old glass laid");
+        // ...and after it, the glass of the change is made: the next
+        // frame lays it, as a frost of the change would be.
+        assert_eq!(glass.settle(&format, &mut pool), Some(place));
+        assert_eq!(glass.settle(&format, &mut pool), None, "once");
+        // What the deferred frame kept given back once nothing waits;
+        // asked again ahead.
+        let before = glass.bytes();
+        glass.let_pending_go();
+        assert!(glass.bytes() < before);
+        glass.reserve_pending(40 * 30);
+        assert_eq!(glass.bytes(), before);
+        glass.let_pending_go();
+        assert!(glass.bytes() < before);
+        let mut want = changed.clone();
+        assert!(frost(&mut Surface::new(&mut want, 64, 48, 64).unwrap(), rect, 0x0020_3040, 200, &format, &mut Pool::default()));
+        let mut pixels = changed.clone();
+        assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3040, 200, &format, &mut pool, true), Frosted::Kept);
+        assert_eq!(pixels, want);
+        // Another tint is not deferred: made at once.
+        let mut pixels = changed.clone();
+        assert_eq!(glass.frost(&mut Surface::new(&mut pixels, 64, 48, 64).unwrap(), rect, place, 0x0020_3041, 200, &format, &mut pool, true), Frosted::Made);
     }
 
     #[test]
