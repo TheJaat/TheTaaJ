@@ -1015,6 +1015,16 @@ const _: () = assert!(protocol::TRIAL_MAX_SECONDS == net::addressing::TRIAL_MAX_
 // Wi-Fi station, its third the WireGuard tunnel (wireguard-1; mak-hand-1
 // put it in ADDRESSING as CARD_TUNNEL, not as the Wi-Fi station).
 const _: () = assert!(HOTPLUGS == 3 && WG == 2);
+// The tunnel's card's MAC, as net::kept refuses to keep it (mak-hand-1):
+// the card's own.
+const _: () = {
+    let (a, b) = (net::kept::TUNNEL, wireguard::card::OURS);
+    let mut i = 0;
+    while i < 6 {
+        assert!(a[i] == b[i], "net::kept::TUNNEL must be wireguard::card::OURS");
+        i += 1;
+    }
+};
 
 /// ADDRESS_SET's and ADDRESS_CONFIRM's refusals, as statuses.
 fn addressing_status(refused: net::addressing::Refused) -> u8 {

@@ -228,6 +228,13 @@ fn keepable(program: &str, net: &Net, on: u8, routes: bool) -> bool {
         eprintln!("{program}: not kept: a Wi-Fi interface's address is not kept: one address would be taken on every network it joins");
         return false;
     }
+    // The WireGuard tunnel (mak-hand-1): its address comes from its
+    // configuration, asked of the card by DHCP; a kept line would shadow
+    // a changed one.
+    if how.card == protocol::CARD_TUNNEL {
+        eprintln!("{program}: not kept: a WireGuard tunnel's address is not kept here: it is its configuration's (wg import)");
+        return false;
+    }
     if routes && how.mode != protocol::ADDRESSING_MANUAL {
         eprintln!("{program}: not kept: routes are kept only with an address set by hand (route address {on} ... trial 0 --keep)");
         return false;

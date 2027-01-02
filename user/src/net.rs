@@ -1994,6 +1994,9 @@ pub enum NotKept {
     OnTrial,
     /// The Wi-Fi station: one address for every network it joins.
     Wifi,
+    /// The WireGuard tunnel: its address is its configuration's
+    /// (mak-hand-1, where net-keep-1 met wireguard-1).
+    Tunnel,
     /// What would be kept is no setting a machine can start with.
     Refused(::net::kept::Refusal),
     /// `/etc/network` and its last good copy are both damaged.
@@ -2013,6 +2016,7 @@ impl NotKept {
             NotKept::Net(why) => alloc::format!("the network service: {why}"),
             NotKept::OnTrial => String::from("a change is on trial there: keep it or go back first"),
             NotKept::Wifi => String::from("a Wi-Fi interface's address is not kept: one address would be taken on every network it joins"),
+            NotKept::Tunnel => String::from("a WireGuard tunnel's address is not kept here: it is its configuration's (wg import)"),
             NotKept::Refused(why) => why.describe(),
             NotKept::Damaged(why) => alloc::format!("{why}; to start again: rm {FILE} {FILE_GOOD}"),
             NotKept::Files(why) => alloc::format!("{FILE} cannot be written: {why}"),
@@ -2094,6 +2098,9 @@ pub fn keep_interface(net: &Net, files: &crate::files::Files, on: u8) -> Result<
     }
     if how.card == net::CARD_WIFI {
         return Err(NotKept::Wifi);
+    }
+    if how.card == net::CARD_TUNNEL {
+        return Err(NotKept::Tunnel);
     }
     let mac = card.mac;
     let entry = if how.mode == net::ADDRESSING_MANUAL {

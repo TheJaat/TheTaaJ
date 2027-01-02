@@ -71,6 +71,15 @@ pub struct Entry {
     pub routes: Vec<Route>,
 }
 
+/// The WireGuard tunnel's card's MAC (wireguard-1's
+/// `wireguard::card::OURS`: the same for every tunnel; a const assertion
+/// in the network service holds the two together). Its address is its
+/// configuration's, answered by the card itself to DHCP (`wg import`):
+/// a line for it would set the interface by hand and shadow a changed
+/// configuration, so none is kept or applied (mak-hand-1, where
+/// net-keep-1 met wireguard-1).
+pub const TUNNEL: [u8; 6] = [0x02, 0x77, 0x67, 0x00, 0x00, 0x01];
+
 /// Why a line that reads is not a setting a machine can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invalid {
@@ -79,6 +88,9 @@ pub enum Invalid {
     /// The MAC is a group's (its first byte's lowest bit) or all zeros:
     /// no card has it.
     NotACard,
+    /// The WireGuard tunnel's card ([`TUNNEL`]): its address is its
+    /// configuration's.
+    Tunnel,
     /// A route's network has bits past its prefix.
     RouteNetwork(Route),
     /// A route's router is not on the card's network, or is this machine,
@@ -102,6 +114,7 @@ impl Invalid {
         match self {
             Invalid::Setting(problem) => problem.describe(),
             Invalid::NotACard => String::from("the MAC is no card's (a group's, or all zeros)"),
+            Invalid::Tunnel => String::from("the WireGuard tunnel's address is its configuration's (wg import): not kept here"),
             Invalid::RouteNetwork(route) => alloc::format!("the route to {}/{} has bits past its prefix", route.network, route.prefix),
             Invalid::RouteRouter(route) => alloc::format!("the route to {}/{}: {} is not a router on the card's network", route.network, route.prefix, route.via),
             Invalid::RouteTwice(route) => alloc::format!("two routes to {}/{}", route.network, route.prefix),
@@ -121,6 +134,9 @@ impl Entry {
     pub fn check(&self) -> Result<(), Invalid> {
         if self.mac[0] & 1 != 0 || self.mac == [0; 6] {
             return Err(Invalid::NotACard);
+        }
+        if self.mac == TUNNEL {
+            return Err(Invalid::Tunnel);
         }
         self.manual.check().map_err(Invalid::Setting)?;
         if self.routes.len() > ROUTES_MOST {

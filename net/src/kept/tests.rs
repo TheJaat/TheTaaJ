@@ -156,7 +156,7 @@ fn a_line_that_reads_but_no_machine_can_have_is_invalid() {
     many.routes = (0..=ROUTES_MOST).map(|n| Route { network: Ipv4([10, 9, n as u8, 0]), prefix: 24, via: Ipv4::NONE }).collect();
     assert_eq!(many.check(), Err(Invalid::TooManyRoutes));
     // Every refusal says something.
-    for why in [Invalid::NotACard, Invalid::TooManyRoutes, Invalid::AddressTwice(OTHER), Invalid::RouteTwice(Route { network: ip("10.9.0.0"), prefix: 16, via: Ipv4::NONE })] {
+    for why in [Invalid::NotACard, Invalid::Tunnel, Invalid::TooManyRoutes, Invalid::AddressTwice(OTHER), Invalid::RouteTwice(Route { network: ip("10.9.0.0"), prefix: 16, via: Ipv4::NONE })] {
         assert!(!why.describe().is_empty());
     }
     assert_eq!(Invalid::AddressTwice(OTHER).describe(), "the address is kept for another card, 52:54:00:12:34:57");
@@ -425,4 +425,23 @@ fn keeping_a_card_in_place_out_and_with_a_route_moved() {
     assert_eq!(full.keep_card(MAC, Some(bare(MAC, "10.1.0.5"))), Err(Refusal::Full));
     assert!(full.keep_card([2, 0, 0, 0, 1, 0], Some(bare([2, 0, 0, 0, 1, 0], "10.1.0.5"))).is_ok(), "in its place there is room");
     assert!(!Refusal::Full.describe().is_empty());
+}
+
+/// The WireGuard tunnel's card (mak-hand-1): its address is its
+/// configuration's, so a line for it - written by hand, or left from
+/// before the refusal - is not usable, and keeping one is refused
+/// while any other card's line is kept as before.
+#[test]
+fn the_tunnels_card_is_never_kept() {
+    let tunnel = "interface 02:77:67:00:00:01 address 10.99.0.2/24 router 10.99.0.1 dns 10.99.0.1\n";
+    let kept = parse(&alloc::format!("{tunnel}interface 52:54:00:12:34:56 address 10.0.2.50/24 router 10.0.2.2 dns 10.0.2.3\n")).unwrap();
+    assert_eq!(kept.entries[0].mac, TUNNEL);
+    assert_eq!(usable_entry(&kept, TUNNEL), Some(Err(Invalid::Tunnel)));
+    assert!(matches!(usable_entry(&kept, MAC), Some(Ok(_))));
+    let mut kept = parse("").unwrap();
+    let line = Entry { mac: TUNNEL, ..entry(MAC, "10.99.0.2") };
+    assert_eq!(kept.keep_card(TUNNEL, Some(line)), Err(Refusal::Invalid(Invalid::Tunnel)));
+    assert!(kept.entries.is_empty());
+    assert!(kept.keep_card(MAC, Some(entry(MAC, "10.0.2.50"))).is_ok());
+    assert_eq!(Invalid::Tunnel.describe(), "the WireGuard tunnel's address is its configuration's (wg import): not kept here");
 }
