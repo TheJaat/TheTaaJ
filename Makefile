@@ -12,7 +12,7 @@ export PATH := $(PATH):/usr/sbin:/sbin
         uefi-loader run64-uefi boot64-uefi-test uefi-menu64-test bios-menu64-test uefi-place64-test aarch64-esp run-aarch64-uefi aarch64-uefi-test aarch64-menu-test user64 libc64 cprogs64 cput libc-test \
         tcc64 tcc-aarch64 tcc64-test aarch64-tcc-test nasm64 nasm-aarch64 nasm-host nasm64-test aarch64-nasm-test cxx64 cxx-aarch64 cxx64-test aarch64-cxx-test \
         pdpmake64 pdpmake-aarch64 make64-test aarch64-make-test libmake64-test aarch64-libmake-test pipe64-test aarch64-pipe-test imaged64-test aarch64-imaged-test thread64-test wake64-test aarch64-thread-test bigmem64-test aarch64-bigmem-test basics64-test aarch64-basics-test ground64-test aarch64-ground-test vector64-test tlbstress64-test ground2-64-test aarch64-ground2-test handles64-test aarch64-handles-test times64-test aarch64-times-test pages64-test aarch64-pages-test zlib64 zlib-aarch64 jobs64-test aarch64-jobs-test jobcheck64-test aarch64-jobcheck-test eintr64-test aarch64-eintr-test \
-        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test riscv64-netdebug-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
+        llvm64 llvm-aarch64 host-llvm clang-tblgen lldb64 lldb-aarch64 host-lldb-tblgen lldb64-native-test aarch64-lldb-native-test llvm64-test clang64-test aarch64-clang-test aarch64-llvm-test llvm-put llvm-put-aarch64 secureboot64-test crashrec64-test crashwords64-test crashstop64-test netdebug64-test netdebug-cards64-test aarch64-netdebug-test aarch64-crashrec-test kernel-key aarch64-secureboot-test aarch64-noncoherent-test aarch64-its-test aarch64-schedbench-test aarch64-sdhci-test aarch64-crypt-root-test aarch64-discard-test aarch64-kill-test aarch64-usbaudio-test aarch64-inithang-test aarch64-smp-test la57-64-test kernel-riscv64 riscv64-test user-riscv64 cprogs-riscv64 cprogs-riscv64-locked riscv64-disk riscv64-disk-test riscv64-pci-test riscv64-noncoherent-test riscv64-net-test riscv64-netdebug-test run-riscv64 run-riscv64-screen kernel-loongarch64 loongarch64-test user-loongarch64 cprogs-loongarch64 cprogs-loongarch64-locked user-ppc64le user-s390x user-mips64el user-sparc64 percpu-test libc-percpu-check host-llvm-all kernel-mips64el mips64el-test kernel-sparc64 sparc64-test kernel-s390x s390x-test s390x-disk cprogs-s390x cprogs-mips64el cprogs-sparc64 mips64el-disk sparc64-disk kernel-ppc64le ppc64le-disk ppc64le-test cprogs-ppc64le numa64-test cpuoff64-test aarch64-numa-test
 
 # Default target
 all: $(BUILD_DIR) build-bootloader build-kernel iso disk tfsdisk
@@ -4530,7 +4530,9 @@ endif
 
 # LoongArch64 (K170): the fourth CPU's first step - exceptions, its own
 # page tables and TLB refill, the constant timer, threads, on one CPU;
-# no programs yet. Asked for by name only (kernel-loongarch64,
+# since k170-loong-1 the programs' checks (user mode, IPC, files, kill,
+# ctls), its programs embedded as RISC-V's (user-loongarch64, below).
+# Asked for by name only (kernel-loongarch64,
 # loongarch64-test): not on `make`'s default path nor test64's until the
 # port has come further. The target is added to the pinned toolchain
 # here, not in rust-toolchain.toml, so that no other build fetches it.
@@ -4540,7 +4542,8 @@ KERNEL_LA64_TARGET = loongarch64-unknown-none-softfloat
 KERNEL_LA64_ELF    = $(KERNEL64_DIR)/target/$(KERNEL_LA64_TARGET)/release/kernel64
 HAVE_LA64          := $(shell command -v qemu-system-loongarch64 >/dev/null && echo yes)
 
-kernel-loongarch64:
+kernel-loongarch64: user-loongarch64
+	$(MAKE) --no-print-directory cprogs-loongarch64 C_LA64_PROGRAMS=ctls
 	@cd $(KERNEL64_DIR) && rustup target list --installed | grep -qx $(KERNEL_LA64_TARGET) \
 	    || rustup target add $(KERNEL_LA64_TARGET)
 	cd $(KERNEL64_DIR) && cargo build --release --target $(KERNEL_LA64_TARGET)
@@ -5317,9 +5320,11 @@ sparc64-disk: user-sparc64 cprogs-sparc64 tfstool-rs
 # the others are built (every instruction assembled for its CPU). About
 # ten seconds. libc-percpu-check builds libc's Rust half - the thread
 # pointer (threads.rs) - for the CPUs whose taaj library builds: the
-# PowerPC64s, s390x, MIPS64 and SPARC64. LoongArch64, ARMv7-A and
-# RISC-V 32 wait for their system call (taaj::syscall6: K170, K175) and
-# RISC-V 32 for 64-bit atomics in abi (K175). The system's clang, as
+# PowerPC64s, s390x, MIPS64 and SPARC64. LoongArch64's is built whole
+# by cprogs-loongarch64 since its system call came (k170-loong-1).
+# ARMv7-A and RISC-V 32 are left out as K166 left them, waiting then
+# for their system call (taaj::syscall6: K175) and RISC-V 32 for 64-bit
+# atomics in abi (K175). The system's clang, as
 # the other new CPUs' (its LLVM has every target), until
 # HOST_LLVM_NAME=llvm-23.1.5-all is the default.
 PERCPU_CPUS = x86_64 aarch64 riscv64 i686 riscv32 loongarch64 armv7 ppc64le ppc64 s390x mips64el sparc64
@@ -5507,6 +5512,82 @@ ifeq ($(HAVE_CC),yes)
 	fi
 else
 	@echo "Clang or lld not found: no C programs for RISC-V 64 (sudo apt install clang lld)"
+endif
+
+# LoongArch64's programs (K170, k170-loong-1): the user/ crate and the
+# C library for the fourth CPU, as RISC-V 64's - hard float (lp64d:
+# doubles in fa0-fa7, long double IEEE's 128 bits in software), no LSX
+# or LASX vectors. Rust's loongarch64-unknown-none, with core and alloc
+# from rust-src (no rustup target: the build-std every user/ build
+# does). crypto's C and libc's C by the system's clang, as RISC-V's
+# (host LLVM has X86 and AArch64 only). The same programs as AArch64's
+# but the debugger's two (debug and stepee), whose breakpoint, register
+# names and stepee's own _start are per CPU and wait for the kernel's
+# debugger on LoongArch (STEP answers UnknownCall there). The
+# LoongArch kernel embeds them (kernel-loongarch64).
+USER_LA64_TARGET = loongarch64-unknown-none
+USER_LA64_BINS  := $(filter-out debug stepee,$(USER_A64_BINS))
+LA64_CARGO       = CARGO_TARGET_DIR=target/loongarch64-cc $(USER_CARGO)
+user-loongarch64 cprogs-loongarch64 cprogs-loongarch64-locked: PATH := $(SYSTEM_PATH)
+user-loongarch64: $(CRYPTO_C_DIR)/loongarch64/libtaaj_audited.a user-files-check
+	cd user && $(LA64_CARGO) build --release --target $(USER_LA64_TARGET) $(addprefix --bin ,$(USER_LA64_BINS))
+
+C_LA64_BIN      = $(BUILD_DIR)/c-loongarch64
+LIBC_LA64_RUST  = $(LIBC_DIR)/target/loongarch64-cc/$(USER_LA64_TARGET)/release/libc.a
+LIBC_C_LA64     = $(LIBC_C_A64)
+# ctls as on RISC-V: the C library's thread-locals, checked by exit
+# code, embedded in the kernel for its boot's checks.
+C_LA64_PROGRAMS = $(C_A64_PROGRAMS) ctls
+# -march=loongarch64: the base ISA with its FPU, no LSX - the programs'
+# (Rust's "-lsx"), so that no C code touches a register the kernel
+# does not keep. clang's default code model, "normal": code and data
+# within 2 GiB of each other, as the Rust half's "medium". clang has no
+# strict FP exception behaviour for LoongArch (LIBC_PART_FLAGS asks for
+# it, and libm's fma.c for FENV_ACCESS): it warns and compiles as it
+# would without, allowed once here as for MIPS64 and SPARC64 - the
+# order of the FP operations and fenv's calls is the optimiser's.
+TAAJ_LA64_CFLAGS = --target=loongarch64-unknown-none-elf -march=loongarch64 -mabi=lp64d \
+                   -std=c11 -O2 -Wall -Wextra -Werror -Wno-unsupported-floating-point-opt -Wno-ignored-pragmas -ffreestanding -fno-ident \
+                   $(TAAJ_STACK_FLAGS) -fPIE \
+                   -nostdlibinc -isystem $(LIBC_DIR)/include
+TAAJ_LA64_LDFLAGS = $(TAAJ_A64_LDFLAGS)
+# One at a time, as cprogs-riscv64: kernel-loongarch64 makes ctls with
+# a make of its own.
+cprogs-loongarch64:
+	@mkdir -p $(C_LA64_BIN)
+	@flock $(C_LA64_BIN)/.lock $(MAKE) --no-print-directory cprogs-loongarch64-locked C_LA64_PROGRAMS="$(C_LA64_PROGRAMS)"
+
+cprogs-loongarch64-locked: $(CRYPTO_C_DIR)/loongarch64/libtaaj_audited.a
+ifeq ($(HAVE_CC),yes)
+	cd $(LIBC_DIR) && $(LA64_CARGO) build --release --target $(USER_LA64_TARGET)
+	@if $(call libc-stale,$(C_LA64_BIN)/libc.a,$(LIBC_LA64_RUST)); then \
+	    mkdir -p $(C_LA64_BIN)/lib/libm/ld128 $(C_LA64_BIN)/lib/musl && \
+	    for part in $(LIBC_C_LA64); do \
+	        clang $(TAAJ_LA64_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; libm/ld128/*) echo $(LIBC_LD128_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_LA64_BIN)/lib/$$part.o || exit 1; \
+	    done && \
+	    cp $(LIBC_LA64_RUST) $(C_LA64_BIN)/libc.a.new && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(C_LA64_BIN)/libc.a.new && \
+	    ar rs $(C_LA64_BIN)/libc.a.new $(addprefix $(C_LA64_BIN)/lib/,$(addsuffix .o,$(LIBC_C_LA64))) && \
+	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(C_LA64_BIN)/libc.a.new && \
+	    { $(call replace-if-changed,$(C_LA64_BIN)/libc.a); }; \
+	else echo "  libc.a (LoongArch64) is up to date"; fi
+	@for program in $(C_LA64_PROGRAMS); do \
+	    echo "  CC      $$program.c (LoongArch64)"; \
+	    clang $(TAAJ_LA64_CFLAGS) -c $(LIBC_DIR)/programs/$$program.c -o $(C_LA64_BIN)/$$program.o || exit 1; \
+	    ld.lld $(TAAJ_LA64_LDFLAGS) $(C_LA64_BIN)/$$program.o $(C_LA64_BIN)/libc.a -o $(C_LA64_BIN)/$$program || exit 1; \
+	done
+	@# ctls again, its thread-local template 32 bytes past a multiple
+	@# of 64, as RISC-V's (libc/programs/ctls.c says why).
+	@if echo " $(C_LA64_PROGRAMS) " | grep -q " ctls "; then \
+	    sed 's/^    \.tdata :/    .tdata ALIGN(64) + 32 :/' user/user.ld > $(C_LA64_BIN)/ctls.ld && \
+	    grep -q 'ALIGN(64) + 32' $(C_LA64_BIN)/ctls.ld && \
+	    clang $(TAAJ_LA64_CFLAGS) -DCTLS_OFFSET=32 -c $(LIBC_DIR)/programs/ctls.c -o $(C_LA64_BIN)/ctls.o && \
+	    ld.lld $(filter-out -T user/user.ld,$(TAAJ_LA64_LDFLAGS)) -T $(C_LA64_BIN)/ctls.ld $(C_LA64_BIN)/ctls.o $(C_LA64_BIN)/libc.a -o $(C_LA64_BIN)/ctls 2>&1 \
+	        | grep -v "is not a multiple of alignment" || true; \
+	    test $(C_LA64_BIN)/ctls -nt $(C_LA64_BIN)/ctls.o || { echo "ctls: the link with its offset template failed"; exit 1; }; \
+	fi
+else
+	@echo "Clang or lld not found: no C programs for LoongArch64 (sudo apt install clang lld)"
 endif
 
 # The whole system on AArch64, used: the disk the PC's boot test gets

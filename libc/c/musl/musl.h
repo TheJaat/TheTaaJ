@@ -23,6 +23,11 @@
  * not know the name, and on a core without the extension the word is a
  * `fence` that orders nothing - a no-op, as the hint is meant to be. */
 #define _taaj_spin_hint() __asm__ volatile(".4byte 0x0100000f")
+#elif defined(__loongarch64)
+/* LoongArch64 (K170): no spin hint in the base ISA; Linux's cpu_relax
+ * there is a compiler barrier alone (its `ibar 0` is for code written,
+ * not for waiting). */
+#define _taaj_spin_hint() __asm__ volatile("" ::: "memory")
 #elif defined(__s390x__) || defined(__mips64) || defined(__sparc__)
 /* s390x (K172) has no spin hint; Linux's cpu_relax there is a compiler
  * barrier alone - and on MIPS64 and SPARC64 (K173): MIPS's `yield` is

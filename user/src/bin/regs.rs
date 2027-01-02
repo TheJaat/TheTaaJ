@@ -16,7 +16,7 @@
 //! program's is a register of its own on AArch64 (`SP_EL0`), saved
 //! and restored apart from the rest.
 //!
-//! AArch64 and RISC-V 64 (K169). On x86_64 this would need its own assembly;
+//! AArch64, RISC-V 64 (K169) and LoongArch64 (K170). On x86_64 this would need its own assembly;
 //! there the `gs` program checks the one thing most likely to go
 //! wrong on that CPU's way in and out. On SPARC64 (k173-5) the FPU's
 //! registers: the kernel turns the FPU on at a program's first FP
@@ -27,7 +27,7 @@
 #![no_main]
 #![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
 taaj::program!(main);
 
 #[cfg(target_arch = "aarch64")]
@@ -236,13 +236,122 @@ regs_round_trip:
 "#
 );
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+// LoongArch64 (K170, k170-loong-1): RISC-V's two checks, register for
+// register. LoongArch has no `snez`: `sltu rd, $zero, rj` is 1 when rj
+// is not zero. Its registers by number: r0 zero, r1 ra, r2 tp, r3 sp,
+// r4-r11 a0-a7, r12-r20 t0-t8, r21 (reserved by the ABI, a program's
+// all the same), r22 fp, r23-r31 s0-s8.
+#[cfg(target_arch = "loongarch64")]
+core::arch::global_asm!(
+    r#"
+    // Where the kernel starts this program: counts the registers other
+    // than the two arguments (a0, a1) and the stack pointer that are not
+    // zero - 28: ra, tp, a2-a7, t0-t8, r21, fp, s0-s8 - adds 100 if the
+    // stack pointer is not a multiple of 16, and goes on to Rust with
+    // the count as a third argument, in a2.
+    .section .text._start, "ax"
+    .global _start
+_start:
+    sltu    $a2, $zero, $a2
+    .irp    n, 1,2,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    sltu    $r\n, $zero, $r\n
+    add.d   $a2, $a2, $r\n
+    .endr
+    andi    $t0, $sp, 15
+    beqz    $t0, 1f
+    addi.d  $a2, $a2, 100
+1:
+    b       regs_start
+
+    // u64 regs_round_trip(u64 ticks_call, u64 wait)
+    //
+    // Register n gets 0x400 + n - ra, tp, t1-t8, r21, fp, s0, s2 and
+    // s5-s8: 18 - all but the four the loop needs (t0 counts, s1 is the
+    // call number, s3 the stack pointer as it was, s4 the tick to wait
+    // for). Then system calls - "what time is it?" - until `wait` more
+    // ticks have passed, so that timer interrupts arrive in between as
+    // well. a1 to a6 get 0x600 + n before every call and are checked
+    // after it, with a7 (the call number): the kernel promises to change
+    // a0 and nothing else. Returns how many registers changed, plus 100
+    // if the stack pointer did. ra, tp, r21, fp and s0-s8 are put back
+    // as they were (tp is Rust's, for its thread-locals).
+    .section .text.regs_round_trip, "ax"
+    .global regs_round_trip
+regs_round_trip:
+    addi.d  $sp, $sp, -112
+    st.d    $ra, $sp, 0
+    st.d    $tp, $sp, 8
+    st.d    $r21, $sp, 16
+    st.d    $r22, $sp, 24
+    st.d    $s0, $sp, 32
+    st.d    $s1, $sp, 40
+    st.d    $s2, $sp, 48
+    st.d    $s3, $sp, 56
+    st.d    $s4, $sp, 64
+    st.d    $s5, $sp, 72
+    st.d    $s6, $sp, 80
+    st.d    $s7, $sp, 88
+    st.d    $s8, $sp, 96
+    move    $s1, $a0                // the call number
+    move    $s3, $sp
+    move    $s4, $a1
+    move    $a7, $s1
+    syscall 0
+    add.d   $s4, $a0, $s4           // the tick to wait for
+    .irp    n, 1,2,13,14,15,16,17,18,19,20,21,22,23,25,28,29,30,31
+    ori     $r\n, $zero, (0x400 + \n)
+    .endr
+    move    $t0, $zero              // t0 counts what the calls changed
+2:
+    .irp    n, 5,6,7,8,9,10
+    ori     $r\n, $zero, (0x600 + \n)
+    .endr
+    move    $a7, $s1
+    syscall 0
+    .irp    n, 5,6,7,8,9,10
+    addi.d  $r\n, $r\n, -(0x600 + \n)
+    sltu    $r\n, $zero, $r\n
+    add.d   $t0, $t0, $r\n
+    .endr
+    xor     $a7, $a7, $s1
+    sltu    $a7, $zero, $a7
+    add.d   $t0, $t0, $a7
+    bltu    $a0, $s4, 2b
+    move    $a0, $t0
+    .irp    n, 1,2,13,14,15,16,17,18,19,20,21,22,23,25,28,29,30,31
+    addi.d  $r\n, $r\n, -(0x400 + \n)
+    sltu    $r\n, $zero, $r\n
+    add.d   $a0, $a0, $r\n
+    .endr
+    beq     $sp, $s3, 3f
+    addi.d  $a0, $a0, 100
+    move    $sp, $s3
+3:
+    ld.d    $ra, $sp, 0
+    ld.d    $tp, $sp, 8
+    ld.d    $r21, $sp, 16
+    ld.d    $r22, $sp, 24
+    ld.d    $s0, $sp, 32
+    ld.d    $s1, $sp, 40
+    ld.d    $s2, $sp, 48
+    ld.d    $s3, $sp, 56
+    ld.d    $s4, $sp, 64
+    ld.d    $s5, $sp, 72
+    ld.d    $s6, $sp, 80
+    ld.d    $s7, $sp, 88
+    ld.d    $s8, $sp, 96
+    addi.d  $sp, $sp, 112
+    ret
+"#
+);
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 extern "C" {
     fn regs_round_trip(ticks_call: u64, wait: u64) -> u64;
 }
 
 /// The rest of what `taaj::program!` would have done.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 #[no_mangle]
 extern "C" fn regs_start(startup_handles: u64, argument: u64, not_fresh: u64) -> ! {
     taaj::set_startup(startup_handles, argument);
@@ -259,8 +368,12 @@ const ROUND_TRIP: u32 = 26;
 const AT_START: u32 = 28;
 #[cfg(target_arch = "riscv64")]
 const ROUND_TRIP: u32 = 25;
+#[cfg(target_arch = "loongarch64")]
+const AT_START: u32 = 28;
+#[cfg(target_arch = "loongarch64")]
+const ROUND_TRIP: u32 = 25;
 
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 fn main(not_fresh: u64) -> i64 {
     if not_fresh != 0 {
         taaj::println!("[regs] FAILED at the start: {not_fresh} (registers that were not zero, plus 100 for a misaligned stack pointer)");
@@ -344,7 +457,7 @@ fn id_registers() -> bool {
     true
 }
 
-#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "sparc64")))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "sparc64")))]
 fn main() -> i64 {
     taaj::println!("[regs] not written for this CPU yet");
     0

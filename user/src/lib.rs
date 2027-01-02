@@ -161,6 +161,29 @@ pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> 
     result
 }
 
+/// The raw system call with six arguments, on LoongArch64 (K170,
+/// k170-loong-1): `syscall 0`, the number in a7 and the arguments in a0
+/// to a5, the answer in a0 - Linux's registers on LoongArch, as the
+/// kernel reads them (arch/loongarch64/traps.rs, `from_program`).
+/// `syscall` changes no register by itself, and the kernel returns
+/// every one but a0 as it found it: the trap entry saves all 32 and
+/// puts them back.
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
+    let result: u64;
+    // SAFETY: the kernel validates every argument; the worst a bad one
+    // does is return an error.
+    unsafe {
+        asm!("syscall 0",
+             in("$a7") number,
+             inlateout("$a0") a => result,
+             in("$a1") b, in("$a2") c, in("$a3") d, in("$a4") e, in("$a5") f,
+             options(nostack));
+    }
+    result
+}
+
 /// The raw system call with six arguments, on i686 (K175): `int 0x80`,
 /// the number in eax, the six arguments as a block in memory whose
 /// address is in ebx, and the answer in edx:eax (abi::Arguments says
@@ -392,6 +415,24 @@ pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
              in("a7") number,
              inlateout("a0") args[0] => result,
              inlateout("a1") out[0], inlateout("a2") out[1], inlateout("a3") out[2], inlateout("a4") out[3], inlateout("a5") out[4],
+             options(nostack));
+    }
+    (result, out)
+}
+
+/// `syscall6_regs` on LoongArch64 (k170-loong-1): a1 to a5 come back,
+/// as the kernel writes them for a register message (K251).
+#[cfg(target_arch = "loongarch64")]
+#[inline(always)]
+pub fn syscall6_regs(number: u64, args: [u64; 6]) -> (u64, [u64; 5]) {
+    let result: u64;
+    let mut out = [args[1], args[2], args[3], args[4], args[5]];
+    // SAFETY: as `syscall6`; the five registers are outputs too.
+    unsafe {
+        asm!("syscall 0",
+             in("$a7") number,
+             inlateout("$a0") args[0] => result,
+             inlateout("$a1") out[0], inlateout("$a2") out[1], inlateout("$a3") out[2], inlateout("$a4") out[3], inlateout("$a5") out[4],
              options(nostack));
     }
     (result, out)

@@ -337,6 +337,29 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
+// LoongArch64 (K170, k170-loong-1): as RISC-V 64's - the frame pointer
+// (r22, fp) and the return address zero, the end of the frame chain for
+// an unwinder; the stack aligned to 16 (`bstrins.d` with $zero clears
+// its low four bits); a0 and a1 pass through untouched, the stack
+// pointer at entry the third argument (a2). `break 0` after the call:
+// __taaj_c_start never returns. `.cfi_undefined 1`: ra by its number.
+#[cfg(target_arch = "loongarch64")]
+core::arch::global_asm!(
+    ".globl _start",
+    ".type _start, @function",
+    "_start:",
+    ".cfi_startproc",
+    ".cfi_undefined 1",
+    "move $a2, $sp",
+    "move $fp, $zero",
+    "move $ra, $zero",
+    "bstrins.d $sp, $zero, 3, 0",
+    "bl __taaj_c_start",
+    "break 0",
+    ".cfi_endproc",
+    ".size _start, . - _start",
+);
+
 // RV32 (K175, k175-rv32-1): as RV64's, but the two u64 arguments come
 // in a0:a1 and a2:a3 (ilp32d: a u64 in a pair of registers, low half
 // first), so the stack pointer at entry - the third argument - goes in

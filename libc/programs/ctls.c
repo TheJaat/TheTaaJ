@@ -18,10 +18,11 @@
  * 128   pthread_create or pthread_join failed
  * 256   built with CTLS_OFFSET, but the template is not that far off its
  *       alignment - the case below was not tested
- * 512   RISC-V (k175-rv32-2): the thread pointer, read from tp, is not
- *       where the C library put this thread's block (variant I: the
- *       block at tp plus the template's offset from its alignment), or
- *       a new thread has the main thread's tp
+ * 512   RISC-V (k175-rv32-2) and LoongArch64 (K170): the thread
+ *       pointer, read from tp, is not where the C library put this
+ *       thread's block (variant I: the block at tp plus the template's
+ *       offset from its alignment), or a new thread has the main
+ *       thread's tp
  *
  * The template's offset: a thread-local block is placed by the
  * template's address modulo its alignment, which the linker counted
@@ -64,7 +65,7 @@ static int fresh(void)
 
 static void *main_counter;
 
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch64)
 /* Where the C library put this thread's block (dl_iterate_phdr's
  * dlpi_tls_data, from the thread's own record, not from tp), and the
  * template's offset from its alignment. */
@@ -91,12 +92,16 @@ static int tls_header(struct dl_phdr_info *info, size_t size, void *data)
 static void *thread_pointer(void)
 {
     void *tp;
+#if defined(__loongarch64)
+    __asm__ volatile("move %0, $tp" : "=r"(tp));
+#else
     __asm__ volatile("mv %0, tp" : "=r"(tp));
+#endif
     return tp;
 }
 
-/* Variant I with no gap (the RISC-V psABI; lld counts the template's
- * offset in): the block starts at tp plus the template's offset from
+/* Variant I with no gap (the RISC-V psABI, and LoongArch's the same;
+ * lld counts the template's offset in): the block starts at tp plus the template's offset from
  * its alignment. The thread-locals' addresses are tp plus constants the
  * linker chose, so they alone cannot tell a wrong tp; the library's own
  * record of the block can. */
@@ -127,7 +132,7 @@ static void *other(void *unused)
     int failed = fresh() ? 8 : 0;
     if ((void *)&counter == main_counter)
         failed |= 16;
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch64)
     if (!tp_holds() || thread_pointer() == main_tp)
         failed |= 512;
 #endif
@@ -146,7 +151,7 @@ int main(void)
     if (offset != CTLS_OFFSET)
         failed |= 256;
 #endif
-#if defined(__riscv)
+#if defined(__riscv) || defined(__loongarch64)
     main_tp = thread_pointer();
     if (!tp_holds())
         failed |= 512;

@@ -73,7 +73,28 @@ core::arch::global_asm!(
     back = const abi::call::SIGNAL_RETURN,
 );
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+// LoongArch64 (K170, k170-loong-1): as RISC-V's. a0 the signal, a1
+// the context; t0-t2 are free, as there. `amor_db.d` is the atomic OR
+// with full barriers (RISC-V's .aqrl); its old value, unused, goes to
+// t2 - not to $zero, whose use as the destination the manual leaves
+// to the implementation.
+#[cfg(target_arch = "loongarch64")]
+core::arch::global_asm!(
+    ".global taaj_caught_signal_entry",
+    "taaj_caught_signal_entry:",
+    "ori $t0, $zero, 1",
+    "sll.d $t0, $t0, $a0",
+    "la.pcrel $t1, {caught}",
+    "amor_db.d $t2, $t0, $t1",
+    "move $a0, $a1",
+    "ori $a7, $zero, {back}",
+    "syscall 0",
+    "break 0",
+    caught = sym CAUGHT,
+    back = const abi::call::SIGNAL_RETURN,
+);
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 extern "C" {
     fn taaj_caught_signal_entry();
 }
@@ -81,11 +102,11 @@ extern "C" {
 /// The entry's address, for `signal_setup`; None where there is none
 /// for this CPU.
 pub fn entry() -> Option<u64> {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
     {
         Some(taaj_caught_signal_entry as *const () as usize as u64)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
     {
         None
     }
