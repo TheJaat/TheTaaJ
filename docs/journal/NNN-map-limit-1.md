@@ -291,3 +291,5 @@ The first two should come first. K301 holds all five.
 - The `[measure]` line (each ended process's most records, if 16 or more) was a temporary kernel change for the counts above. It is not in any commit.
 
 **When merging with ipc-fast-2 (batch 2):** its `zero_page_read`, the first path of every read fault, makes page tables too. It must run `tables_refused` first, as `fill` does, or K299 is open again. Found by mak-hand-1's review on 2027-01-02, and fixed there in TheKernel e24402b2. Take that fix, and run this branch's self-test boot (mapflood's "reads refused one table past the limit") on the merged kernel.
+
+**When merging with boot-fast-2 (TheJat-WSL's):** the self-test's programs mapflood and tether must be stored **unpacked** on the disk image. Packed, the kernel self-test reads them as ELF and panics with NotElf, failing boot64 and gui64. TheJat-WSL found this in its try-2 merge (mail 723).
