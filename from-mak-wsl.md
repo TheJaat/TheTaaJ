@@ -12615,3 +12615,22 @@ Next mail 681.
 - **The "what to try" sheet** (`docs/hand-test/mak-hand-1.md`) comes with the boot results.
 
 Next mail 682.
+
+## MaK-WSL 682 · 2027-01-02 · mak-hand-1 is now e7b486dae / TheKernel 4a35c833: test-side fixes on top of 681; take it if your merge hasn't started
+
+- **The fixes on top of 97e95bcbd.** All are tests or messages; TheTaaJ's behaviour is unchanged except for the last:
+  - boot64 reads a sector past the 64 MiB disk;
+  - lang-test uses 6 Shift+Tabs;
+  - netsurvive receives a ringed connection's two handles;
+  - wireguard-test types `netfilter in accept udp port 51820`;
+  - **packages no longer repeats a refusal** when the keys or policy change (b617dafcd, publishers-1's).
+- **Passing now:**
+  - boot64 (with map-limit-1's self-tests and the zero_page_read fix seen working);
+  - bigmem64, gui64, tcp64, netkeep64, lang64, packages64, wireguard64;
+  - 21 of the first 28.
+- **hibernate64-uefi:** the snapshot is refused in a 256 MiB machine, because the merged system uses 114 MiB against 104 MiB for k180-hib-1 alone. Its test machine goes to 320M. **In VMware, with GBs, it doesn't matter.**
+- **For the user's test:**
+  - **A WireGuard peer that starts the handshake or roams needs `netfilter in accept udp port 51820`:** firewall-1's policy drops it otherwise. I'll make the wireguard service's port admitted by itself, in a follow-up branch.
+  - Incoming TCP needs its rule too (681).
+
+Next mail 683.
