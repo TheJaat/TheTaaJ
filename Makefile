@@ -6535,6 +6535,16 @@ firewall64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/firewall-test.sh x86_64 $(ISO64_IMG) $(FIREWALL64_LOG).disk $(FIREWALL64_LOG)
 	@echo "firewall64-test passed"
 
+# A DHCP lease's whole life (dhcp-renew-1): the card wired to a DHCP
+# server of 30 s leases on this host (kernel64/scripts/dhcp-wire.py) -
+# renewed at T1 three times, rebound at T2 unanswered, dropped at its
+# end, another address taken (kernel64/scripts/dhcp-renew-test.sh).
+DHCP64_LOG    = $(BUILD_DIR)/dhcp64.log
+dhcp64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(DHCP64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/dhcp-renew-test.sh $(ISO64_IMG) $(DHCP64_LOG).disk $(DHCP64_LOG)
+	@echo "dhcp64-test passed"
+
 aarch64-ip-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -11680,6 +11690,7 @@ TEST64_PARTS = \
 	aarch64-e1000-test \
 	ip64-test \
 	firewall64-test \
+	dhcp64-test \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \

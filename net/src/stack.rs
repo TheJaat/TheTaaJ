@@ -584,6 +584,12 @@ pub const LOOPBACK: Ipv4 = Ipv4([127, 0, 0, 1]);
 /// A connection, and whose it is.
 struct Slot {
     connection: Connection,
+    /// This machine's end's address (dhcp-renew-1): the one its segments
+    /// go from - an interface's, 127.0.0.1, or IPv6's. When it stops
+    /// being this machine's (a lease ended, or gave another address),
+    /// the connection is over and its program told
+    /// (`Shard::addresses_gone`).
+    local: Ip,
     local_port: u16,
     remote: Ip,
     remote_port: u16,
@@ -637,6 +643,10 @@ pub struct Tables {
     offloads: Vec<Offloads>,
     /// Each interface's IPv6 (K36): off until `enable_ipv6`.
     six: Vec<six::Six>,
+    /// How many times an interface's IPv4 address has changed
+    /// (dhcp-renew-1): a stack whose count is behind looks for
+    /// connections on an address no longer this machine's.
+    addresses: u64,
 }
 
 /// Who has which card address (ARP's and Neighbour Discovery's answers),
@@ -1180,6 +1190,9 @@ pub struct Stack {
     split: bool,
     /// The tables' generation this stack has (`Common::generation`).
     generation: u64,
+    /// `Tables::addresses` when this stack last looked for connections
+    /// on addresses gone (dhcp-renew-1).
+    addresses_seen: u64,
     /// The control path's own: the frame it builds (ARP, ICMP, UDP,
     /// Neighbour Discovery) and its counters.
     frame: Frame,
@@ -1364,8 +1377,10 @@ impl Tables {
                 consider(config.prefix, 1, on, Ipv4::NONE);
             }
         }
+        // (A router through an interface with no address - its lease
+        // over, dhcp-renew-1 - is no way out: nothing could go from it.)
         for (on, config) in self.interfaces.iter().enumerate() {
-            if config.gateway != Ipv4::NONE {
+            if config.gateway != Ipv4::NONE && config.address != Ipv4::NONE {
                 consider(0, 0, on, config.gateway);
             }
         }
@@ -1397,6 +1412,7 @@ impl Stack {
             firewall: None,
             offloads: alloc::vec![Offloads::default()],
             six: alloc::vec![six::Six::default()],
+            addresses: 0,
         });
         let common = Common {
             neighbours: RwLock::new(Neighbours { table: [Neighbour::Free; NEIGHBOURS], waits: Vec::new() }),
@@ -1422,6 +1438,7 @@ impl Stack {
             control: true,
             split: false,
             generation: 0,
+            addresses_seen: 0,
             frame: Frame::new(),
             counters: Counters::default(),
             pinned: None,
@@ -1465,6 +1482,7 @@ impl Stack {
             control: false,
             split: true,
             generation: self.common.generation.load(Ordering::Acquire),
+            addresses_seen: self.tables.addresses,
             frame: Frame::new(),
             counters: Counters::default(),
             pinned: None,
@@ -1877,6 +1895,9 @@ impl Stack {
             if let Some(chosen) = tables.admin_gateways[n] {
                 config.gateway = chosen;
             }
+            if tables.interfaces[n].address != config.address {
+                tables.addresses += 1;
+            }
             tables.interfaces[n] = config;
         }
     }
@@ -1908,6 +1929,9 @@ impl Stack {
     pub fn reset_interface(&mut self, n: usize, config: Config) {
         if n >= self.tables.interfaces.len() {
             return;
+        }
+        if self.tables.interfaces[n].address != config.address {
+            self.tables_mut().addresses += 1;
         }
         self.tables_mut().interfaces[n] = config;
         // The card is gone: so are an admin's choices for it (K209).
@@ -2036,7 +2060,7 @@ impl Stack {
             }
         }
         for (on, config) in self.tables.interfaces.iter().enumerate() {
-            if config.gateway != Ipv4::NONE {
+            if config.gateway != Ipv4::NONE && config.address != Ipv4::NONE {
                 table.push(TableRoute { network: Ipv4::NONE, prefix: 0, via: config.gateway, interface: on, kind: RouteKind::Default, origin: self.gateway_origin(on) });
             }
         }
@@ -2753,10 +2777,17 @@ impl Stack {
                 self.common.firewall.sweep(now);
             }
         }
-        // Each shard's connections, by their own clocks.
+        // Each shard's connections, by their own clocks - and, if an
+        // address went or changed since the last look (dhcp-renew-1),
+        // those on an address no longer this machine's over first.
         self.refresh();
+        let gone = self.tables.addresses != self.addresses_seen;
+        self.addresses_seen = self.tables.addresses;
         for s in 0..self.shards.len() {
             if let Some((shard, mut way)) = self.shard(s) {
+                if gone {
+                    shard.addresses_gone(&mut way, now, wire);
+                }
                 shard.tick(&mut way, now, wire);
             }
         }
@@ -3268,6 +3299,36 @@ impl Shard {
         }
     }
 
+    /// The connections whose address is no longer this machine's - its
+    /// lease ended, or was renewed with another address (dhcp-renew-1):
+    /// over, their programs told (`Failure::AddressGone`), as Windows
+    /// and Android end them; nothing sent, since nothing can go from
+    /// that address any more. Those no program has taken yet are
+    /// forgotten. How many ended.
+    fn addresses_gone(&mut self, way: &mut Way<'_>, now: u64, wire: &mut dyn Wire) -> usize {
+        let mut ended = 0;
+        for place in 0..self.slots.len() {
+            let Some(slot) = self.slots[place].as_mut() else { continue };
+            let Ip::V4(local) = slot.local else { continue };
+            // Made while there was no address: its SYN would go again
+            // from whichever comes, so that one is its own now (the second
+            // review of dhcp-renew-1). A defence: tcp_connect refuses with
+            // no address (NoRoute) and no SYN is taken for none, so no
+            // test reaches it.
+            if local == Ipv4::NONE {
+                slot.local = way.tables.source_for(slot.remote, None);
+                continue;
+            }
+            if way.tables.is_mine(local) || slot.connection.state() == State::Closed {
+                continue;
+            }
+            slot.connection.address_gone();
+            ended += 1;
+            self.flush(way, place, now, wire);
+        }
+        ended
+    }
+
     /// A connection from here, in place `place`, its SYN sent.
     #[allow(clippy::too_many_arguments)]
     fn connect(&mut self, way: &mut Way<'_>, place: usize, first: u32, local_port: u16, remote: Ip, remote_port: u16, now: u64, wire: &mut dyn Wire) {
@@ -3278,7 +3339,8 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true, ended: false });
+        let local = way.tables.source_for(remote, None);
+        self.fill(way.common, place, Slot { connection, local, local_port, remote, remote_port, waiting: false, released: false, from_here: true, ended: false });
         self.flush(way, place, now, wire);
     }
 
@@ -3448,6 +3510,9 @@ impl Shard {
                     }
                     self.fill(way.common, place, Slot {
                         connection,
+                        // (What it answers from: `flush` sends from
+                        // `source_for` the other end, as here.)
+                        local: way.tables.source_for(from, None),
                         local_port: segment.destination_port,
                         remote: from,
                         remote_port: segment.source_port,
@@ -5464,6 +5529,64 @@ mod tests {
         assert_eq!((stack.interfaces()[1].gateway, stack.gateway_origin(1)), (SECOND_ROUTER, RouteOrigin::Dhcp));
         assert!(stack.routes().iter().all(|route| route.interface == 0));
         assert_eq!(stack.forget_gateway(4), Err(RouteRefused::NoInterface));
+    }
+
+    #[test]
+    fn an_interface_whose_lease_ended_is_no_way_out() {
+        // (dhcp-renew-1) The lease over: its address gone, an admin's
+        // router kept for the next lease - but nothing goes by way of it
+        // meanwhile, and the table shows no default through it.
+        let mut stack = stack();
+        assert_eq!(stack.set_gateway(0, Ipv4([10, 0, 2, 3])), Ok(()));
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(Ipv4([10, 0, 2, 3]))));
+        stack.set_config(Config { mac: OUR_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        assert_eq!(stack.interfaces()[0].gateway, Ipv4([10, 0, 2, 3]), "the admin's choice kept");
+        assert_eq!(stack.next_hop(FAR), None);
+        assert!(stack.table().is_empty(), "{:?}", stack.table());
+        // A new lease: the admin's router again.
+        stack.set_config(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: GATEWAY });
+        assert_eq!(stack.next_hop(FAR), Some(Ip::V4(Ipv4([10, 0, 2, 3]))));
+    }
+
+    #[test]
+    fn connections_on_an_address_gone_are_over_and_say_why() {
+        // (dhcp-renew-1) A connection out, and one this machine made to
+        // itself on 127.0.0.1.
+        let (mut stack, mut card) = (stack(), Card::default());
+        stack.receive(&arp_frame(arp::REQUEST, PEER_MAC, PEER, [0; 6], OURS), 0, &mut card);
+        let out = stack.tcp_connect(49152, PEER, 80, 0, &mut card).unwrap();
+        assert!(stack.tcp_listen(9000));
+        let looped = stack.tcp_connect(49153, Ipv4([127, 0, 0, 1]), 9000, 0, &mut card).unwrap();
+        let failure = |stack: &Stack, n: usize| stack.tcp(n).and_then(|connection| connection.failure());
+        // A lease renewed with the same address: nothing changes.
+        stack.set_config(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: GATEWAY });
+        stack.tick(10, &mut card, &mut |_| {});
+        assert_eq!((failure(&stack, out), stack.tcp(out).map(|c| c.state())), (None, Some(State::SynSent)));
+        // Another address: the connection from the old one is over, its
+        // program to be told - and nothing sent from an address that is
+        // not this machine's.
+        card.0.clear();
+        stack.set_config(Config { mac: OUR_MAC, address: Ipv4([10, 0, 2, 16]), prefix: 24, gateway: GATEWAY });
+        stack.tick(20, &mut card, &mut |_| {});
+        assert_eq!(failure(&stack, out), Some(crate::tcp::Failure::AddressGone));
+        assert_eq!(stack.tcp(out).map(|c| c.state()), Some(State::Closed));
+        let from_old = |frame: &[u8]| {
+            let frame = ethernet::parse(frame).unwrap();
+            frame.kind == ethernet::TYPE_IPV4 && ipv4::parse(frame.payload).is_ok_and(|(header, _)| header.source == OURS)
+        };
+        assert!(!card.0.iter().any(|(frame, _)| from_old(frame)), "nothing from the old address");
+        assert_ne!(failure(&stack, looped), Some(crate::tcp::Failure::AddressGone), "127.0.0.1 stays");
+        // A connection made on the new address lives through the next
+        // look, and ends when the address goes altogether.
+        let new = stack.tcp_connect(49154, PEER, 80, 30, &mut card).unwrap();
+        stack.tick(40, &mut card, &mut |_| {});
+        assert_eq!(failure(&stack, new), None);
+        stack.set_config(Config { mac: OUR_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        stack.tick(50, &mut card, &mut |_| {});
+        assert_eq!(failure(&stack, new), Some(crate::tcp::Failure::AddressGone));
+        // With no address there is no way out: no connection is made
+        // (so addresses_gone's 0.0.0.0 case is only a defence).
+        assert_eq!(stack.tcp_connect(49155, PEER, 80, 60, &mut card), Err(Sent::NoRoute));
     }
 
     #[test]

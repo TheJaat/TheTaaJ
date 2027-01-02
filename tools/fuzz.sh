@@ -502,17 +502,19 @@ open(d+"/reset","wb").write(bytes([1|4<<2])+seg(ack,0,0,8)+seg(0x04,0,0,0)+bytes
         # A reader's byte, then its payload: a DNS answer (id written by
         # the target) for example.com, A 93.184.216.34 by a pointer to
         # the question; a DHCP offer (xid and address written by the
-        # target) with options 53, 54, 1, 3, 6, 42, 51; an NTP answer of
+        # target) with options 53, 54, 1, 3, 6, 42, 51, 58, 59, and the
+        # same as an ACK (dhcp-renew-1: the client's states); an NTP answer of
         # stratum 2; a hosts file.
         python3 -I -c 'import sys,struct
 d=sys.argv[1]
 q=b"\x07example\x03com\x00"+struct.pack(">HH",1,1)
 dns=struct.pack(">HHHHHH",0,0x8180,1,1,0,0)+q+b"\xc0\x0c"+struct.pack(">HHIH",1,1,300,4)+bytes([93,184,216,34])
 off=bytearray(240); off[0]=2; off[1]=1; off[2]=6; off[16:20]=bytes([10,0,2,15]); off[236:240]=bytes([99,130,83,99])
-opts=bytes([53,1,2,54,4,10,0,2,2,1,4,255,255,255,0,3,4,10,0,2,2,6,4,10,0,2,3,42,4,10,0,2,2,51,4,0,0,14,16,255])
+opts=bytes([53,1,2,54,4,10,0,2,2,1,4,255,255,255,0,3,4,10,0,2,2,6,4,10,0,2,3,42,4,10,0,2,2,51,4,0,0,14,16,58,4,0,0,7,8,59,4,0,0,12,78,255])
 ntp=bytes([0x24,2,6,0xEC])+bytes(8)+b"GPS\x00"+struct.pack(">QQQQ",0xEB0000000,0xEB0000001,0xEB0000002,0xEB0000003)
 open(d+"/dns","wb").write(b"\x00"+dns)
 open(d+"/dhcp","wb").write(b"\x01"+bytes(off)+opts)
+open(d+"/dhcpack","wb").write(b"\x01"+bytes(off)+bytes([53,1,5])+opts[3:])
 open(d+"/ntp","wb").write(b"\x02"+ntp)
 open(d+"/hosts","wb").write(b"\x03127.0.0.1 localhost loop\n::1 localhost\n# c\n10.0.2.2 gw example\n")' "$2"
         ;;
