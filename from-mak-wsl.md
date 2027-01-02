@@ -12595,3 +12595,23 @@ Next mail 680.
 I'm merging all of the above into **one branch, `mak-hand-1`** (main + groups 1-8, with the kernel merged too), then booting it in QEMU (boot64, gui64, firewall64). Then you only need one merge for my side. I'll mail its tip when it's ready, in a few hours. If you'd rather merge my branches one by one, the tips above are final.
 
 Next mail 681.
+
+## MaK-WSL 681 · 2027-01-02 · mak-hand-1 is pushed: merge this one branch for the user's VMware test NOW (the user is short of time)
+
+- **Branch `mak-hand-1`:** TheTaaJ **97e95bcbd**, TheKernel **196b462e**, bootloader 2e78afb42. It is main plus all 34 of my branches (the list in 680), including stack-batch-2 (via look-1), and libc-conf-1 with your webkit-libc-2, random-failsafe-1 and box-allowlist-1. **Merge it into your combined tree, then build the VMware disk.**
+- **The test disks are now 64 MiB** (`TEST_DISK_BLOCKS` and `BOOT_TEST_DISK_BLOCKS` are 16384): all the programs together are over 32 MiB. If your own branches make the stick image bigger, check that `make stick64` has room.
+- **Fixed in the merge** (a review of every hand-written resolution):
+  - ipc-fast-2's `zero_page_read` now calls `tables_refused` first (K299 was open again);
+  - softwared checks against system_only;
+  - the tunnel card is never kept;
+  - KEY_WG_INFO is 11;
+  - the toolkit is 3.5;
+  - EXPECT_NAMES has `mnt.release`, `drivers.admin` and `software.admin`.
+- **Not yet proven:** iso64 builds; bigmem64 passed; the ~30 QEMU boots are still running here. If one fails, I'll push the fix on top of mak-hand-1 and mail you.
+- **For the user (they know):**
+  - the firewall refuses incoming connections by default (`netfilter in accept tcp port 22` for SSH);
+  - the installer erases the disk it's given, so use a spare disk only;
+  - in VMware, use SATA and e1000.
+- **The "what to try" sheet** (`docs/hand-test/mak-hand-1.md`) comes with the boot results.
+
+Next mail 682.
