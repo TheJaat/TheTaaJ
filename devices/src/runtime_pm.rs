@@ -156,13 +156,14 @@ pub struct TableRow {
 /// The drivers of devices that can be idle, and what each does while
 /// the system runs. A driver not here does nothing of its own. The test
 /// below holds each name to drivers.table's.
-pub const TABLE: [TableRow; 9] = [
+pub const TABLE: [TableRow; 10] = [
     TableRow { driver: "e1000", runtime: Runtime::D3hot, why: "idle for e1000.idle= seconds: quiet, D3hot; a frame to send wakes it, set up again, the link waited for" },
     TableRow { driver: "nvme", runtime: Runtime::OwnStates, why: "APST: the controller's own idle power states (nvme.apst=, nvme-apst-1)" },
     TableRow { driver: "ahci", runtime: Runtime::OwnStates, why: "the links' power states (ahci.lpm=) and a spinning disk's standby (ahci.standby=)" },
     TableRow { driver: "usb", runtime: Runtime::PerPort, why: "selective suspend: an idle port in U3 (usb-suspend-1); the controller itself in D3 only with every port suspended and PME delivered, which the kernel does not do yet" },
     TableRow { driver: "nic", runtime: Runtime::NotYet, why: "virtio's queues set up again after D3hot (QEMU's virtio-pci resets there); one guest's card saves nothing real" },
     TableRow { driver: "rtl8168", runtime: Runtime::NotYet, why: "no QEMU model to prove it on (Realtek's 8168 is not emulated)" },
+    TableRow { driver: "igb", runtime: Runtime::NotYet, why: "quiet and D3hot when it ends (as e1000); idle sleep is e1000's way once the card's set-up after D3hot is proven (igb-1)" },
     TableRow { driver: "i219", runtime: Runtime::NotYet, why: "the PCH's card: e1000's way once one is seen (no QEMU model)" },
     TableRow { driver: "blk", runtime: Runtime::NotYet, why: "as nic: virtio's queues set up again after D3hot" },
     TableRow { driver: "audio", runtime: Runtime::NotYet, why: "the codec's own power states (AFG D3) first; the controller only when no stream runs" },

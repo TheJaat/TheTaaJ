@@ -38,6 +38,7 @@ dependencies = [
  "edid",
  "hda",
  "hid",
+ "igb",
  "nvme",
  "rtl8168",
  "sdhci",
@@ -60,6 +61,13 @@ version = "0.1.0"
 [[package]]
 name = "hid"
 version = "0.1.0"
+
+[[package]]
+name = "igb"
+version = "0.1.0"
+dependencies = [
+ "e1000",
+]
 
 [[package]]
 name = "nvme"

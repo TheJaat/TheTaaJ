@@ -66,7 +66,7 @@ lint image --lib --features c
 lint http --lib --features c
 # The C names of ttf (k235-fonts-1: taaj/font.h in libc).
 lint ttf --lib --features c
-for dir in kernel/abi heap virtio taajfs fileserver net tls pkg gui gfx input lineedit console ahci nvme usb e1000 rtl8168 registry acpi; do
+for dir in kernel/abi heap virtio taajfs fileserver net tls pkg gui gfx input lineedit console ahci nvme usb e1000 igb rtl8168 registry acpi; do
     [ -f "$dir/Cargo.toml" ] && lint "$dir" --lib
 done
 

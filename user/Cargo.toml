@@ -99,6 +99,8 @@ wireguard = { path = "../wireguard", features = ["audited"] }
 # SMB 3.1.1 shares (smb-1, K302): smbfs.
 smb = { path = "../smb" }
 e1000 = { path = "../e1000" }
+# Intel's igb family (igb-1, K308): the igb driver's crate.
+igb = { path = "../igb" }
 rtl8168 = { path = "../rtl8168" }
 hda = { path = "../hda" }
 vsound = { path = "../vsound" }

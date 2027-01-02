@@ -3991,6 +3991,7 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd sdhci && cargo test
 	cd acpi && cargo test
 	cd e1000 && cargo test
+	cd igb && cargo test
 	cd hid && cargo test
 	cd rtl8168 && cargo test
 	cd hda && cargo test
@@ -6171,6 +6172,49 @@ e1000-64-ipv6-test: e1000-64-disk
 e1000-64-test: $(E1000_64_PARTS)
 	@echo "e1000-64-test passed"
 
+# Intel's 82576 (igb-1, K308), QEMU's `-device igb`, driven by `igb`:
+# each boot a part, as e1000's. The card test (niccheck, the stall
+# restart, the cable pulled out and put back, D3hot and back), TCP
+# through it, IPv6 (its multicast filter told the groups ND speaks
+# to), and the card behind VT-d with interrupt remapping.
+IGB_64_LOG = $(BUILD_DIR)/igb-64
+IGB_64_PARTS = igb-64-net-test igb-64-tcp-test igb-64-ipv6-test igb-64-iommu-test
+.PHONY: igb-64-disk $(IGB_64_PARTS) igb-64-test
+igb-64-disk: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(IGB_64_LOG).disk)
+
+igb-64-net-test: igb-64-disk
+	@cp $(IGB_64_LOG).disk $(IGB_64_LOG).net.disk
+	@NIC=igb $(KERNEL64_DIR)/scripts/net-test.sh x86_64 $(ISO64_IMG) $(IGB_64_LOG).net.disk $(IGB_64_LOG).net
+	@rm -f $(IGB_64_LOG).net.disk
+	@echo "$@ passed"
+
+igb-64-tcp-test: igb-64-disk
+	@cp $(IGB_64_LOG).disk $(IGB_64_LOG).tcp.disk
+	@NIC=igb $(KERNEL64_DIR)/scripts/tcp-test.sh x86_64 $(ISO64_IMG) $(IGB_64_LOG).tcp.disk $(IGB_64_LOG).tcp
+	@rm -f $(IGB_64_LOG).tcp.disk
+	@echo "$@ passed"
+
+igb-64-ipv6-test: igb-64-disk
+	@cp $(IGB_64_LOG).disk $(IGB_64_LOG).ipv6.disk
+	@NIC=igb $(KERNEL64_DIR)/scripts/ipv6-test.sh x86_64 $(ISO64_IMG) $(IGB_64_LOG).ipv6.disk $(IGB_64_LOG).ipv6
+	@rm -f $(IGB_64_LOG).ipv6.disk
+	@echo "$@ passed"
+
+# The q35 of iommu64-test (VT-d, interrupt remapping, the disk on NVMe),
+# its card the 82576 alone.
+igb-64-iommu-test: igb-64-disk
+ifneq ($(HAVE_CLANG),yes)
+	@echo "FAIL: the q35 boot needs the UEFI loader, which needs clang and lld (sudo apt install clang lld)"; exit 1
+endif
+	@cp $(IGB_64_LOG).disk $(IGB_64_LOG).iommu.disk
+	@NET_CARD=igb OVMF=$(OVMF) $(KERNEL64_DIR)/scripts/iommu-test.sh $(ISO64_IMG) $(IGB_64_LOG).iommu.disk $(IGB_64_LOG).iommu
+	@rm -f $(IGB_64_LOG).iommu.disk $(IGB_64_LOG).iommu.disk.iommu
+	@echo "$@ passed"
+
+igb-64-test: $(IGB_64_PARTS)
+	@echo "igb-64-test passed"
+
 # Runtime power management (K83, big-pm-1): the 82574L put in D3hot when
 # no frame went in or out for 3 s, woken by the next frame to send, the
 # traffic whole (tools/idle-test.sh). On a copy of the tests' ISO whose
@@ -6665,6 +6709,18 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(E1000_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	@NIC=e1000e $(KERNEL64_DIR)/scripts/net-test.sh aarch64 $(KERNEL_A64_IMAGE) $(E1000_A64_LOG).disk $(E1000_A64_LOG)
 	@echo "aarch64-e1000-test passed"
+else
+	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
+endif
+
+# The 82576 on virt's PCI Express (igb-1): the same card test.
+IGB_A64_LOG = $(BUILD_DIR)/aarch64/igb.log
+aarch64-igb-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
+ifeq ($(HAVE_A64),yes)
+	@mkdir -p $(BUILD_DIR)/aarch64
+	$(call make-test-disk-from,$(IGB_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
+	@NIC=igb $(KERNEL64_DIR)/scripts/net-test.sh aarch64 $(KERNEL_A64_IMAGE) $(IGB_A64_LOG).disk $(IGB_A64_LOG)
+	@echo "aarch64-igb-test passed"
 else
 	@echo "qemu-system-aarch64 or llvm-objcopy not found: the AArch64 boots are not run"
 endif
@@ -11965,6 +12021,7 @@ TEST64_PARTS = \
 	net64-test \
 	virtio-modern64-test \
 	$(E1000_64_PARTS) \
+	$(IGB_64_PARTS) \
 	idle64-test \
 	usb64-test \
 	ehci64-test \
@@ -12025,6 +12082,7 @@ TEST64_PARTS = \
 	aarch64-jit-test \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
+	aarch64-igb-test \
 	ip64-test \
 	firewall64-test \
 	dhcp64-test \

@@ -3780,11 +3780,13 @@ fn main() -> i64 {
         _ => "blk",
     };
     // Which program drives the network card: the virtio one, the Intel
-    // one, the I219's (K5: Intel's chipset Ethernet) or the Realtek one
-    // (K6). All speak abi::nic, on the same channel.
+    // one, the I219's (K5: Intel's chipset Ethernet), igb's (igb-1: the
+    // 82576 and, once each is seen working, its family) or the Realtek
+    // one (K6). All speak abi::nic, on the same channel.
     let driver_of = |card: &Option<(Device, [Handle; 3], usize)>| -> &'static str { match card {
         Some((Device::Pci(info), _, _)) if e1000::model(info.vendor_id, info.device_id).is_some() => "e1000",
         Some((Device::Pci(info), _, _)) if e1000::pch::i219(info.vendor_id, info.device_id).is_some() => "i219",
+        Some((Device::Pci(info), _, _)) if igb::driven(info.vendor_id, info.device_id).is_some() => "igb",
         Some((Device::Pci(info), _, _)) if rtl8168::is_rtl8168(info.vendor_id, info.device_id) => "rtl8168",
         _ => "nic",
     } };

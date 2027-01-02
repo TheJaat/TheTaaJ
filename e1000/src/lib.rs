@@ -405,6 +405,20 @@ pub fn throttle_option(words: &str) -> Result<Option<u32>, &str> {
     chosen
 }
 
+/// The multicast table (MTA) that takes `groups` (K36): a bit each, at
+/// the place 12 bits of the address name - bits 36 to 47, the table's
+/// usual offset (RCTL.MO 0). Two groups may share a bit, and so others'
+/// frames may come too: the driver keeps those back. igb's cards (igb-1)
+/// keep this table, its offset and its hash: they use it too.
+pub fn multicast_table(groups: &[[u8; 6]]) -> [u32; reg::MTA_WORDS] {
+    let mut table = [0u32; reg::MTA_WORDS];
+    for group in groups {
+        let hash = (usize::from(group[5]) << 4 | usize::from(group[4]) >> 4) & 0xFFF;
+        table[hash >> 5] |= 1 << (hash & 31);
+    }
+    table
+}
+
 /// An Ethernet card of the e1000 family, set up and running.
 pub struct Card<B: Bus> {
     bus: B,
@@ -709,11 +723,7 @@ impl<B: Bus> Card<B> {
     /// usual offset). Two groups may share a bit, and so others' frames
     /// may come too: the driver keeps those back.
     pub fn set_groups(&mut self, groups: &[[u8; 6]]) {
-        let mut table = [0u32; reg::MTA_WORDS];
-        for group in groups {
-            let hash = (usize::from(group[5]) << 4 | usize::from(group[4]) >> 4) & 0xFFF;
-            table[hash >> 5] |= 1 << (hash & 31);
-        }
+        let table = multicast_table(groups);
         for (word, bits) in table.iter().enumerate() {
             self.bus.write(reg::MTA + 4 * word, *bits);
         }

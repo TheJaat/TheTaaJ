@@ -12,6 +12,8 @@ ahci = { path = "../ahci" }
 nvme = { path = "../nvme" }
 sdhci = { path = "../sdhci" }
 e1000 = { path = "../e1000" }
+# igb-1: its layout and the ids it drives, checked against its row.
+igb = { path = "../igb" }
 rtl8168 = { path = "../rtl8168" }
 usb = { path = "../usb" }
 hda = { path = "../hda" }

@@ -58,6 +58,7 @@ exclude = [
     "hda",
     "heap",
     "hid",
+    "igb",
     "html",
     "http",
     "image",

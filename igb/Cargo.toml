@@ -1,0 +1,11 @@
+[package]
+name = "igb"
+version = "0.1.0"
+edition = "2021"
+description = "Intel's igb gigabit Ethernet cards (82576, 82580, I350, I210, I211): their registers, advanced descriptor rings, NVM, PHY, and sending and receiving frames"
+publish = false
+
+[dependencies]
+# The register trait, the MDIC transaction and the multicast table's
+# hash: what igb really shares with its ancestor (docs/design/igb.md).
+e1000 = { path = "../e1000" }
