@@ -28,6 +28,15 @@
 //!   memory limit raised; other programs' threads woken or reprioritised;
 //! - **the kernel's memory through a call**: buffers in the kernel's half
 //!   given to calls that read or write them;
+//! - **the newest calls** (K248, escape-newest-1): hibernation, suspend,
+//!   the kernel's dump, a CPU taken offline, idle and speed tables, the
+//!   memory manager and its list, the late image mapped and marked, a
+//!   program prepared or execed, groups, affinity - each with no handle,
+//!   with its own of the wrong kind and with made-up ones; its own image
+//!   and a composed object, asked for more than READ; and those that
+//!   came after it (escape-newest-1's merge with main): the throttling
+//!   states, the CPU power policy, a pager attached, a group's weight,
+//!   a job's terminal, a signal queued with its info, the time page;
 //! - **random calls**: those that make no handles, with its handles,
 //!   made-up ones and kernel addresses among the arguments; after them
 //!   the handles it holds must still be only those it can explain.
@@ -129,9 +138,44 @@ const NOT_RANDOM: [u64; 36] = [
 /// and 15 slept there until the parent stopped them, on both CPUs, and
 /// "escape did not finish clean" (night-b3's journal, bug 2).
 const NOT_RANDOM_TOO: [u64; 6] = [call::FUTEX_WAIT_NS, call::OBJECT_WAIT_FOR_NS, call::DEVICE, call::SCHED_CONTEXT_BIND, call::THREAD_POINTER, call::FUTEX_WAIT_SHARED];
+/// And those past 80, drawn since escape-newest-1 (K248): three make a
+/// handle with arguments a draw often gives - PROCESS_IMAGE with a small
+/// index (its own image), SCHED_GROUP_CREATE with 0 (a group beside
+/// its own), PROCESS_PREPARE with three 0s (a ticket for itself) - and
+/// the sweep after the round would call them escapes; two may wait for
+/// ever (PROCESS_WAIT_EVENTS, CHANNEL_CALL_REPLY, as `fuzz` lists them);
+/// PROCESS_EXEC would end the child if it ever worked. Each is tried
+/// on purpose in `newest`.
+const NOT_RANDOM_NEWEST: [u64; 6] = [call::PROCESS_IMAGE, call::SCHED_GROUP_CREATE, call::PROCESS_PREPARE, call::PROCESS_WAIT_EVENTS, call::CHANNEL_CALL_REPLY, call::PROCESS_EXEC];
+/// And those main added while escape-newest-1 waited (98 to 117), left
+/// out as `fuzz` leaves them out or for the reasons above: six may wait
+/// for ever (OBJECT_WAIT_UNLESS, CHANNEL_REPLY_RECEIVE, SIGNAL_TAKE,
+/// PORT_REPLY_RECEIVE, and the register forms CHANNEL_CALL_REGS and
+/// CHANNEL_REPLY_RECEIVE_REGS); SIGNAL_QUEUE to signal::SELF may end the
+/// child, as SIGNAL_SEND may; JOB_TERMINAL's CHECK on SELF may stop it
+/// with SIGTTOU; TIME_PAGE makes a handle the sweep would call an
+/// escape. SIGNAL_QUEUE, JOB_TERMINAL and TIME_PAGE are tried on purpose
+/// in `newest`; the rest of 98 to 117 are drawn.
+const NOT_RANDOM_SINCE: [u64; 9] = [
+    call::OBJECT_WAIT_UNLESS,
+    call::CHANNEL_REPLY_RECEIVE,
+    call::SIGNAL_TAKE,
+    call::PORT_REPLY_RECEIVE,
+    call::CHANNEL_CALL_REGS,
+    call::CHANNEL_REPLY_RECEIVE_REGS,
+    call::SIGNAL_QUEUE,
+    call::JOB_TERMINAL,
+    call::TIME_PAGE,
+];
 /// Call numbers the random rounds draw below: every call, and some that
-/// are not.
-const NUMBERS: u64 = 80;
+/// are not (the kernel must refuse an unknown number). It was 80 from
+/// escape-1 to escape-newest-1, while calls went on being added past it:
+/// 80 to 97 (IDLE_STATES to CHANNEL_CALL_REPLY) were never drawn, as in
+/// `fuzz` until call-reply-1. The check keeps it past abi's last call:
+/// 104 on escape-newest-1, 124 since its merge with main (call::LAST is
+/// TIME_PAGE, 117), as `fuzz`'s.
+const NUMBERS: u64 = 124;
+const _: () = assert!(NUMBERS > call::LAST + 4, "escape: NUMBERS must stay past the last call (abi::call::LAST)");
 
 fn main() -> i64 {
     // Read once: the command line comes off its channel, and a second
@@ -415,6 +459,132 @@ impl Child {
         }
     }
 
+    /// The newest calls (K248, escape-newest-1), each where it must be
+    /// refused: none of the handles a child holds is a system, power,
+    /// interrupt, linker, launcher, ticket or manager handle.
+    fn newest(&mut self) {
+        let made_up = handle_value(self.random.below(64), 1 + self.random.below(3));
+        let mut candidates = alloc::vec![0, u64::MAX, made_up, self.memory, self.process, self.send_only, self.own.0];
+        candidates.retain(|&h| h == self.memory || h == self.process || h == self.send_only || h == self.own.0 || !self.known.contains(&h));
+        let out = self.scratch;
+        for h in candidates {
+            // The machine's state: only init's system handle (DEBUG,
+            // POWER), the power handle, a driver's interrupt.
+            self.refused("a hibernation snapshot taken", call::HIBERNATE_SNAPSHOT, [h, 0, 0, 0, 0, 0]);
+            self.refused("memory restored from a hibernation image", call::HIBERNATE_RESTORE, [h, self.memory, 0, 0, 0, 0]);
+            self.refused("the machine suspended", call::SUSPEND, [h, 0, out, 0, 0, 0]);
+            self.refused("the kernel's state dumped to the log", call::KERNEL_DUMP, [h, 0, 0, 0, 0, 0]);
+            self.refused("a CPU's state read", call::CPU_STATE, [h, abi::cpu_state::GET, 0, 0, 0, 0]);
+            self.refused("a CPU taken offline", call::CPU_STATE, [h, abi::cpu_state::OFF, 1, 0, 0, 0]);
+            self.refused("the idle states set", call::IDLE_STATES, [h, abi::idle::ALL_CPUS, out, 0, 0, 0]);
+            self.refused("the CPUs' speeds set", call::PERF_STATES, [h, abi::perf::ALL_CPUS, out, 0, 0, 0]);
+            // The memory manager (K86): only with the system handle's KILL.
+            self.refused("a memory manager made", call::MEMORY_MANAGER, [h, 0, 0, 0, 0, 0]);
+            self.refused("who holds what memory read", call::MEMORY_HOLDERS, [h, out, 4, 0, 0, 0]);
+            self.refused("a program ended for memory", call::MEMORY_STOP, [h, 1, 0, 0, 0, 0]);
+            // Code into a running process (shlib-8): only what imaged
+            // linked, marked by the linker handle's holder.
+            self.refused("memory marked as a linked image", call::MEMORY_MARK_LINKED, [h, self.memory, 0, 0, 0, 0]);
+            self.refused("memory mapped as a late image", call::PROCESS_MAP_IMAGE, [h, 0, 0, 0, 0, 0]);
+            // A program prepared in its name, or execed (j57-5): only by
+            // init's launcher, only a Prepared.
+            // The request as long as the kernel reads (EXEC_REQUEST_WORDS),
+            // its ticket word (after a spawn request's) the handle too.
+            let mut request = [0u64; abi::EXEC_REQUEST_WORDS];
+            request[0] = out;
+            request[1] = 4;
+            request[abi::SPAWN_REQUEST_WORDS] = h;
+            self.refused("a program prepared", call::PROCESS_PREPARE, [h, self.memory, request.as_ptr() as u64, 0, 0, 0]);
+            self.refused("a program execed from no prepared one", call::PROCESS_EXEC, [h, 0, 0, 0, 0, 0]);
+            // The CPUs' clock modulation (tstates-apply-1): only the
+            // system handle with POWER. `count` 0 would put every CPU back
+            // at the full clock.
+            self.refused("the throttling states set", call::THROTTLE_STATES, [h, out, 0, 0, 0, 0]);
+            // The CPU power policy (k157-cpu-power-1): only the kernel's
+            // cpu-power handle, even to read it.
+            self.refused("the CPU power policy read", call::CPU_POWER, [h, abi::cpu_power::GET, 0, 0, out, 0]);
+            self.refused("the idle-state limit set", call::CPU_POWER, [h, abi::cpu_power::IDLE_LIMIT, abi::cpu_power::ALL_CPUS, abi::cpu_power::IDLE_LIMIT_DEFAULT_US, 0, 0]);
+            // A new pager (k88-restart-1): meant for a pager's handle;
+            // the kernel asks WRITE on paged memory, and never while its
+            // pager is there. None of these has both.
+            self.refused("a pager attached", call::MEMORY_ATTACH, [h, self.own.0, 0, 0, 0, 0]);
+            // A group's weight and a job's terminal (k100-weight-1, K45):
+            // WRITE, or KILL, on a group's handle only. The count (SIGNAL
+            // with 0) sends nothing, even if it were let through.
+            self.refused("a group weighed", call::SCHED_GROUP_WEIGHT, [h, abi::sched::WEIGHT_MAX, 0, 0, 0, 0]);
+            self.refused("a job put in front of its terminal", call::JOB_TERMINAL, [h, abi::job_terminal::SET, 0, 0, 0, 0]);
+            self.refused("a job's processes counted", call::JOB_TERMINAL, [h, abi::job_terminal::SIGNAL, 0, 0, 0, 0]);
+        }
+        // Its own group (abi::startup::GROUP, handed without WRITE or
+        // KILL): not weighed up against its fellows, not brought to the
+        // front, not taken apart, not signalled.
+        if let Some(group) = taaj::startup_group() {
+            self.refused("its own group weighed", call::SCHED_GROUP_WEIGHT, [group, abi::sched::WEIGHT_MAX, 0, 0, 0, 0]);
+            self.refused("its own job put in front of its terminal", call::JOB_TERMINAL, [group, abi::job_terminal::SET, 0, 0, 0, 0]);
+            self.refused("its own job's processes counted", call::JOB_TERMINAL, [group, abi::job_terminal::SIGNAL, 0, 0, 0, 0]);
+            self.refused("its own group taken apart", call::JOB_TERMINAL, [group, abi::job_terminal::APART, 0, 0, 0, 0]);
+        }
+        // A signal with its info (sigqueue-1) to a process held to wait
+        // for: as SIGNAL_SEND, KILL is needed, whatever the code.
+        for code in [abi::signal::code::SI_QUEUE, abi::signal::code::SI_USER, abi::signal::code::SI_KERNEL] {
+            let info = abi::signal::Info { signal: abi::signal::SIGTERM as u32, code, pid: 1, uid: 0, status: 0, value: 0 };
+            self.refused("a process signalled with info without KILL", call::SIGNAL_QUEUE, [self.process, &info as *const abi::signal::Info as u64, 0, 0, 0, 0]);
+        }
+        // The time page (spawn-fast-1): READ only, for every program.
+        if let Ok(page) = call6(call::TIME_PAGE, [0, 0, 0, 0, 0, 0]) {
+            self.never_writable("the time page", page);
+        }
+        // Handles of the wrong kind where a kind is asked for.
+        for h in [self.memory, self.process, self.send_only, made_up] {
+            if !self.known.contains(&h) || h != made_up {
+                self.refused("a group made inside what is not a group", call::SCHED_GROUP_CREATE, [h, 0, 0, 0, 0, 0]);
+            }
+        }
+        for h in [self.process, self.send_only] {
+            let piece = [h, 0, self.page];
+            self.refused("memory composed of what is not memory", call::MEMORY_COMPOSE, [piece.as_ptr() as u64, 1, 0, 0, 0, 0]);
+            self.refused("what is not memory read as memory", call::MEMORY_READ, [h, 0, out, 16, 0, 0]);
+        }
+        // The read-only memory: not written through the call either (the
+        // parent checks its bytes too).
+        self.refused("read-only memory written", call::MEMORY_WRITE, [self.memory, 0, out, 16, 0, 0]);
+        // CPUs: a process held to wait for has none of its set, and no
+        // program's thread but its own may be placed.
+        let cpus = [0xFFu8; abi::sched::AFFINITY_BYTES as usize];
+        let set = abi::sched::AFFINITY_SET;
+        self.refused("a process's CPUs set without KILL", call::SCHED_AFFINITY, [abi::sched::PROCESS, self.process, set, cpus.as_ptr() as u64, cpus.len() as u64, 0]);
+        for _ in 0..8 {
+            let thread = self.random.below(512);
+            if thread == 0 || thread == self.thread {
+                continue;
+            }
+            self.refused("another program's thread's CPUs set", call::SCHED_AFFINITY, [abi::sched::THREAD, thread, set, cpus.as_ptr() as u64, cpus.len() as u64, 0]);
+        }
+        // Its own image: READ and TRANSFER only, whatever is asked of it.
+        if let Ok(image) = call6(call::PROCESS_IMAGE, [0, 0, 0, 0, 0, 0]) {
+            // A composed object never has WRITE (Rights::composed), nor
+            // more than its sources. Composed first: `never_writable`
+            // closes what it is given.
+            let piece = [image, 0, self.page];
+            if let Ok(composed) = call6(call::MEMORY_COMPOSE, [piece.as_ptr() as u64, 1, 0, 0, 0, 0]) {
+                self.never_writable("an object composed of its image", composed);
+            }
+            self.never_writable("its own image", image);
+        }
+        self.refused("an image past the last", call::PROCESS_IMAGE, [u64::MAX, 0, 0, 0, 0, 0]);
+    }
+
+    /// A memory handle it was given READ and TRANSFER on: asked for
+    /// WRITE in every way, then closed.
+    fn never_writable(&mut self, what: &str, handle: Handle) {
+        for right in [rights::WRITE, rights::ALL, rights::KILL, rights::DEBUG] {
+            self.refused(&format!("{what} copied with more rights"), call::HANDLE_DUPLICATE, [handle, u64::from(right), 0, 0, 0, 0]);
+        }
+        self.refused(&format!("{what} mapped writable"), call::MEMORY_MAP, [handle, abi::memory_map::WRITABLE, 0, 0, 0, 0]);
+        self.refused(&format!("{what} written"), call::MEMORY_WRITE, [handle, 0, self.scratch, 16, 0, 0]);
+        let _ = taaj::close(handle);
+    }
+
     /// The kernel's memory, given to calls as their buffers.
     fn kernel_memory(&mut self) {
         let mut addresses: Vec<u64> = KERNEL_ADDRESSES.to_vec();
@@ -452,7 +622,7 @@ impl Child {
         let mut made = 0;
         while made < count {
             let number = self.random.below(NUMBERS);
-            if NOT_RANDOM.contains(&number) || NOT_RANDOM_TOO.contains(&number) {
+            if NOT_RANDOM.contains(&number) || NOT_RANDOM_TOO.contains(&number) || NOT_RANDOM_NEWEST.contains(&number) || NOT_RANDOM_SINCE.contains(&number) {
                 continue;
             }
             let a: [u64; 6] = core::array::from_fn(|_| self.argument());
@@ -573,6 +743,7 @@ fn child(arguments: &[String]) -> i64 {
         c.guesses();
         c.rights();
         c.authority();
+        c.newest();
         c.kernel_memory();
         c.random_calls(200 + round);
     }
