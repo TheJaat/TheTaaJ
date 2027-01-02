@@ -266,7 +266,12 @@ fn the_files_init_is_built_with_are_right() {
             ["sshd", "shell"].contains(&name.as_str()) || !read.uses.contains(&"keyring.host"),
             "{name} uses keyring.host: only sshd and the machine's shell may"
         );
-        assert!(*name == "sshd" || !read.when_asked, "{name} is started only when asked: say why here first");
+        // Started only when asked, each for its reason: sshd must not
+        // listen until an administrator asks; wireguard (wireguard-1)
+        // holds tunnel keys and opens a UDP socket, so a machine with no
+        // tunnel runs nothing of it (`service enable wireguard` keeps it
+        // on at boot).
+        assert!(["sshd", "wireguard"].contains(&name.as_str()) || !read.when_asked, "{name} is started only when asked: say why here first");
         // `session` (j102-pkg-1): the machine's shell alone - a service
         // marked so can end in an update's grace without the start
         // failing, so none but a console session may say it.
