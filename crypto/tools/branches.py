@@ -50,10 +50,35 @@ TARGETS = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
 # The functions that touch secrets, by a piece of their mangled name.
 FUNCTIONS = {
     "x25519::x25519": "6x255196x25519",
-    "ed25519 Point::multiply": "Point8multiply",
+    # crypto-fast-2: the ladder on four 64-bit words (MULX, ADX), its
+    # field's add, sub, fold and wholly-reduced bytes; Poly1305's table
+    # of r's powers and the conversions to and from 26-bit limbs.
+    "x25519 wide::x25519": "4wide6x25519",
+    "x25519 wide Fe::to_bytes": "4wideNtB2_2Fe8to_bytes",
+    "x25519 wide Fe::add": "4wideNtB2_2Fe3add",
+    "x25519 wide Fe::sub": "4wideNtB2_2Fe3sub",
+    "x25519 wide Fe::mul_small": "4wideNtB2_2Fe9mul_small",
+    "x25519 wide Fe::invert": "4wideNtB2_2Fe6invert",
+    "x25519 wide fold": "4wide4fold",
+    "Poly1305::vector_table": "Poly130512vector_table",
+    "poly1305 multiply": "8poly13058multiply",
+    "poly1305 reduce_fully": "8poly130512reduce_fully",
+    "poly1305 limbs26": "8poly13057limbs26",
+    "poly1305 from_limbs26": "8poly130512from_limbs26",
+    # crypto-fast-1: Ed25519's fixed-base multiplication and its table
+    # lookups (Point::multiply, a bit at a time, is the tests' now), the
+    # chains that replaced Fe::pow, Barrett's reduction mod L.
+    "ed25519 Point::base_multiply": "Point13base_multiply",
+    "ed25519 Point::look_up": "Point7look_up",
+    "ed25519 Point::add_affine": "Point10add_affine",
+    "ed25519 Point::double": "Point6double",
     "scalar25519::reduce": "11scalar255196reduce",
+    "scalar25519::reduce_words": "11scalar2551912reduce_words",
     "scalar25519::multiply_add": "11scalar2551912multiply_add",
-    "Fe::pow": "Fe3pow",
+    "Fe::pow_2_250_1": "Fe11pow_2_250_1",
+    "Fe::invert": "Fe6invert",
+    "Fe::square": "Fe6square",
+    "Fe::select": "Fe6select",
     "Fe::to_bytes": "Fe8to_bytes",
     "ct::equal": "2ct5equal",
     "Aes::new": "Aes3new",
@@ -67,9 +92,13 @@ FUNCTIONS = {
     "AesGcm::tag": "AesGcm3tag",
     "AesGcm::ctr": "AesGcm3ctr",
     "Poly1305::update": "Poly13056update",
+    "Poly1305::blocks": "Poly13056blocks",
     "Poly1305::finish": "Poly13056finish",
     "chacha20::block_into": "10block_into",
     "chacha20::xor_djb": "8chacha207xor_djb",
+    "chacha20::xor": "8chacha203xor",
+    "chacha20::vector_run": "10vector_run",
+    "gcm Ghash::update_padded": "13update_padded",
     "argon2::compress": "6argon28compress",
     "p256 EcPoint::multiply": "EcPoint8multiply",
     "p256 EcPoint::add": "EcPoint3add",
@@ -126,7 +155,11 @@ FUNCTIONS = {
 # The CPU's own instructions (K181): crypto/src/hw.rs's assembly, by its
 # labels - x86_64's (aes-ni-1) and AArch64's (k181-a64-1). Its only
 # branches should count blocks and rounds.
-HW_ASM = ["taaj_hw_aes_encrypt", "taaj_hw_aes_decrypt", "taaj_hw_clmul", "taaj_hw_sha256", "taaj_hw_sha512"]
+HW_ASM = ["taaj_hw_aes_encrypt", "taaj_hw_aes_decrypt", "taaj_hw_clmul", "taaj_hw_sha256", "taaj_hw_sha512",
+          # crypto-fast-1's.
+          "taaj_hw_chacha20", "taaj_hw_ghash", "taaj_hw_aes_ctr32", "taaj_hw_ghash_wide", "taaj_hw_aes_ctr32_wide", "taaj_hw_aes_subword",
+          # crypto-fast-2's.
+          "taaj_hw_poly1305", "taaj_hw_fe64_mul", "taaj_hw_fe64_sqr"]
 
 # mlkem-native's (mlkem-2) functions that touch secrets, by their names
 # after taaj_mlkem_ (crypto/c/mlkem_config.h's prefix); the C on both

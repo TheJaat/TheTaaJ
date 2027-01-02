@@ -36,7 +36,8 @@ its shadow, drawn by the GPU over the GPU's picture, must be on the
 screen exactly as the CPU draws one (gui::compose::shadow_alpha): along
 at least 60 rows, the seven pixels before glspin's clear colour are the
 clear colour mixed towards black by 96, 96, 96, 92, 80, 61 and 34 of 255
-(to 2 a channel). And no magenta anywhere. `shadow SOFT.ppm PICTURE.ppm`
+(to 2 a channel), or by the unfocused window's 64, 64, 64, 61, 53, 40
+and 23 (look-1). And no magenta anywhere. `shadow SOFT.ppm PICTURE.ppm`
 also checks the GPU window's rows below the smaller one and its shadow
 against softpipe's window in SOFT (no row more than 2 pixels apart by
 more than 8): the terminal under them printed while they were up, and
@@ -205,6 +206,10 @@ def mixed(channel, alpha):
 
 
 SHADOW = (96, 96, 96, 92, 80, 61, 34)
+# A window's shadow without the focus (look-1: gui::compose::
+# SHADOW_UNFOCUSED, two thirds as dark). Either is looked for: which of
+# the two windows has the focus is the test's, not this check's.
+SHADOW_UNFOCUSED = (64, 64, 64, 61, 53, 40, 23)
 
 
 def shadow(path, soft_path=None):
@@ -212,7 +217,8 @@ def shadow(path, soft_path=None):
     width, height, pixels = screen
     if MAGENTA in [pixels[i:i + 3] for i in range(0, width * height * 3, 3)]:
         fail(f"{path}: magenta on the screen - a GPU window's memory shown")
-    want = [bytes(mixed(c, a) for c in CLEAR) for a in SHADOW]
+    wants = [[bytes(mixed(c, a) for c in CLEAR) for a in profile] for profile in (SHADOW, SHADOW_UNFOCUSED)]
+    near = lambda got, want: all(max(abs(p - q) for p, q in zip(g, w)) <= 2 for g, w in zip(got, want))
     rows = []
     for y in range(height):
         row = pixels[y * width * 3:(y + 1) * width * 3]
@@ -220,7 +226,7 @@ def shadow(path, soft_path=None):
             if row[x * 3:x * 3 + 3] != CLEAR:
                 continue
             got = [row[(x - len(SHADOW) + n) * 3:(x - len(SHADOW) + n) * 3 + 3] for n in range(len(SHADOW))]
-            if all(max(abs(p - q) for p, q in zip(g, w)) <= 2 for g, w in zip(got, want)):
+            if any(near(got, want) for want in wants):
                 rows.append((x - len(SHADOW), y))
                 break
     if len(rows) < 60:
@@ -233,8 +239,8 @@ def shadow(path, soft_path=None):
         # pixels down a column, then the clear colour.
         ends = [y + len(SHADOW) for x in range(width) for y in range(height - len(SHADOW))
                 if pixels[((y + len(SHADOW)) * width + x) * 3:((y + len(SHADOW)) * width + x) * 3 + 3] == CLEAR
-                and all(max(abs(p - q) for p, q in zip(pixels[((y + n) * width + x) * 3:((y + n) * width + x) * 3 + 3], want[n])) <= 2
-                        for n in range(len(SHADOW)))]
+                and any(near([pixels[((y + n) * width + x) * 3:((y + n) * width + x) * 3 + 3] for n in range(len(SHADOW))], want)
+                        for want in wants)]
         if not ends:
             fail(f"{path}: no shadow below the smaller window")
         below(screen, read_ppm(soft_path), max(ends))

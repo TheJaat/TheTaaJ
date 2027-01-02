@@ -20,7 +20,8 @@ pub const ROOM_AGAIN: u64 = 1 << 20;
 /// What a write of the pages waiting came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrote {
-    /// Everything written.
+    /// Taken: everything asked written (a write may leave the rest of
+    /// the pages for the next turn, swap-margin-1).
     All,
     /// Refused by a file service that may yet answer (restarting, busy).
     Passing,

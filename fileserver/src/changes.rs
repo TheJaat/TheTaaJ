@@ -2406,6 +2406,8 @@ mod tests {
         assert!(kept.slots.is_empty(), "no table of slots for nothing");
         assert!(kept.answer(t, "x", 0).is_none());
         // A refusal for another path in the same set leaves the kept one.
+        // (fs-meta-1 made the answers sets of WAYS, not one a slot;
+        // stack-batch-2 moved this test of changes-cover-1's to them.)
         let file = stat_payload(Kind::File, 1);
         kept.keep("p", 3, 0, Status::Ok, &file);
         let set = Answers::set("p", 3);
@@ -2415,6 +2417,12 @@ mod tests {
         let others: Vec<String> = (0..).map(|n| format!("q{n}")).filter(|path| Answers::set(path, number) == set).take(WAYS).collect();
         kept.keep(&others[0], number, 0, Status::DiskError, &[]);
         assert!(kept.answer(t, "p", 3).is_some(), "another's refusal: what is kept stays");
+        // A newer answer for another path in the set is kept beside it
+        // while the set has room (look-1's half of the test, mak-hand-1
+        // kept both: stack-batch-2's and speed-read-1's).
+        kept.keep(&others[0], number, 0, Status::NotFound, &[]);
+        assert!(kept.answer(t, "p", 3).is_some());
+        assert_eq!(kept.answer(t, &others[0], number), Some((Status::NotFound, &[][..])));
         // Newer answers for other paths, the set full: the oldest gives way.
         for (at, other) in others.iter().enumerate() {
             kept.keep(other, number, 1 + at as u64, Status::NotFound, &[]);

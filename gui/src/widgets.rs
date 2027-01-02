@@ -341,7 +341,7 @@ impl TextField {
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, focused: bool, glyphs: &mut Option<Glyphs>, format: &Format) {
         let r = self.rect;
-        surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+        surface.fill(r, if focused { theme.focus } else { theme.button_edge });
         let inside = inset(r, 1);
         surface.fill(inside, theme.panel);
         let y = r.y + (r.height.saturating_sub(text_height()) / 2) as i32;
@@ -358,7 +358,7 @@ impl TextField {
         text_line(surface, x, y, &shown, cells, theme.text, glyphs, format);
         if focused {
             let cx = x + ((self.cursor - self.left) as u32 * CELL_WIDTH) as i32;
-            surface.fill(Rect::new(cx - 1, y - 2, 2, text_height() + 4), theme.title_focused);
+            surface.fill(Rect::new(cx - 1, y - 2, 2, text_height() + 4), theme.focus);
         }
     }
 }
@@ -574,7 +574,7 @@ impl List {
             let selected = self.selected == Some(n);
             let row = Rect::new(r.x, y, width, self.row_height);
             if selected {
-                surface.fill(row, if focused { theme.title_focused } else { theme.title_unfocused });
+                surface.fill(row, if focused { theme.title_focused } else { theme.selection_unfocused });
             }
             let colour = if selected { theme.title_text } else { theme.text };
             let before = self.indent(n) + if self.icon_room > 0 { self.icon_room + 4 } else { 0 };
@@ -792,7 +792,7 @@ impl Form {
                     if focused {
                         // The focus: a line under the button's word.
                         let r = button.rect;
-                        surface.fill(Rect::new(r.x + 6, r.y + r.height as i32 - 5, r.width.saturating_sub(12), 2), theme.title_focused);
+                        surface.fill(Rect::new(r.x + 6, r.y + r.height as i32 - 5, r.width.saturating_sub(12), 2), theme.focus);
                     }
                 }
                 Widget::Field(field) => field.draw(surface, theme, focused, glyphs, format),
@@ -859,7 +859,7 @@ impl Menu {
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
         let edge = Rect::new(self.list.rect.x - 1, self.list.rect.y - 1, self.list.rect.width + 2, self.list.rect.height + 2);
-        surface.fill(edge, theme.title_focused);
+        surface.fill(edge, theme.focus);
         self.list.draw(surface, theme, true, glyphs, format);
     }
 }
@@ -949,7 +949,7 @@ impl Dialog {
     }
 
     pub fn draw(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<Glyphs>, format: &Format) {
-        surface.fill(self.rect, theme.title_focused);
+        surface.fill(self.rect, theme.focus);
         surface.fill(inset(self.rect, 2), theme.panel);
         self.form.draw(surface, theme, glyphs, format);
     }
@@ -1510,7 +1510,7 @@ impl Grid {
             let r = self.cell_rect(n);
             let selected = self.selected == Some(n);
             if selected {
-                surface.fill(inset(r, 1), if focused { theme.title_focused } else { theme.title_unfocused });
+                surface.fill(inset(r, 1), if focused { theme.title_focused } else { theme.selection_unfocused });
             }
             if self.marked == Some(n) {
                 for edge in [Rect::new(r.x, r.y, r.width, 1), Rect::new(r.x, r.y + r.height as i32 - 1, r.width, 1), Rect::new(r.x, r.y, 1, r.height), Rect::new(r.x + r.width as i32 - 1, r.y, 1, r.height)] {

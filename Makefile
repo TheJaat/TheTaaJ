@@ -466,6 +466,16 @@ LIBC_RUST_PRIVATE = --remove-section=.llvmbc --remove-section=.llvmcmd \
                     --localize-symbol='^(sqrt|rint|cbrt|hypot|fmin|fmax|fma|floor|ceil|trunc|round|exp|exp2|log|log2|log10|pow|sin|cos|tan|atan|atan2|fabs|copysign|fmod|ldexp|frexp|scalbn)[fl]?$$' \
                     --localize-symbol='^(a?(sin|cos|tan)h?|erfc?|expm1|log1p|fdim|[lt]gamma)f?(_r)?$$' \
                     --localize-symbol='^(lgammaf?_r|wcslen|__(mul|div)[sd]c3)$$'
+# x86-64's libc.a has libc/c/mem.c's memcpy, memmove, memset, memcmp,
+# bcmp and strlen (mem-fast-1): its SSE2, AVX2 and `rep movsb` ways in
+# place of the support library's three `rep` instructions whatever the
+# length, and its byte-at-a-time strlen (mem.c says why). The support
+# library's are made local, as the maths names above are; mem.c is
+# compiled -fno-builtin, so its loops are not made calls to themselves.
+# The other CPUs keep the support library's (mem.c there is libc.so's
+# word loops, no faster).
+LIBC_MEM_X86          = mem
+LIBC_RUST_PRIVATE_X86 = $(LIBC_RUST_PRIVATE) --localize-symbol='^(memcpy|memmove|memset|memcmp|bcmp|strlen)$$'
 # The stack protector and stack probes (K26), for every C and C++ program
 # and libc's own C:
 #   -fstack-protector-strong   a function with an array, or a local whose
@@ -1430,7 +1440,12 @@ BOOT_TEST_DISK_BLOCKS = 8192
 # 48 MiB since full-1222: every program left about 3000 blocks, and the
 # 12.3 MB kernel needs about 3005 - satainstall64-test's "put: no free
 # blocks" (2026-12-20). keyring64 and aarch64-keyring put only pkg and fit.
-BOOT_PUT_DISK_BLOCKS = 12288
+# 64 MiB since stack-batch-2: the programs came to 31.5 MB (crypto-fast's
+# crypto at opt-level 3) and kernel.elf, which carries the boot's
+# programs, to 20.8 MB - about 7700 and 5100 blocks, past 12288: "put: no
+# free blocks" in handtest64, satainstall64, install64, stickinstall64
+# and ab64 (its full test, 2026-12-30).
+BOOT_PUT_DISK_BLOCKS = 16384
 # The least a test disk may have free once its files are on it, in 4 KiB
 # blocks (tools/disk-room.sh, checked where each disk is made and after
 # put-boot): 768 KiB. Measured on 2026-12-07: a new 12 MiB disk had 262
@@ -1872,13 +1887,13 @@ libc64: $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a
 ifeq ($(HAVE_CC),yes)
 	@if $(call libc-stale,$(LIBC_A),$(LIBC_RUST_A)); then \
 	    mkdir -p $(C_BIN)/lib/libm $(C_BIN)/lib/musl && \
-	    for part in $(LIBC_C_X86); do \
+	    for part in $(LIBC_C_X86) $(LIBC_MEM_X86); do \
 	        echo "  CC      libc/c/$$part.c"; \
-	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
+	        clang $(TAAJ_CFLAGS) $(LIBC_PART_FLAGS) $$(case $$part in musl/*) echo $(LIBC_MUSL_FLAGS);; mem) echo -fno-builtin;; esac) -c $(LIBC_DIR)/c/$$part.c -o $(C_BIN)/lib/$$part.o || exit 1; \
 	    done && \
 	    cp $(LIBC_RUST_A) $(LIBC_A).new && \
-	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE) $(LIBC_A).new && \
-	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C_X86))) && \
+	    $(LLVM_OBJCOPY) --strip-debug $(LIBC_RUST_PRIVATE_X86) $(LIBC_A).new && \
+	    ar rs $(LIBC_A).new $(addprefix $(C_BIN)/lib/,$(addsuffix .o,$(LIBC_C_X86) $(LIBC_MEM_X86))) && \
 	    python3 -I tools/thin-archive.py $(LLVM_NM) $(LLVM_AR) $(LIBC_A).new && \
 	    { $(call replace-if-changed,$(LIBC_A)); }; \
 	else echo "  libc.a is up to date"; fi
@@ -2078,7 +2093,11 @@ ESP_LABEL     = TAAJESP
 ESP_DIRS      = EFI EFI/BOOT kernel
 ESP64_KIB     = 32768
 ESP64_FILES   = $(UEFI_EFI)=EFI/BOOT/BOOTX64.EFI $(ISO64_DIR)/kernel/kernel.elf=kernel/kernel.elf $(KERNEL64_SIG)=kernel/kernel.elf.sig
-A64_ESP_KIB   = 32768
+# 48 MiB since stack-batch-2: the AArch64 Image, which carries the
+# programs, passed 16 MiB (16792801 bytes), and crashrec-test's second
+# kernel and netdebug-test's gdb-stub kernel (16813281) no longer fit
+# beside it in 32 MiB: mtools' "Disk full" (its full test, 2026-12-30).
+A64_ESP_KIB   = 49152
 A64_ESP_FILES = $(UEFI_A64_EFI)=EFI/BOOT/BOOTAA64.EFI $(KERNEL_A64_IMAGE)=kernel/Image $(KERNEL_A64_IMAGE).sig=kernel/Image.sig
 define esp-files
 	TZ=UTC0 mmd -i $(1) $(addprefix ::/,$(ESP_DIRS))
@@ -3048,18 +3067,38 @@ endef
 # and sees the shell start it from /system/bin, signed by its package,
 # and its window open. Any other package in use on DISK is replaced:
 # test disks have none.
+# gaps-1: the package carries bin/video too, another copy of counter -
+# no gui test disk has the system's video (an APP_PROGRAMS one) - and
+# the disk a film's name, 0films/clip.avi (0films the root's first
+# row): Files opens it with `video` (gui::launcher::opener), found only
+# in /system/bin, checked against its package's signed hash and given
+# "windows" by its package's manifest - since files-launch-1 (in
+# stack-batch-2) asked of the desk, the shell starting it.
 define put-menu-package
 	@rm -rf $(1).menu && mkdir -p $(1).menu
 	@printf 'program pcounter\nname Package counter\n' > $(1).menu/pcounter.entry
 	@printf 'uses windows\n' > $(1).menu/manifest
 	@$(PKGTOOL) pack $(1).menu/pcounter-1.0.0.pkg --key $(SIGNING_KEY).seed --name pcounter --version 1.0.0 \
 	    --summary "the tests' package with a menu entry" --manifest $(1).menu/manifest --dir bin --dir apps \
-	    --file bin/pcounter=$(2)/counter --file apps/pcounter.entry=$(1).menu/pcounter.entry > /dev/null
+	    --file bin/pcounter=$(2)/counter --file bin/video=$(2)/counter --file apps/pcounter.entry=$(1).menu/pcounter.entry > /dev/null
+	@printf 'not a film: only its name is read\n' > $(1).menu/clip.avi
+	@$(TFSTOOL_RS) mkdir $(1) 0films > /dev/null && $(TFSTOOL_RS) put $(1) 0films/clip.avi $(1).menu/clip.avi > /dev/null
 	@echo "pcounter 1.0.0" > $(1).menu/active
 	@$(TFSTOOL_RS) put $(1) packages/pcounter-1.0.0.pkg $(1).menu/pcounter-1.0.0.pkg > /dev/null
 	@$(TFSTOOL_RS) rm $(1) packages/active > /dev/null 2>&1; true
 	@$(TFSTOOL_RS) put $(1) packages/active $(1).menu/active > /dev/null
 	@rm -rf $(1).menu
+endef
+
+# Files' Open (files-launch-1): /0open - the root's first row - with a
+# picture, a.png (user/icons' picture.png), and a text of two lines,
+# b.txt. gui-test.sh opens each from Files: view and edit, started by
+# the terminal's shell as the desk starts them.
+define put-open-files
+	@printf 'first line\nsecond line\n' > $(1).b.txt
+	@$(TFSTOOL_RS) mkdir $(1) 0open > /dev/null && $(TFSTOOL_RS) put $(1) 0open/a.png user/icons/picture.png > /dev/null \
+	    && $(TFSTOOL_RS) put $(1) 0open/b.txt $(1).b.txt > /dev/null
+	@rm -f $(1).b.txt
 endef
 
 # Users and the log-in (K108, users-1 to 3): a user list made in the
@@ -4044,6 +4083,17 @@ ifeq ($(HAVE_CC),yes)
 	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/mem.o $(LIBC_DIR)/target/host/mem_test.o \
 	    -o $(LIBC_DIR)/target/host/mem-test
 	$(LIBC_DIR)/target/host/mem-test
+	@# mem-fast-2: mmap.c's list of mappings and its index, its kernel
+	@# calls and its lock the test's own (mmap_test.c says how).
+	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include -DTAAJ_MMAP_TEST \
+	    -c $(LIBC_DIR)/c/mmap.c -o $(LIBC_DIR)/target/host/mmap.o
+	objcopy $(foreach name,mmap munmap mprotect msync madvise posix_madvise __clear_cache,--redefine-sym $(name)=taaj_$(name)) \
+	    --redefine-sym pthread_mutex_lock=test_mutex_lock --redefine-sym pthread_mutex_unlock=test_mutex_unlock \
+	    --redefine-sym pthread_once=test_once $(LIBC_DIR)/target/host/mmap.o
+	clang $(HOST_CFLAGS) -c $(LIBC_DIR)/c/mmap_test.c -o $(LIBC_DIR)/target/host/mmap_test.o
+	clang -fsanitize=address,undefined $(LIBC_DIR)/target/host/mmap.o $(LIBC_DIR)/target/host/mmap_test.o \
+	    -o $(LIBC_DIR)/target/host/mmap-test
+	$(LIBC_DIR)/target/host/mmap-test
 	clang $(HOST_CFLAGS) -ffreestanding -nostdlibinc -isystem $(LIBC_DIR)/include \
 	    -c $(LIBC_DIR)/c/math.c -o $(LIBC_DIR)/target/host/math.o
 	{ $(LLVM_NM) --defined-only --extern-only -j $(LIBC_DIR)/target/host/math.o | grep -v '^__\(asan\|ubsan\|odr\)'; \
@@ -5663,8 +5713,9 @@ ifeq ($(HAVE_A64_UEFI),yes)
 	$(KERNEL_SIGN) sign $(KERNEL_KEY) $(KERNEL_A64_IMAGE)
 	@rm -f $(A64_ESP_IMG)
 	@# 32 MiB: the kernel is 8.4 MB, and crashrec-test puts a second one
-	@# beside it - 16 no longer held two (m1-fixes-1). (The installer's,
-	@# the PC's, is 64 MiB since j102-kernel-1.)
+	@# beside it - 16 no longer held two (m1-fixes-1). 48 MiB since
+	@# stack-batch-2 (A64_ESP_KIB). (The installer's, the PC's, is 64 MiB
+	@# since j102-kernel-1.)
 	$(MKFS_FAT) -C -n $(ESP_LABEL) $(A64_ESP_IMG) $(A64_ESP_KIB) >/dev/null
 	$(call esp-files,$(A64_ESP_IMG),$(A64_ESP_FILES))
 else
@@ -6223,6 +6274,9 @@ rustlate-aarch64: rusthello-dyn-aarch64
 # x86_64's disk is 64 MiB (16384 blocks), not BOOT_TEST_DISK_BLOCKS: its
 # 142 signed programs and the three packages no longer fit in 32 MiB
 # (stack-night-2's full test: "put: no free blocks" for rusthello).
+# AArch64's too since stack-batch-2: its programs grew past the room the
+# three packages and rustlate need ("cannot put rustlate on the disk",
+# its full test, 2026-12-30).
 std64-test aarch64-std-test: TEST_LIBC_PACKAGE = yes
 std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 rustlate64
 	$(call make-test-disk,$(STD64_LOG).disk,16384)
@@ -6237,7 +6291,7 @@ std64-test: iso64 cprogs64 tfstool-rs rusthello64 rusthello-dyn64 cxx-package64 
 aarch64-std-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs rusthello-aarch64 rusthello-dyn-aarch64 cxx-package-aarch64 rustlate-aarch64
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
-	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),$(BOOT_TEST_DISK_BLOCKS))
+	$(call make-test-disk-from,$(STD_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN),16384)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(LIBUNWIND_PKG_A64),libunwind)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_STD_PKG_A64),rust-std)
 	$(call put-store-package,$(STD_A64_LOG).disk,$(RUST_LATE_PKG_A64),rust-late)
@@ -6728,6 +6782,17 @@ hwcrypto64-test: iso64 cprogs64 tfstool-rs
 	$(call make-test-disk,$(HWCRYPTO64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),hwcrypto)
 	@$(KERNEL64_DIR)/scripts/hwcrypto-test.sh x86_64 $(ISO64_IMG) $(HWCRYPTO64_LOG).disk $(HWCRYPTO64_LOG)
 	@echo "hwcrypto64-test passed"
+
+# The crypto crate's speed on TheTaaJ (crypto-fast-1): cryptobench under
+# KVM with the host's CPU, both on the CPU's instructions and forced
+# portable; the rows in build/cryptobench64.log.rows. Numbers to put beside
+# the host's (crypto/examples/cryptobench.rs) and `openssl speed`, not a
+# test.
+CRYPTOBENCH64_LOG = $(BUILD_DIR)/cryptobench64.log
+.PHONY: cryptobench64
+cryptobench64: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(CRYPTOBENCH64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),cryptobench)
+	@TAAJ_CPU=$${TAAJ_CPU:-host} tools/cryptobench-guest.sh $(ISO64_IMG) $(CRYPTOBENCH64_LOG).disk $(CRYPTOBENCH64_LOG)
 
 aarch64-hwcrypto-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
@@ -7245,6 +7310,24 @@ composebench64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/compose-bench.sh $(ISO64_IMG) $(COMPOSEBENCH64_LOG).disk $(COMPOSEBENCH64_LOG)
 	@echo "composebench64-test passed"
 
+# The desktop's frames (gui-fast-1): a terminal scrolling 20000 lines,
+# each frame timed; an editor's first frame, its pages and letters from
+# key to frame; calc from the menu's start to its first frame. Not part
+# of test64: a measurement (tools/guibench.sh), as deskbench64-test.
+GUIBENCH64_LOG = $(BUILD_DIR)/guibench64.log
+guibench64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(GUIBENCH64_LOG).disk)
+	@TFSTOOL=$(TFSTOOL_RS) KERNEL64_DIR=$(KERNEL64_DIR) tools/guibench.sh $(ISO64_IMG) $(GUIBENCH64_LOG).disk $(GUIBENCH64_LOG)
+	@echo "guibench64-test passed"
+
+# gui64-test's disk (stack-batch-2): 48 MiB, not TEST_DISK_BLOCKS' 32.
+# Its programs - every disk program, the five APP_PROGRAMS and
+# wallcheck, and the C programs - came to 31480480 bytes in
+# stack-batch-2 (29606952 on main before it; crypto-fast-1/2's crypto at
+# opt-level 3 took 1.28 MB of the 1.87), and pkgtool stopped installing
+# them: "bin/xargs: no free blocks". The site, the input methods'
+# dictionary and the packages go on after them.
+GUI64_DISK_BLOCKS = 12288
 gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# A test disk (TEST_DISK_BLOCKS, 32 MiB since night-c1): the input
 	@# method, gldemo, browse, clock and calendar (APP_PROGRAMS, about
@@ -7253,7 +7336,8 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	@# for (night-b5's journal entry). The kana method's words are not
 	@# here (languages64-test has them): kana converts a word at a time.
 	@# wallcheck: the sealed-wallpaper check (desktop-basics-1 round 2).
-	$(call make-test-disk,$(GUI64_LOG).disk,$(TEST_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
+	@# Its own size, GUI64_DISK_BLOCKS (stack-batch-2): 48 MiB.
+	$(call make-test-disk,$(GUI64_LOG).disk,$(GUI64_DISK_BLOCKS),ime gldemo browse clock calendar wallcheck)
 	$(call put-site,$(GUI64_LOG).disk)
 	@# The input methods' dictionary (k234-2), where put-fonts.sh puts it.
 	@$(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts > /dev/null 2>&1; $(TFSTOOL_RS) mkdir $(GUI64_LOG).disk fonts/ime > /dev/null 2>&1; $(TFSTOOL_RS) put $(GUI64_LOG).disk fonts/ime/unihan.imedict imedict/data/unihan.imedict > /dev/null
@@ -7263,6 +7347,7 @@ gui64-test: iso64 cprogs64 taajui64 tfstool-rs
 	$(call put-menu-package,$(GUI64_LOG).disk,$(USER_BIN))
 	@# notes, libtaajui's demo (k275-capi-1): gui-test.sh's last step.
 	$(call put-notes,$(GUI64_LOG).disk,$(C_BIN)/notes)
+	$(call put-open-files,$(GUI64_LOG).disk)
 	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/gui-test.sh x86_64 $(ISO64_IMG) $(GUI64_LOG).disk $(GUI64_LOG)
 	@echo "gui64-test passed"
 
@@ -7286,6 +7371,7 @@ ifeq ($(HAVE_A64),yes)
 	$(call make-test-disk-from,$(GUI_A64_LOG).disk,$(A64_USER_BIN),$(C_A64_BIN))
 	$(call put-menu-package,$(GUI_A64_LOG).disk,$(A64_USER_BIN))
 	$(call put-notes,$(GUI_A64_LOG).disk,$(C_A64_BIN)/notes)
+	$(call put-open-files,$(GUI_A64_LOG).disk)
 	@$(KERNEL64_DIR)/scripts/gui-test.sh aarch64 $(KERNEL_A64_IMAGE) $(GUI_A64_LOG).disk $(GUI_A64_LOG)
 	@echo "aarch64-gui-test passed"
 else
@@ -8603,13 +8689,13 @@ user-build-sim-test: user64
 # the Makefile's build and cannot drift from it. One for each CPU:
 #   build/selfbuild/libc-build-x86_64.sh, libc-build-aarch64.sh
 SELFBUILD_DIR = $(BUILD_DIR)/selfbuild
-# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS
+# selfbuild-spec ARCH OUT RUST_A CARGO_ARGS CFLAGS LD128_FLAGS PARTS LDFLAGS PROGRAMS OBJCOPY
 define selfbuild-spec
 	@{ echo '== arch'; echo $(1); echo '== out'; echo $(2); echo '== rust-archive'; echo $(3); \
 	   echo '== cargo-args'; printf '%s\n' $(4); echo '== cflags'; printf '%s\n' $(5); \
 	   echo '== part-flags'; printf '%s\n' $(LIBC_PART_FLAGS); echo '== musl-flags'; printf '%s\n' $(LIBC_MUSL_FLAGS); \
 	   echo '== ld128-flags'; printf '%s\n' $(6); echo '== parts'; printf '%s\n' $(7); \
-	   echo '== objcopy'; printf '%s\n' $(LIBC_RUST_PRIVATE); echo '== ldflags'; printf '%s\n' $(8); \
+	   echo '== objcopy'; printf '%s\n' $(10); echo '== ldflags'; printf '%s\n' $(8); \
 	   echo '== programs'; printf '%s\n' $(9); } > $(SELFBUILD_DIR)/libc-$(1).spec
 	@python3 -I tools/selfbuild-libc.py $(SELFBUILD_DIR)/libc-$(1).spec $(SELFBUILD_DIR)/libc-build-$(1).sh \
 	    $(SELFBUILD_DIR)/libc-build-$(1).outputs
@@ -8619,8 +8705,8 @@ endef
 .PHONY: selfbuild-libc-scripts
 selfbuild-libc-scripts:
 	@mkdir -p $(SELFBUILD_DIR)
-	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS))
-	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS))
+	$(call selfbuild-spec,x86_64,$(C_BIN),$(LIBC_RUST_A),,$(TAAJ_CFLAGS),,$(LIBC_C_X86) $(LIBC_MEM_X86),$(TAAJ_LDFLAGS),$(C_PROGRAMS),$(LIBC_RUST_PRIVATE_X86))
+	$(call selfbuild-spec,aarch64,$(C_A64_BIN),$(LIBC_A64_RUST),--target $(USER_A64_TARGET),$(TAAJ_A64_CFLAGS),$(LIBC_LD128_FLAGS),$(LIBC_C_A64),$(TAAJ_A64_LDFLAGS),$(C_A64_PROGRAMS),$(LIBC_RUST_PRIVATE))
 
 # The script run on the host, before any boot (tools/libc-build-host-
 # test.sh): the tree's sources copied to another directory, the script

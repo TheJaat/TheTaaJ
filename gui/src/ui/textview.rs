@@ -380,7 +380,7 @@ impl TextView {
         if r.width < 4 || r.height < 4 {
             return;
         }
-        surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+        surface.fill(r, if focused { theme.focus } else { theme.button_edge });
         surface.fill(inset(r, 1), theme.panel);
         // The lines are drawn cut at the box's inside.
         let inside = inset(r, 2);
@@ -411,7 +411,7 @@ impl TextView {
         if focused && self.row >= self.top && self.row < self.top + self.rows_shown() && self.column >= self.left {
             let cx = x + ((self.column - self.left) as u32 * CELL_WIDTH) as i32;
             let cy = y0 + ((self.row - self.top) as u32 * ROW_HEIGHT) as i32;
-            area.fill(Rect::new(cx - 1, cy, 2, ROW_HEIGHT), theme.title_focused);
+            area.fill(Rect::new(cx - 1, cy, 2, ROW_HEIGHT), theme.focus);
         }
     }
 }

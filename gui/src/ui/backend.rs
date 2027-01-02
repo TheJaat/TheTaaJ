@@ -40,6 +40,8 @@ pub enum RawEvent {
     Redraw,
     Contrast(bool),
     Light(bool),
+    /// The accent colour, 0xRRGGBB (look-1, TAAJ_WINDOW_ACCENT).
+    Accent(u32),
     /// Ctrl+Shift+C (k275-capi-2): the display asks for what is
     /// selected - answered with `Backend::offer`, once, or not at all.
     Copy,
@@ -130,6 +132,7 @@ mod libc_windows {
         on: c_int,
         paste: Paste,
         chosen: Chosen,
+        rgb: u32,
     }
     #[repr(C)]
     struct WindowEvent {
@@ -162,6 +165,8 @@ mod libc_windows {
     const KIND_PASTE: c_int = 15;
     /// TAAJ_WINDOW_CHOSEN (k275-chooser-1: 17 - 16 is BUFFERED's).
     const KIND_CHOSEN: c_int = 17;
+    /// TAAJ_WINDOW_ACCENT (look-1: 20, after PLACED's 19).
+    const KIND_ACCENT: c_int = 20;
     /// errno's EBUSY and EINVAL, as taaj_window_choose says them.
     const EBUSY: c_int = 16;
     const EINVAL: c_int = 22;
@@ -326,6 +331,7 @@ mod libc_windows {
                     8 => RawEvent::Redraw,
                     9 => RawEvent::Contrast(event.u.on != 0),
                     10 => RawEvent::Light(event.u.on != 0),
+                    KIND_ACCENT => RawEvent::Accent(event.u.rgb),
                     KIND_COPY => RawEvent::Copy,
                     KIND_CUT => RawEvent::Cut,
                     KIND_PASTE => {

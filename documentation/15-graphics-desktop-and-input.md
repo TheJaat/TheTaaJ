@@ -951,6 +951,20 @@ The order of the `if`s matters: the small boxes are tested before the title bar 
                                       └──────────────────────────┘
 ```
 
+**What a frame costs (gui-fast-1).** The work a frame does is kept to what changed, as in other compositors:
+
+- **The desk is pixels, made once.** The generated wallpaper is a gradient with two glows and a dither. It was worked out pixel by pixel in every composition (about 5 ns a pixel, 10 ms of a 14 ms whole 1920 x 1080 frame). Now `Backdrop` draws it, or the user's picture, once into its own memory (`desk`) and copies rows from there. It is made again when the picture, the theme or the desk's size changes.
+- **The top window's shortcut covers its grip too.** A terminal's last line lies under its resize grip, so it was composed from the desk up. Now the content is copied and the grip drawn over it, as the full composition draws it.
+- **Shadows** are mixed a row at a time (`Surface::shade`), not one pixel at a time through `get`, `mix` and `put`.
+- **Translucent windows** are blended eight pixels at a time with AVX2 where the CPU has it (a runtime CPUID and XGETBV check), else four with SSE2 or NEON. Every way gives the same bits (`mix_bytes`).
+- **The terminal keeps its cells.** A cell of the bitmap font, with no cursor in it, is drawn once for its character, look and colours, then copied (`gui::cells`). The TrueType glyphs were already kept. Finding one now takes one look (`Glyphs::places`), not a search through up to 512.
+- **The editor scrolls by moving pixels.** When its view moves, the rows' pixels move as far as the text did and only the rows that differ are drawn. It tells them apart by a fingerprint of each row, as the terminal does (`edit`'s `print`, `scroll_rows`). A key that changes nothing, such as a key's code told before its bytes or a key let go, sends no damage.
+- **A first frame in the right theme.** The display tells a new window high contrast, the light theme and subpixel text right after `Opened`. `taaj::app` now reads those before the program draws (`App::settled`, looking for about 0.3 ms), so the first frame is not drawn dark and then again.
+
+Already there: damage per window and for the screen; one composition a tick for what windows drew (display-frame-1); frame requests answered once a frame (window-frames-1); a virtio GPU sent only the damaged rectangles (gpu-2).
+
+`display bench frames` watches the frames: each drawn batch timed from its damage taken to the screen flushed. On a second `display bench frames` it says the median, the 99th percentile and how many took longer than a 60 Hz frame. While it watches, each new window is timed to its program's first frame on the screen, and also from the menu's start if the menu started it. `display keys N` also times keys sent to a program's window, up to that window's next frame on the screen. `make guibench64-test` runs these: a terminal scrolling 20,000 lines, an editor paged, typed into and scrolled, and calc started from the menu.
+
 ### Why this way
 
 | Decision | Chosen | Rejected, and why |
@@ -1415,6 +1429,7 @@ What was not built in entry 284: a lock tied to user accounts waited for the ser
 | The lock's password (k125-lock-1) | The session's user's, checked by the log-in over a channel only it was given; its waits | The display holding a hash: a second copy of every password, and a second rate limit to keep in step. keyd's Session: it opens a ring channel, and makes a ring on a first log-in |
 | Limits per program (k125-lock-1) | A channel per program, made by init's shell, counted by the display | Counting by title or a name in the request: the program's own word |
 | Full screen (k125-lock-1) | The user's Super+F, or a signed manifest's `fullscreen`; announced; always left by the system's keys | Any program asking: a fake lock or log-in screen over everything |
+| A program opening a file through the desk (files-launch-1) | A signed manifest's `opens` (Files'), from the focused window, four a second at most; the shell starts the opener with the opener's own rights | Any client: windows and programs started without the user, or the asker starting a program with its own rights (Files had started it with no names at all) |
 | The clock | UTC | Local time: time zones are libc's, and the display is not a libc program |
 | Notifications' fonts | The built-in ones only (entry 243) | The disk's fonts: the display would have to wait for the file service while it draws |
 | Searching the menu (desktop-12) | In the display: the rows show what was found, and a row goes back to its program there | In the window manager: it would need the program names and the typed letters, and the display already has both. Rows changing size or number: the manager decides clicks by row, so the rows stay as they are |
@@ -2033,6 +2048,8 @@ Because every change redraws the whole magnified screen, a screenshot taken mid-
 Of each kind only the newest waits. The rule is `user/src/speaker_queue.rs`, tested on the host. The voice's rate, pitch and volume are settings, read and watched by the voice (voice-1, Track B's).
 
 **A light theme** (desktop-4, K231): `Theme::light`, dark text on pale panels with the amber title bar kept, switched while running by `abi::display::THEME` (0 dark, 1 light) - from any window's `Request::Setting`; the settings window has a row for it, "Theme: dark / light" (theme-1). The display redraws its frames, panel and a pale desktop, and tells every window `Event::Light`, as it tells them `Contrast`. High contrast wins over both (`Theme::chosen`), and each program keeps both choices (`Looks`), so turning high contrast off goes back to whichever of light and dark was chosen. A host test holds every theme to WCAG's 4.5:1 for its text; it found the dark theme's unfocused title at 4.38:1, now 4.88:1.
+
+**An accent colour** (look-1, `gui::accent`, docs/design/look.md): the focused window's title bar, edge and buttons, the start button, the focused task's mark and, in every toolkit program, the focus ring, the caret, selections and check boxes - amber until the user chooses one of eight (amber, blue, teal, green, purple, pink, red, graphite) or any `#rrggbb`. From Settings' Appearance page, `display accent NAME|#rrggbb`, or `search`'s "accent NAME"; display message 36 (`abi::display::ACCENT`, three bytes), window event 30 (`Event::Accent`), `TAAJ_WINDOW_ACCENT` for C. Any colour is allowed, so `Theme::accented` works out the rest: the text on it (the theme's navy, else white, else black - always at least 4.5:1), a lighter top and darker edge kept readable with that text, the unfocused selection moved until the selection's text reads on it, and `focus` - the accent made at least 3:1 against the window, the panel and the menu, for rings and marks (WCAG 1.4.11). High contrast ignores it. The system's own screens (the lock, Ctrl+Alt+Delete) and the notices keep the plain theme: the display keeps both (`theme`, `accented`). Kept by settingsd as `desktop.accent`, read untrusted and watched.
 
 **Window shadows** (desktop-10, K231). Each window casts a soft shadow, right of and below its frame, over the windows and the desktop beneath it.
 - **The shape:** the frame's shape moved 3 pixels right and down, fading to nothing 8 pixels out (`SHADOW`).

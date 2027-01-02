@@ -179,10 +179,15 @@ include!("../../manifests/list.rs");
 /// registry's). None if it has none, or one the shell cannot read. With
 /// them "swap", for its heap (swap-default-1), unless the manifest says
 /// `swap no`.
-/// Whether program `name`'s built-in manifest lets its windows cover the
-/// screen when it asks (K125, k125-lock-1: `fullscreen`).
-fn manifest_fullscreen(name: &str) -> bool {
-    MANIFESTS.iter().find(|&&(program, _)| program == name).is_some_and(|&(_, text)| servicefile::fullscreen(text))
+/// The display's permissions program `name`'s built-in manifest gives its
+/// door (PROGRAM's): its windows may cover the screen when it asks (K125,
+/// k125-lock-1: `fullscreen`), and may ask the desk to open a file or
+/// folder (files-launch-1: `opens`).
+fn manifest_permits(name: &str) -> u8 {
+    let Some(&(_, text)) = MANIFESTS.iter().find(|&&(program, _)| program == name) else { return 0 };
+    let fullscreen = if servicefile::fullscreen(text) { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
+    let opens = if servicefile::opens(text) { gui::protocol::PERMIT_OPENS } else { 0 };
+    fullscreen | opens
 }
 
 fn manifest(name: &str) -> Vec<(&'static str, &'static str)> {
@@ -2008,6 +2013,14 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
+                // The frames watched (gui-fast-1): what each frame the
+                // display draws costs, until asked again.
+                _ if rest.trim() == "bench frames" => match self.screen {
+                    Some(screen) => {
+                        let _ = taaj::send(screen, &[abi::display::BENCH, gui::protocol::BENCH_FRAMES], &[]);
+                    }
+                    None => self.write(b"no display\n"),
+                },
                 // Windows' memory as the GPU's textures (k229-blend-2),
                 // off and on again: the CPU's picture against the GPU's.
                 _ if rest.trim() == "bench textures off" || rest.trim() == "bench textures on" => match self.screen {
@@ -2083,6 +2096,43 @@ impl Shell {
                     }
                     (_, None) => self.write(b"no display\n"),
                     _ => self.write(b"usage: display theme light|dark\n"),
+                },
+                // The accent colour (look-1): a palette name or #rrggbb -
+                // the display's frames and panel, and every window's
+                // program told (`Event::Accent`); kept by the display.
+                _ if rest == "accent" || rest.starts_with("accent ") => match (gui::accent::read(rest["accent".len()..].trim()), self.screen) {
+                    (Ok(rgb), Some(screen)) => {
+                        let [red, green, blue] = gui::accent::bytes(rgb);
+                        let _ = taaj::send(screen, &[abi::display::ACCENT, red, green, blue], &[]);
+                        let value = gui::accent::value(rgb);
+                        say!(self, "display: the accent {}\n", core::str::from_utf8(&value).unwrap_or("?"));
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display accent amber|blue|teal|green|purple|pink|red|graphite|#rrggbb\n"),
+                },
+                // The corners and the shadows (look-1's packs): the
+                // radius 0 to 8, the strength 0 to 3; kept by the display.
+                _ if rest == "shape" || rest.starts_with("shape ") => {
+                    let numbers: Vec<Option<u8>> = rest["shape".len()..].split_whitespace().map(|word| word.parse::<u8>().ok()).collect();
+                    match (numbers.as_slice(), self.screen) {
+                        (&[Some(corners), Some(shadow)], Some(screen)) if corners <= 8 && shadow <= 3 => {
+                            let _ = taaj::send(screen, &[abi::display::SHAPE, corners, shadow], &[]);
+                            say!(self, "display: corners {corners}, shadow {shadow}\n");
+                        }
+                        (_, None) => self.write(b"no display\n"),
+                        _ => self.write(b"usage: display shape CORNERS SHADOW (0 to 8, 0 to 3)\n"),
+                    }
+                }
+                // Transparency (look-1): the panel and the start menu
+                // frosted glass, windows' opacity shown - or all solid;
+                // kept by the display.
+                _ if rest == "transparency" || rest.starts_with("transparency ") => match (rest["transparency".len()..].trim(), self.screen) {
+                    (word @ ("on" | "off"), Some(screen)) => {
+                        let _ = taaj::send(screen, &[abi::display::TRANSPARENCY, u8::from(word == "on")], &[]);
+                        say!(self, "display: transparency {word}\n");
+                    }
+                    (_, None) => self.write(b"no display\n"),
+                    _ => self.write(b"usage: display transparency on|off\n"),
                 },
                 // Subpixel text (K231, m8-small-1): grey, or for an
                 // LCD's RGB or BGR stripes - every window's text, and
@@ -2248,7 +2298,7 @@ impl Shell {
                     }
                     None => self.write(b"no display\n"),
                 },
-                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
+                _ => self.write(b"usage: display stall SECONDS (1 to 30), display bench, display bench compose, display bench frames, display bench textures off|on, display keys COUNT, display layout NAME, display theme light|dark, display accent NAME|#rrggbb, display transparency on|off, display shape CORNERS SHADOW, display text grey|rgb|bgr, display crash, display crash terminal, display crash wm\n"),
             },
             "disk" => self.disk(rest),
             "poweroff" | "reboot" => self.power(command == "poweroff"),
@@ -3329,12 +3379,14 @@ impl Shell {
     /// was read, the size or the hash no longer matches the list, and the
     /// program is not signed - the check fails closed.
     ///
-    /// And whether its windows may cover the screen (k125-lock-1): only
-    /// as the system's own manifest, signed or with nothing checked,
-    /// says - never a developer's list (K106), which names names only.
-    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, bool) {
+    /// And its door's permissions (`manifest_permits`): whether its
+    /// windows may cover the screen (k125-lock-1) or ask the desk to open
+    /// files (files-launch-1) - only as the system's own manifest, signed
+    /// or with nothing checked, says - never a developer's list (K106),
+    /// which names names only.
+    fn signed_manifest(&self, name: &str, image: Handle) -> (Vec<(&'static str, &'static str)>, u8) {
         let path = self.program_path(name);
-        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), false) };
+        let Some(files) = self.look.as_ref().or(self.files.as_ref()) else { return (Vec::new(), 0) };
         // Loaded again whenever anything it reads changed - /bin/signed,
         // the policy, a trusted key added or removed - or when that
         // cannot be told (no fingerprint): never an old answer kept.
@@ -3343,7 +3395,7 @@ impl Shell {
         if print.is_none() || cached.as_ref().is_none_or(|(was, _)| Some(*was) != print) {
             *cached = Some((print.unwrap_or(0), taaj::signed::Trust::load(files, "")));
         }
-        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), false) };
+        let Some((_, trust)) = cached.as_ref() else { return (Vec::new(), 0) };
         let size = files.size(&path).unwrap_or(0);
         // A package's program (J99, j99-system-1): in /system, given
         // what its package's manifest grants if its bytes are the ones
@@ -3357,12 +3409,12 @@ impl Shell {
                 // j99-system-1 in stack-night-1): a package is not the
                 // system, as a developer's list is not - the user's
                 // Super+F still makes its window cover the screen.
-                return (uses, false);
+                return (uses, 0);
             }
             taaj::signed::Packaged::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                return (Vec::new(), false);
+                return (Vec::new(), 0);
             }
         }
         // A program a user built (K106's rest, k106-dev-1): in a home's
@@ -3380,12 +3432,12 @@ impl Shell {
                 taaj::signed::Developer::Signed(uses) => {
                     let mut uses = servicefile::code_checked(uses, true, image_dynamic(image));
                     with_swap(&mut uses);
-                    return (uses, false);
+                    return (uses, 0);
                 }
                 taaj::signed::Developer::Unsigned(why) => {
                     println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                     tell!(self, "{name}: not signed ({why}): started with no names\n");
-                    return (Vec::new(), false);
+                    return (Vec::new(), 0);
                 }
             }
         }
@@ -3394,12 +3446,12 @@ impl Shell {
             // a trusted key signed - never on a disk with no key - and,
             // to use, only to a dynamic one (servicefile::code_checked).
             // Full screen (k125-lock-1) as its manifest says, either way.
-            taaj::signed::Answer::Signed => (servicefile::code_checked(manifest(name), true, image_dynamic(image)), manifest_fullscreen(name)),
-            taaj::signed::Answer::NotChecked => (servicefile::code_checked(manifest(name), false, false), manifest_fullscreen(name)),
+            taaj::signed::Answer::Signed => (servicefile::code_checked(manifest(name), true, image_dynamic(image)), manifest_permits(name)),
+            taaj::signed::Answer::NotChecked => (servicefile::code_checked(manifest(name), false, false), manifest_permits(name)),
             taaj::signed::Answer::Unsigned(why) => {
                 println!("[shell] {name} is not signed ({why}): started with no names from its manifest");
                 tell!(self, "{name}: not signed ({why}): started with no names\n");
-                (Vec::new(), false)
+                (Vec::new(), 0)
             }
         }
     }
@@ -3415,16 +3467,16 @@ impl Shell {
 
     /// A program's own door to the display (k125-lock-1): a channel whose
     /// receiving end goes to the display with PROGRAM (its permission to
-    /// cover the screen, `fullscreen`), on the session door only init's
+    /// cover the screen, `fullscreen`; to ask the desk to open files,
+    /// `opens` - `manifest_permits`), on the session door only init's
     /// shell holds; the sending end, send-only, is the program's
     /// `windows`. None if the display could not be told.
-    fn program_door(&self, fullscreen: bool) -> Option<Handle> {
+    fn program_door(&self, permits: u8) -> Option<Handle> {
         let sessions = self.services.lookup("windows.sessions").ok()?;
         let Ok((theirs, ours)) = taaj::channel_create() else {
             let _ = taaj::close(sessions);
             return None;
         };
-        let permits = if fullscreen { gui::protocol::PERMIT_FULLSCREEN } else { 0 };
         let told = taaj::send(sessions, &[gui::protocol::PROGRAM, permits], &[theirs]);
         let _ = taaj::close(sessions);
         if told.is_err() {
@@ -3939,9 +3991,9 @@ impl Shell {
         // nothing - 89 MB for clang in /bin at every `with files clang`
         // (clang-manifest-1) - and said "started with no names" of a
         // program started with names.
-        let (from_manifest, may_cover) = match image {
+        let (from_manifest, permits) = match image {
             Some(image) if matches!(grant, Grant::Usual | Grant::UsualLooking | Grant::Checking) => self.signed_manifest(name, image),
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), 0),
         };
         let looking: Vec<(&str, &str)> = match grant {
             Grant::UsualLooking => servicefile::looking_only(&from_manifest),
@@ -4037,7 +4089,7 @@ impl Shell {
             // display's table full): the shared `windows`, as before.
             names if names.contains(&("windows", "windows")) && matches!(grant, Grant::Usual | Grant::UsualLooking) && self.program_door_maker() => {
                 let others: Vec<(&str, &str)> = names.iter().copied().filter(|&given| given != ("windows", "windows")).collect();
-                let given = |names: &[(&str, &str)]| match self.program_door(may_cover) {
+                let given = |names: &[(&str, &str)]| match self.program_door(permits) {
                     Some(door) => self.services.give(&label(name), &[("windows", door)], names),
                     None => self.services.narrow(&label(name), &[names, &[("windows", "windows")]].concat()),
                 };
@@ -4484,9 +4536,16 @@ impl Shell {
                     Some(_) => {}
                 }
             }
-            // The list is borrowed for one turn of the loop. Nothing
-            // called below looks at it: they are given the job.
+            // The list is borrowed for the turn of the loop, up to the
+            // end of the match on what woke the wait. Nothing called
+            // while it is held may look at it: they are given the job.
+            // What does look at it - a marked piece of keys, whose
+            // `marked_line` starts a program and lists it as a job
+            // (`open_clicked`) - is only noted in the match and done
+            // after it, the borrow dropped (shell-borrow-1: every desk
+            // open panicked "RefCell already borrowed").
             let mut jobs = self.jobs.borrow_mut();
+            let mut marked: Option<usize> = None;
             for job in jobs.iter_mut() {
                 self.settle(job);
             }
@@ -4750,24 +4809,8 @@ impl Shell {
                     // A path Ctrl+clicked in the terminal (K274): its
                     // program started at once (no line: edit-3).
                     // And a new tab's or pane's shell (K271), started at once.
-                    Ok((n, _)) if is_marked(&input[..n]) => {
-                        let Some(line) = self.marked_line(&input[..n]) else {
-                            // Moved at the prompt (term-20): no key, but
-                            // the prompt is to be drawn again.
-                            if until == Until::Key && self.moved_at_start.get() {
-                                return Ok(Attended::Key(0));
-                            }
-                            continue;
-                        };
-                        if until == Until::Key && line.len() <= input.len() {
-                            input[..line.len()].copy_from_slice(line.as_bytes());
-                            return Ok(Attended::Key(line.len()));
-                        }
-                        let mut typed = self.typed_ahead.borrow_mut();
-                        if typed.len() < TYPED_AHEAD_MAX {
-                            typed.push_back(line.into_bytes());
-                        }
-                    }
+                    // Done below, after the match: `jobs` must not be held.
+                    Ok((n, _)) if is_marked(&input[..n]) => marked = Some(n),
                     Ok((n, _)) if until == Until::Key => return Ok(Attended::Key(n)),
                     // The terminal has shown "^C" (and dropped the line
                     // being typed): nothing to show here.
@@ -4842,6 +4885,29 @@ impl Shell {
                         }
                     }
                 },
+            }
+            // The marked piece, with the list let go of first: its
+            // program, started at once (the panel's or the desk's open,
+            // a Ctrl+clicked path), is pushed onto `jobs` by
+            // `open_clicked`, and the next turn's borrow watches it.
+            drop(jobs);
+            if let Some(n) = marked {
+                let Some(line) = self.marked_line(&input[..n]) else {
+                    // Moved at the prompt (term-20): no key, but
+                    // the prompt is to be drawn again.
+                    if until == Until::Key && self.moved_at_start.get() {
+                        return Ok(Attended::Key(0));
+                    }
+                    continue;
+                };
+                if until == Until::Key && line.len() <= input.len() {
+                    input[..line.len()].copy_from_slice(line.as_bytes());
+                    return Ok(Attended::Key(line.len()));
+                }
+                let mut typed = self.typed_ahead.borrow_mut();
+                if typed.len() < TYPED_AHEAD_MAX {
+                    typed.push_back(line.into_bytes());
+                }
             }
         }
     }

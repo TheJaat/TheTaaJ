@@ -119,8 +119,19 @@ pub struct Door<H> {
     pub channel: H,
     /// Its windows may go full screen when it asks.
     pub fullscreen: bool,
+    /// Its windows may ask the desk to open a file or folder
+    /// (files-launch-1, `Request::OpenPath`).
+    pub opens: bool,
     /// Its windows open now.
     windows: Vec<Id>,
+}
+
+impl<H> Door<H> {
+    fn new(id: u32, channel: H, permits: u8) -> Door<H> {
+        let fullscreen = permits & crate::protocol::PERMIT_FULLSCREEN != 0;
+        let opens = permits & crate::protocol::PERMIT_OPENS != 0;
+        Door { id, channel, fullscreen, opens, windows: Vec::new() }
+    }
 }
 
 /// The program doors (k125-lock-1): each one's windows, so that its
@@ -146,20 +157,21 @@ impl<H: Copy + Eq> Default for Programs<H> {
 }
 
 impl<H: Copy + Eq> Programs<H> {
-    /// A new door, with its number - or why not.
-    pub fn add(&mut self, channel: H, fullscreen: bool) -> Result<u32, Full> {
+    /// A new door, with its number - or why not. `permits`: PROGRAM's
+    /// (`protocol::PERMIT_FULLSCREEN`, `PERMIT_OPENS`).
+    pub fn add(&mut self, channel: H, permits: u8) -> Result<u32, Full> {
         if self.doors.len() >= PROGRAMS_MAX {
             return Err(Full::Doors);
         }
         let id = self.next;
         self.next = self.next.wrapping_add(1).max(1);
-        self.doors.push(Door { id, channel, fullscreen, windows: Vec::new() });
+        self.doors.push(Door::new(id, channel, permits));
         Ok(id)
     }
 
     /// A door a display before this one held, under its number; the
     /// numbering goes on above it.
-    pub fn restore(&mut self, id: u32, channel: H, fullscreen: bool) -> Result<(), Full> {
+    pub fn restore(&mut self, id: u32, channel: H, permits: u8) -> Result<(), Full> {
         if self.doors.len() >= PROGRAMS_MAX {
             return Err(Full::Doors);
         }
@@ -167,7 +179,7 @@ impl<H: Copy + Eq> Programs<H> {
             return Err(Full::Taken);
         }
         self.next = self.next.max(id.wrapping_add(1)).max(1);
-        self.doors.push(Door { id, channel, fullscreen, windows: Vec::new() });
+        self.doors.push(Door::new(id, channel, permits));
         Ok(())
     }
 
@@ -229,6 +241,12 @@ impl<H: Copy + Eq> Programs<H> {
         self.doors.iter().any(|door| door.fullscreen && door.windows.contains(&window))
     }
 
+    /// Whether window `window`'s program may ask the desk to open a file
+    /// or folder (files-launch-1): its manifest says `opens`.
+    pub fn may_ask_open(&self, window: Id) -> bool {
+        self.doors.iter().any(|door| door.opens && door.windows.contains(&window))
+    }
+
     /// The next number (kept, so a display started again never gives one
     /// twice).
     pub fn next_number(&self) -> u32 {
@@ -283,8 +301,8 @@ mod tests {
     #[test]
     fn a_doors_windows_are_counted_up_to_its_limit_and_go_when_closed() {
         let mut programs: Programs<u64> = Programs::default();
-        let a = programs.add(100, false).unwrap();
-        let b = programs.add(101, true).unwrap();
+        let a = programs.add(100, 0).unwrap();
+        let b = programs.add(101, crate::protocol::PERMIT_FULLSCREEN).unwrap();
         assert_ne!(a, b);
         for window in 1..=3 {
             assert_eq!(programs.may_open(a, 3), Ok(()));
@@ -303,6 +321,12 @@ mod tests {
         assert!(programs.may_fullscreen(9));
         assert!(!programs.may_fullscreen(1));
         assert!(!programs.may_fullscreen(77), "nobody's window");
+        // Opening paths (files-launch-1) by its own permission.
+        assert!(!programs.may_ask_open(9), "full screen is not opens");
+        let c = programs.add(102, crate::protocol::PERMIT_OPENS).unwrap();
+        programs.opened(c, 10);
+        assert!(programs.may_ask_open(10) && !programs.may_fullscreen(10));
+        assert!(!programs.may_ask_open(1) && !programs.may_ask_open(77));
         // A door gone: forgotten, its windows nobody's.
         assert_eq!(programs.remove(a).map(|door| door.channel), Some(100));
         assert_eq!(programs.of(1), None);
@@ -318,24 +342,24 @@ mod tests {
         let mut programs: Programs<u64> = Programs::default();
         let mut ids = Vec::new();
         for n in 0..PROGRAMS_MAX {
-            ids.push(programs.add(n as u64, false).unwrap());
+            ids.push(programs.add(n as u64, 0).unwrap());
         }
-        assert_eq!(programs.add(999, false), Err(Full::Doors));
+        assert_eq!(programs.add(999, 0), Err(Full::Doors));
         programs.remove(ids[0]);
-        let again = programs.add(999, false).unwrap();
+        let again = programs.add(999, 0).unwrap();
         assert!(!ids.contains(&again), "a number is not given twice");
         // A display started again: the doors back under their numbers,
         // the numbering above them and above what was kept.
         let mut after: Programs<u64> = Programs::default();
         after.resume(programs.next_number());
-        assert_eq!(after.restore(again, 5, true), Ok(()));
-        assert_eq!(after.restore(again, 6, true), Err(Full::Taken));
-        assert_eq!(after.restore(0, 6, true), Err(Full::Taken));
+        assert_eq!(after.restore(again, 5, crate::protocol::PERMIT_FULLSCREEN), Ok(()));
+        assert_eq!(after.restore(again, 6, crate::protocol::PERMIT_FULLSCREEN), Err(Full::Taken));
+        assert_eq!(after.restore(0, 6, crate::protocol::PERMIT_FULLSCREEN), Err(Full::Taken));
         assert!(after.get(again).is_some_and(|door| door.fullscreen && door.channel == 5));
-        let new = after.add(7, false).unwrap();
+        let new = after.add(7, 0).unwrap();
         assert!(new > again && new >= programs.next_number());
         let mut late: Programs<u64> = Programs::default();
-        late.restore(40, 1, false).unwrap();
-        assert_eq!(late.add(2, false), Ok(41), "numbered above a door brought back");
+        late.restore(40, 1, 0).unwrap();
+        assert_eq!(late.add(2, 0), Ok(41), "numbered above a door brought back");
     }
 }

@@ -2868,6 +2868,37 @@ pub fn memory_give_back(memory: Handle, offset: u64, page: &[u8], stores: u16) -
     abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64, abi::pager::give_back_word(stores), 0)).map(|taken| taken == 0)
 }
 
+/// What the kernel did with a page read ahead (`memory_give_back_ahead`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ahead {
+    /// Taken: the page is its object's again.
+    Taken,
+    /// A later STORE of it is on its way, or the page is there: nothing
+    /// changed.
+    Stale,
+    /// Memory short: not taken, nothing changed - a guess is never given
+    /// room.
+    NotNow,
+}
+
+/// `memory_give_back` for a page read ahead (swap-readahead-1,
+/// abi::pager::GIVE_BACK_AHEAD): a neighbour of a page asked for, read
+/// with it. Taken only if `stores` is the kernel's count and the page is
+/// not there, as a give-back - and only into a spare frame: NotNow while
+/// memory is short. OutOfMemory: the program at its limit, or no frame.
+/// InvalidArgument from a kernel before it.
+pub fn memory_give_back_ahead(memory: Handle, offset: u64, page: &[u8], stores: u16) -> Result<Ahead, Error> {
+    if page.len() as u64 != page_size() {
+        return Err(Error::InvalidArgument);
+    }
+    let word = abi::pager::give_back_word(stores) | abi::pager::GIVE_BACK_AHEAD;
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64, word, 0)).map(|answer| match answer {
+        0 => Ahead::Taken,
+        abi::pager::NOT_NOW => Ahead::NotNow,
+        _ => Ahead::Stale,
+    })
+}
+
 /// The pager's answer that page `offset` of a paged object cannot be had
 /// (K294: MEMORY_SUPPLY of no page): whoever waits for it is ended and
 /// told so, rather than left waiting. InvalidArgument from a kernel older
@@ -2897,6 +2928,27 @@ pub fn memory_supply_placed(memory: Handle, offset: u64, page: &[u8]) -> Result<
         return Err(Error::InvalidArgument);
     }
     abi::decode(syscall(call::MEMORY_SUPPLY, memory, offset, page.as_ptr() as u64)).map(|answer| answer != abi::pager::NOT_PLACED)
+}
+
+/// The pager's answer for a run of pages (MEMORY_SUPPLY's SUPPLY_RUN,
+/// mem-fast-3): the pages from `offset` on become copies of `pages`,
+/// whole pages, at most `abi::pager::RUN_PAGES_MAX` of them, in one call.
+/// (handled, placed): the pages handled from the first, placed or there
+/// already, before one was refused for want of memory - the rest when
+/// asked - and how many were placed. Err if the first was refused;
+/// InvalidArgument from a kernel before mem-fast-3 (give them one at a
+/// time then).
+pub fn memory_supply_run(memory: Handle, offset: u64, pages: &[u8]) -> Result<(u64, u64), Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_RUN);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, pages.as_ptr() as u64, word, pages.len() as u64)).map(abi::pager::run_decode)
+}
+
+/// Whether the page at `offset` of a paged object has a frame - there,
+/// or on its way in or out (MEMORY_SUPPLY's SUPPLY_THERE, mem-fast-3).
+/// The pager's handle. InvalidArgument from a kernel before mem-fast-3.
+pub fn memory_there(memory: Handle, offset: u64) -> Result<bool, Error> {
+    let word = abi::pager::supply_word(abi::pager::SUPPLY_THERE);
+    abi::decode(syscall5(call::MEMORY_SUPPLY, memory, offset, 0, word, 0)).map(|answer| answer != 0)
 }
 
 /// The pager of a file's shared object drops its clean page at `offset`

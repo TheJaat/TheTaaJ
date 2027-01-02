@@ -81,6 +81,23 @@ pub fn in_system(path: &str) -> bool {
     path.trim_start_matches('/').strip_prefix("system/").is_some_and(|rest| !rest.is_empty())
 }
 
+/// The names a package's program is given when a program starts it: each
+/// of `uses` - (the name it asks for, the starter's name it is to mean),
+/// as `taaj::signed::package` checked them - whose second half is among
+/// `has`, the starter's own names. With "imaged" beside "init", if the
+/// starter has it, as the shell gives it (K216: who may start programs
+/// may ask for their images). Empty: no names, no registry at all. The
+/// runtime's `taaj::start` (gaps-1: Files starting a program from
+/// /system/bin); libc's `command::granted` is the same rule for
+/// posix_spawn.
+pub fn granted<'a>(uses: &[(&'a str, &'a str)], has: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let mut given: Vec<(&'a str, &'a str)> = uses.iter().copied().filter(|&(_, from)| has.contains(&from)).collect();
+    if given.iter().any(|&(name, _)| name == "init") && !given.iter().any(|&(name, _)| name == "imaged") && has.contains(&"imaged") {
+        given.push(("imaged", "imaged"));
+    }
+    given
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +160,21 @@ mod tests {
         assert!(!in_system("systems/bin/greet"));
         assert!(!in_system("home/bob/bin/greet"));
         assert!(!in_system("greet"));
+    }
+
+    #[test]
+    fn granted_is_the_package_s_names_the_starter_has() {
+        let uses = [("windows", "windows"), ("files", "files.look"), ("net", "net")];
+        // Files' names (fileman.manifest): no net, no files.look - so
+        // `files from files.look` is not given either.
+        let files = ["windows", "init", "files", "tmp", "mnt", "dev", "proc", "packages", "imaged"];
+        assert_eq!(granted(&uses, &files), alloc::vec![("windows", "windows")]);
+        assert_eq!(granted(&uses, &["windows", "files.look", "net"]), uses.to_vec());
+        assert_eq!(granted(&uses, &[]), Vec::new());
+        assert_eq!(granted(&[], &files), Vec::new());
+        // init brings imaged, only if the starter has it, never twice.
+        assert_eq!(granted(&[("init", "init")], &["init", "imaged"]), alloc::vec![("init", "init"), ("imaged", "imaged")]);
+        assert_eq!(granted(&[("init", "init")], &["init"]), alloc::vec![("init", "init")]);
+        assert_eq!(granted(&[("windows", "windows")], &["windows", "imaged"]), alloc::vec![("windows", "windows")]);
     }
 }

@@ -34,6 +34,17 @@ The margin was not the cause. swapd was taking it.
    - Fix: 24 waits (2160 s); the kill waits for init's `started swapcheck` line and for the kernel's `sent to their pagers` line, both after the second's Enter; the end still waits with `next~~` after the kill. MaK's version counts with `see~~`, which on AArch64's typist counts past the last Enter, but qemu-boot.sh's `see~~` takes the text anywhere in the log, so on x86 it would take the first swapcheck's line at once.
    - The pagers line is said at the first page sent and then each 4096: on 64 KiB pages that wait may run out, and the kill still lands while the second swapcheck runs (the comment says so; the independent review's remark).
 
+4. **A file service slow to write after its restart: swapd wrote every page it kept before it read its channels again, and the kernel called reclaim stalled (round 2, MaK's mail 640: L2).**
+   - MaK's L2 (8 busy loops): fs restarted and was ready at once, but swapd's pages were not taken; swapd held its cap and read no channel; 800 s later memd ended swapcheck "for fs waiting". The rest of that stall was Bug 1 (swapd's own growth; its pages were written 40 s after swapcheck went, when memory came back). What remains with Bug 1 fixed was shown by a test build: from swapd's 100th write the file service refuses for 10 s (`Busy`), then each of the next 20 writes takes 4 s more.
+     - stack-night-5's swapd: `[memd] no memory left: 86 "swapcheck" ended, which had 64 MiB, for 64 "logd" waiting`.
+     - Cause: at the cap swapd sets its pager channels aside and reads them again only at half. Its write wrote all it kept, a run at a time, before it came back to its loop: at 4 s a run, the kernel saw no page taken for longer than HELD_UP_TICKS (60 s), called reclaim stalled, and the program swapping took every frame down to the reserve.
+   - Fix:
+     - `Waiting::write` asks `go_on()` before each write. swapd's turn of its loop writes for half a second at most (TURN_TICKS), one write at least: a working disk writes everything waiting well within it; a slow one writes once a turn, and the channels are read in between. A count of writes or pages would not do: an independent review found that a count holds back a working disk with scattered pages (it reached the cap every turn), and a bound on pages lets scattered pages take a write each.
+     - After a write took pages, reading starts again under the cap (`Kept::room`), quietly; half still ends the episode, said. A give-back or a drop still waits for half (mail 492's reason: no stop and start with every page).
+     - swapd's timer runs while any page waits, so what a turn left is written without a channel coming ready; a turn whose writing time ran out with pages waiting on a working disk starts the next turn at once.
+   - Proof: host tests (`a_write_asks_before_each_and_keeps_the_rest`; the model with a random number of writes allowed; `reading_starts_again_under_the_cap_after_a_write_said_only_at_half`); 7 new hand mutants (3 of `go_on`, 4 of `Kept`) each fail them. On the machine, the same test build with this swapd: three "set aside, read again" episodes while the writes were slow, and every page read back (Testing note).
+5. **MaK's exp2 (fs killed before the second swapcheck swapped, quiet host, "for fs waiting")** did not happen here on either swapd: killed at once after init's `started swapcheck`, both passed (stack-night-5's: 1395 s; this branch's: 1342 s), fs mounted in 150-185 ms. On stack-night-5 a restarted fs could wait on what swapd's growth (Bug 1) took; that is gone. The margin (3 x reserve + 256, the user's choice) is not changed.
+
 ## What was not done, and why
 
 The proposal was also that memd should spare a program whose pages are being sent to swap while swapd or fs waits. It is not in this branch:
@@ -65,7 +76,14 @@ Every cargo test capped (`systemd-run --user --scope -q -p MemoryMax=3G -p Memor
 
 ## Testing note
 
-This branch's final build, on TheJat-WSL, 2026-12-29, all passed:
+Round 2 (66399cdde, merged with stack-night-5 f05d8fab8 / 96ce7222), on TheJat-WSL, 2026-12-29, all passed:
+- swap64-test, swaplimit64-test, heapswap64-test, pagerrestart64-test (x86-64, KVM); swap64's swapchecks 12777 and 9531 ticks;
+- aarch64-heapswap-test;
+- aarch64-swap-test from copies of the final image and MaK's test, 8 nice busy loops: passed, 3271 s (40614 and 30650 ticks), fs restarted during the second; 20 loops: passed, 1520 s (41070 and 35401 ticks);
+- the slow-restart test build (Bug 4) on this swapd, x86-64 under TCG, 8 loops: passed, 3661 s (54690 and 60378 ticks); on stack-night-5's swapd it ended swapcheck;
+- MaK's exp2 (fs killed at the second swapcheck's start), quiet: passed on both swapds (Bug 5).
+
+Round 1, this branch's first build, on TheJat-WSL, 2026-12-29, all passed:
 - swap64-test, swaplimit64-test, heapswap64-test, pagerrestart64-test (x86-64, KVM), two at a time; swap64's swapchecks 5081 and 4030 ticks;
 - aarch64-heapswap-test;
 - aarch64-swap-test from a copy of the final image and test, with 20 nice busy loops on the host (load 20-25 with other lanes' work): passed, 1370 s (first swapcheck 38960 ticks, second 31155), fs restarted during the second.

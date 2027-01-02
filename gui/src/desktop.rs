@@ -380,8 +380,11 @@ impl Snap {
     }
 
     pub fn from_index(n: u8) -> Option<Snap> {
-        [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full].get(usize::from(n)).copied()
+        Snap::ALL.get(usize::from(n)).copied()
     }
+
+    /// Every place, in their numbers' order.
+    pub const ALL: [Snap; 7] = [Snap::Left, Snap::Right, Snap::TopLeft, Snap::TopRight, Snap::BottomLeft, Snap::BottomRight, Snap::Full];
 }
 
 /// The left button: the one that raises, drags and closes.
@@ -1814,6 +1817,20 @@ impl Desktop {
         (x, y, content_width, content_height)
     }
 
+    /// Whether a window with this frame fills a part of the screen
+    /// (look-1): its whole room below the panel, a half or a quarter, as
+    /// snapping or the maximise box puts it. The display's own copy of a
+    /// window is placed and sized by the window manager's decisions, not
+    /// told that it is maximised: this is how it knows - its corners
+    /// square (`look::frame_radius`), its going there or back animated.
+    pub fn fills(&self, frame: Rect) -> bool {
+        let frame_of = |(x, y, width, height): (i32, i32, u32, u32)| Rect::new(x, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER);
+        // The maximise box's place: the room from the screen's left edge
+        // (`toggle_maximise`), as Full's from the screen's own x.
+        let (_, top, width, height) = self.snap_place(Snap::Full);
+        frame_of((0, top, width, height)) == frame || Snap::ALL.iter().any(|&snap| frame_of(self.snap_place(snap)) == frame)
+    }
+
     /// Snaps a window (K233): moved to the half or quarter, its program
     /// asked for its size (`resize`, as the maximise box does). Its
     /// place and size before are kept, once: snapping a snapped window
@@ -2018,17 +2035,23 @@ impl Desktop {
         }
     }
 
-    /// Gives a window the focus: both title bars change colour.
+    /// Gives a window the focus: both frames change colour - the title
+    /// bar, and the edge round the content - and both shadows their
+    /// darkness (look-1: `compose::shadow_darkest`). Each window's frame
+    /// and shadow drawn again (`with_shadow`; its content is copied, not
+    /// asked of the program): `Damage` would join the edges' thin strips
+    /// into that anyway, and a focus change mostly comes with a raise,
+    /// which draws the window whole.
     fn give_focus(&mut self, id: Id, response: &mut Response) {
         if self.focus == Some(id) {
             return;
         }
         let from = self.focus;
-        if let Some(old) = from.and_then(|old| self.window(old)) {
-            response.damage.add(old.title_bar());
+        if let Some(old) = from.and_then(|old| self.window(old)).filter(|window| !window.hidden()) {
+            response.damage.add(with_shadow(old.frame()));
         }
-        if let Some(new) = self.window(id) {
-            response.damage.add(new.title_bar());
+        if let Some(new) = self.window(id).filter(|window| !window.hidden()) {
+            response.damage.add(with_shadow(new.frame()));
         }
         // The task bar shows which window has the focus (K40).
         response.damage.add(self.task_bar());
@@ -3049,9 +3072,11 @@ mod tests {
         assert_eq!(down.deliver, Some((back, 120 - content.x, 200 - content.y, LEFT)));
         assert_eq!(down.focus, Some((Some(front), back)));
         assert_eq!(d.stack().last().unwrap().id, back);
-        // All of it drawn again (it is on top now), and both title bars.
-        assert!(down.damage.rects().contains(&d.window(back).unwrap().outer()));
-        assert!(down.damage.rects().contains(&d.window(front).unwrap().title_bar()));
+        // All of it drawn again (it is on top now), and the other's
+        // frame and shadow (look-1: its edge and shadow are lighter now).
+        let covered = |rect: Rect| down.damage.rects().iter().any(|had| had.clip(&rect) == rect);
+        assert!(covered(d.window(back).unwrap().outer()));
+        assert!(covered(with_shadow(d.window(front).unwrap().frame())));
         // The release goes to it too.
         assert_eq!(up.deliver, Some((back, 120 - content.x, 200 - content.y, 0)));
         assert_eq!(up.focus, None);
@@ -3248,8 +3273,17 @@ mod tests {
         let r = d.pointer(0, 400, 0);
         assert_eq!(r.moved, Some((counter, 0, top)));
         assert_eq!(r.resize, Some((counter, 510, room - TITLE_HEIGHT - 2)));
-        // Its program answers with that size.
+        // Its program answers with that size: it fills the left half
+        // (look-1), where before it did not.
+        assert!(!d.fills(d.window(counter).unwrap().frame()));
         d.set_size(counter, 510, room - TITLE_HEIGHT - 2);
+        assert!(d.fills(d.window(counter).unwrap().frame()));
+        for snap in Snap::ALL {
+            let (x, y, width, height) = d.snap_place(snap);
+            assert!(d.fills(Rect::new(x, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER)), "{snap:?}");
+            assert!(!d.fills(Rect::new(x + 1, y, width + 2 * BORDER, height + TITLE_HEIGHT + 2 * BORDER)), "{snap:?} moved");
+            assert_eq!(Snap::from_index(snap.index()), Some(snap));
+        }
         // Where it was when the drag began is not kept - where it was
         // dragged to, the moment before it snapped, is: its maximise
         // box puts it back there, at its old size.

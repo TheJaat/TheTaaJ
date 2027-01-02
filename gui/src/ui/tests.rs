@@ -1723,6 +1723,21 @@ fn the_theme_is_read_by_role_from_any_widget_in_the_window() {
     push(w, RawEvent::Contrast(false));
     settle(t.app);
     check(Theme::of(f, Looks { contrast: false, light: true }), 1);
+    // An accent (look-1): the accented roles answer it, the flags stay;
+    // high contrast still wins over it; the amber gives the theme back.
+    let blue = 0x2B6CB0;
+    push(w, RawEvent::Accent(blue));
+    settle(t.app);
+    check(Theme::chosen_accented(f, false, true, blue), 1);
+    assert_eq!(colour(w, 2), Ok(blue), "Accent");
+    assert_eq!(colour(w, 7), Ok(blue), "Focus");
+    push(w, RawEvent::Contrast(true));
+    settle(t.app);
+    check(Theme::high_contrast(f), 3);
+    push(w, RawEvent::Contrast(false));
+    push(w, RawEvent::Accent(crate::accent::DEFAULT));
+    settle(t.app);
+    check(Theme::light(f), 1);
 }
 
 /// What THEME handlers saw: the flags read from inside the handler.
@@ -1764,6 +1779,11 @@ fn the_theme_signal_comes_once_per_real_change() {
     push(w, RawEvent::Light(false));
     settle(t.app);
     assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1, 3, 2], "each change, in order");
+    // The accent (look-1): told once per change, not for a repeat.
+    push(w, RawEvent::Accent(0x2B6CB0));
+    push(w, RawEvent::Accent(0x2B6CB0));
+    settle(t.app);
+    assert_eq!(*THEME_SEEN.lock().unwrap(), vec![1, 3, 2, 2], "an accent's change");
     // Each window its own: the other was told nothing.
     assert!(seen.is_empty());
     push(other, RawEvent::Contrast(true));

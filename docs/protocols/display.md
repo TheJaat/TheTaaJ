@@ -68,7 +68,7 @@ From a pointing device's driver: absolute 0 (moved by x, y) or 1 (at x, y, each 
 
 ## Bench (request 5)
 
-The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`.
+The desktop benchmark: one composition and a drag, timed. Nothing follows - but `display bench compose` sends one byte more, 1 (BENCH_COMPOSE): the composition benchmark instead (k229-measure-1), each frame timed at this screen's size; the IDL has no optional field, so it is not listed. Or (k229-blend-2) 2 (BENCH_TEXTURES_OFF) or 3 (BENCH_TEXTURES_ON): windows' memory no longer kept as the GPU's textures, or every window's kept so (by default only translucent windows are) - `display bench textures off|on`. Or (gui-fast-1) 4 (gui::protocol::BENCH_FRAMES): the frames the display draws watched, each timed, and each new window to its first frame; sent again, what was seen said - `display bench frames`.
 
 | Byte | Field | Type |
 |---|---|---|
@@ -275,6 +275,36 @@ A monitor's scale (K232, desktop-k232-1): `output` 0 to 3 (the GPU's scanout ord
 | 0 | (what it is) | u8 = 32 |
 | 1 | output | u8 |
 | 2 | scale | u8 |
+
+## Accent (request 36)
+
+The accent colour (look-1): red, green and blue - the focused window's title bar and edge, the start button, every window's focus ring and selection (each program told, window event Accent). Any colour; high contrast, when on, wins. Kept by settingsd as desktop.accent. (35 is login-screen-1's Forget; provisional.)
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 36 |
+| 1 | red | u8 |
+| 2 | green | u8 |
+| 3 | blue | u8 |
+
+## Shape (request 37)
+
+The corners and the shadows (look-1's theme packs): the radius 0 to 8, the shadows' strength 0 to 3 (2 as before). Kept by settingsd as desktop.shape.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 37 |
+| 1 | corners | u8 |
+| 2 | shadow | u8 |
+
+## Transparency (request 38)
+
+Transparency (look-1): 1 on, 0 off - the panel and the start menu frosted glass, windows' own opacity shown; off, all solid. High contrast turns it off whatever it says. Kept by settingsd as desktop.transparency.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 38 |
+| 1 | on | u8 |
 
 ## SizeAnswer (a reply)
 

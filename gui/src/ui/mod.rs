@@ -391,6 +391,9 @@ pub struct WindowData {
     pub format: Format,
     pub theme: Theme,
     looks: Looks,
+    /// The accent colour as last told (look-1), 0xRRGGBB: `theme` is
+    /// made with it.
+    accent: u32,
     glyphs: Option<Glyphs>,
     /// The window has the keyboard (drawn as focused).
     active: bool,
@@ -636,12 +639,18 @@ impl State {
     /// A widget in no window yet is `Error::Invalid` (as grab_focus's), a
     /// canvas `Error::Kind` (it is no widget).
     pub fn looks_of(&self, handle: Handle) -> Result<Looks, Error> {
+        self.look_of(handle).map(|(looks, _)| looks)
+    }
+
+    /// `looks_of` and the window's accent colour (look-1): what the
+    /// theme's colours are answered from.
+    pub fn look_of(&self, handle: Handle) -> Result<(Looks, u32), Error> {
         if matches!(self.objects.get(handle)?.kind, Kind::Canvas(_)) {
             return Err(Error::Kind);
         }
         let window = self.window_of(handle).ok_or(Error::Invalid)?;
         match &self.objects.get(window)?.kind {
-            Kind::Window(data) => Ok(data.looks),
+            Kind::Window(data) => Ok((data.looks, data.accent)),
             _ => Err(Error::Kind),
         }
     }
@@ -687,6 +696,7 @@ impl State {
             format,
             theme: Theme::of(format, looks),
             looks,
+            accent: crate::accent::DEFAULT,
             glyphs: None,
             active: true,
             dirty: true,
@@ -1226,11 +1236,21 @@ impl State {
                 } else {
                     data.looks.light = on;
                 }
-                data.theme = Theme::of(data.format, data.looks);
+                data.theme = Theme::chosen_accented(data.format, data.looks.contrast, data.looks.light, data.accent);
                 let changed = data.looks != was;
                 self.redraw_all(window);
                 // The program told only of a real change (k275-theme-1):
                 // the display repeats its state (a restart, a new reader).
+                if changed {
+                    self.emit(window, CEvent::new(Signal::Theme));
+                }
+            }
+            RawEvent::Accent(rgb) => {
+                let Ok(data) = self.window_mut(window) else { return };
+                let changed = data.accent != rgb;
+                data.accent = rgb;
+                data.theme = Theme::chosen_accented(data.format, data.looks.contrast, data.looks.light, rgb);
+                self.redraw_all(window);
                 if changed {
                     self.emit(window, CEvent::new(Signal::Theme));
                 }
@@ -1896,7 +1916,7 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         }
         Kind::Button(data) => {
             // toolkit::Button::draw's look, with a label of any text.
-            surface.fill(r, if focused { theme.title_focused } else { theme.button_edge });
+            surface.fill(r, if focused { theme.focus } else { theme.button_edge });
             let face = inset_safe(r, if focused { 2 } else { 1 });
             let pressed = data.press.pressed();
             surface.fill(face, if pressed { theme.button_pressed } else { theme.button });
@@ -1911,10 +1931,10 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
         Kind::Check(data) => {
             let y = r.y + (r.height.saturating_sub(CHECK_BOX) / 2) as i32;
             let square = Rect::new(r.x + 2, y, CHECK_BOX, CHECK_BOX);
-            surface.fill(square, if focused { theme.title_focused } else { theme.button_edge });
+            surface.fill(square, if focused { theme.focus } else { theme.button_edge });
             surface.fill(inset(square, 2), theme.panel);
             if data.checked {
-                surface.fill(inset(square, 4), theme.title_focused);
+                surface.fill(inset(square, 4), theme.focus);
             }
             let ty = r.y + (r.height.saturating_sub(line) / 2) as i32;
             let x = square.x + CHECK_BOX as i32 + 8;
@@ -1928,7 +1948,7 @@ fn draw(objects: &Objects, handle: Handle, surface: &mut Surface, look: &Look, g
                 surface.copy(&image, image.bounds(), r.x, r.y);
             }
             if focused {
-                surface.fill(Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), theme.title_focused);
+                surface.fill(Rect::new(r.x, r.y + r.height as i32 - 2, r.width, 2), theme.focus);
             }
         }
         Kind::Box(data) => {
@@ -2107,8 +2127,14 @@ pub fn theme_colour(theme: &Theme, which: i32) -> Option<u32> {
 /// screen's format. `Error::Range` for a role this library does not
 /// know (a later header's).
 pub fn theme_rgb(looks: Looks, which: i32) -> Result<u32, Error> {
+    theme_rgb_accented(looks, crate::accent::DEFAULT, which)
+}
+
+/// `theme_rgb` with the window's accent colour (look-1): `Accent`,
+/// `Focus` and `Selection` are it, and the text on them readable.
+pub fn theme_rgb_accented(looks: Looks, accent: u32, which: i32) -> Result<u32, Error> {
     let role = u32::try_from(which).ok().and_then(Role::from_code).ok_or(Error::Range)?;
-    Ok(Theme::of(Format::XRGB8888, looks).role(role))
+    Ok(Theme::chosen_accented(Format::XRGB8888, looks.contrast, looks.light, accent).role(role))
 }
 
 /// A size in `looks`' theme (taaj_ui_theme_metric): positive, or

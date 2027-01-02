@@ -392,8 +392,70 @@ fn image(given: &Given, secret: &Secret) -> i64 {
             return 1;
         }
     }
-    // The file service's caches first (fs-cache-2): every page in use
-    // is in the image, and the resume needs it all in memory again.
+    // The image's keys first, then the snapshot (batch2-gui-fix-1).
+    // Argon2id's 8 MiB (MEMORY_KIB) were taken after it, when the
+    // snapshot holds as many pages as are in use and the machine has
+    // least: on hibernate64-uefi-test's 254 MiB machine a few MiB more
+    // in use left too little beside it, and this program - whose heap
+    // is never swapped - was killed for memory as it made the key
+    // (stack-batch-2). Made here, the 8 MiB are given back (a free of
+    // 64 KiB or more is, MEMORY_DISCARD) before the snapshot is taken,
+    // and after it this program needs only its buffers. Nothing the keys
+    // need comes from the snapshot: the salts, the cost, the source.
+    //
+    // The header's salt (K's, for keyd or Argon2id) and the image's own
+    // salt2 (keyd-lock-1, MaK's salt2): both fresh each image.
+    let mut salt = [0u8; 16];
+    let mut salt2 = [0u8; 16];
+    if taaj::random(&mut salt).is_err() || taaj::random(&mut salt2).is_err() {
+        eprintln!("hibernate: no random numbers for the salts");
+        return 1;
+    }
+    let (memory_kib, passes, source) = match secret {
+        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
+        Secret::Keyring(_) => match session_user(files) {
+            Ok(Some((name, number))) => {
+                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
+                (0, 0, hibernate::Source::User(number))
+            }
+            Ok(None) => (0, 0, hibernate::Source::Keyring),
+            Err(why) => {
+                eprintln!("hibernate: {why}: no image");
+                return 1;
+            }
+        },
+    };
+    // The copies and the machine's frames come from the snapshot, below.
+    let mut header = Header { salt, memory_kib, passes, count: 0, frames: 0, source, salt2, lock: None };
+    // K, then the image's own key from it and salt2: each wiped when
+    // dropped (Key's Drop: volatile writes), filled where they lie - not
+    // handed back by value, which would leave copies.
+    let mut k = Key([0; 32]);
+    match key_for(secret, &header, true, &mut k) {
+        // keyd's salt, for public keys it kept at a screen lock: K_lock's,
+        // in the header for the resume, with K sealed to them (version 8).
+        Ok(got) => {
+            header.salt = got.salt;
+            header.lock = got.lock;
+        }
+        Err(why) => {
+            eprintln!("hibernate: no key for the image: {why}");
+            return 1;
+        }
+    }
+    let mut key = Key([0; 32]);
+    if !image_key(&header, &k, &mut key) {
+        eprintln!("hibernate: the image's key could not be made: no image");
+        return 1;
+    }
+    // K wiped where it lies (fourth review): drop(k) would move it
+    // first, and could leave the moved-from copy. Wiped before the
+    // snapshot, so only the image's own key is in it - sealed under
+    // itself, beside the passphrase, which was in it before too - and
+    // wiped as this program returns after a resume (Key's Drop).
+    crypto::ct::wipe(&mut k.0);
+    // The file service's caches (fs-cache-2): every page in use is in
+    // the image, and the resume needs it all in memory again.
     give_back_cache(files, "before the snapshot");
     let started = taaj::monotonic_ns();
     let snapshot = match taaj::hibernate_snapshot(system) {
@@ -436,55 +498,10 @@ fn image(given: &Given, secret: &Secret) -> i64 {
         eprintln!("hibernate: the snapshot's header is not one");
         return 1;
     };
-    // The header's salt (K's, for keyd or Argon2id) and the image's own
-    // salt2 (keyd-lock-1, MaK's salt2): both fresh each image.
-    let mut salt = [0u8; 16];
-    let mut salt2 = [0u8; 16];
-    if taaj::random(&mut salt).is_err() || taaj::random(&mut salt2).is_err() {
-        eprintln!("hibernate: no random numbers for the salts");
-        return 1;
-    }
-    let (memory_kib, passes, source) = match secret {
-        Secret::Passphrase(_) => (MEMORY_KIB, PASSES, hibernate::Source::Passphrase),
-        Secret::Keyring(_) => match session_user(files) {
-            Ok(Some((name, number))) => {
-                println!("hibernate: {name} is logged in: the image is sealed with their own ring (user {number})");
-                (0, 0, hibernate::Source::User(number))
-            }
-            Ok(None) => (0, 0, hibernate::Source::Keyring),
-            Err(why) => {
-                eprintln!("hibernate: {why}: no image");
-                return 1;
-            }
-        },
-    };
-    let mut header = Header { salt, memory_kib, passes, count, frames, source, salt2, lock: None };
+    header.count = count;
+    header.frames = frames;
     let mut resume = [0u64; hibernate::RESUME_WORDS];
     resume.copy_from_slice(&words[6..6 + hibernate::RESUME_WORDS]);
-    // K, then the image's own key from it and salt2: each wiped when
-    // dropped (Key's Drop: volatile writes), filled where they lie - not
-    // handed back by value, which would leave copies.
-    let mut k = Key([0; 32]);
-    match key_for(secret, &header, true, &mut k) {
-        // keyd's salt, for public keys it kept at a screen lock: K_lock's,
-        // in the header for the resume, with K sealed to them (version 8).
-        Ok(got) => {
-            header.salt = got.salt;
-            header.lock = got.lock;
-        }
-        Err(why) => {
-            eprintln!("hibernate: no key for the image: {why}");
-            return 1;
-        }
-    }
-    let mut key = Key([0; 32]);
-    if !image_key(&header, &k, &mut key) {
-        eprintln!("hibernate: the image's key could not be made: no image");
-        return 1;
-    }
-    // K wiped where it lies (fourth review): drop(k) would move it
-    // first, and could leave the moved-from copy.
-    crypto::ct::wipe(&mut k.0);
     let _ = files.make_directory("var");
     // An image resumed before is never resumed again (`resume` put it
     // aside as USED just before the restore, and back only if the kernel

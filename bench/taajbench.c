@@ -20,6 +20,14 @@
  *   taajbench exit                returns at once: what spawn starts
  *   taajbench pong                echoes bytes stdin -> stdout: the
  *                                 other process of the ping-pong
+ *   taajbench mapspin SECONDS     mmap and munmap 1 MiB, untouched, for
+ *                                 SECONDS: for `profile` to watch
+ *                                 (mem-fast-2), no result
+ *   taajbench readspin SECONDS    mem_touch_read's loop for SECONDS
+ *   taajbench pingspin SECONDS    pipe_thread's ping-pong for SECONDS
+ *   taajbench latencyspin SECONDS pipe_latency's stream for SECONDS,
+ *                                 then its chunks' latencies: average,
+ *                                 median, 90/99/99.9% (ipc-fast-2)
  *
  * The measurements:
  *   small_create     COUNT files of 4 KiB: open(O_CREAT|O_TRUNC), write,
@@ -52,6 +60,33 @@
  *   mem_touch_big    one mapping of MEM MiB, touched the same way, big
  *                    pages allowed (TheTaaJ's 2 MiB windows, K91; Linux:
  *                    MADV_HUGEPAGE) - ns a 4 KiB page
+ *   mem_touch_read   mem_touch read instead of written (the zero page
+ *                    where the system has one) - ns a page
+ *   mem_file_touch   a 16 MiB file (written first, then read whole once,
+ *                    so the system holds it) mapped private read-only,
+ *                    one byte read in each 4 KiB page - ns a page
+ *                    (mem-fast-1: fault-around maps a fault's neighbours)
+ *   mem_file_first_touch  the same, the first of the two mappings: on
+ *                    TheTaaJ each page asked of the file service
+ *   mmap_munmap      mmap and munmap of 1 MiB anonymous, untouched - us
+ *   mmap_munmap_many the same with MANY_MAPS other mappings there, one
+ *                    page each, read-only and writable in turn (so that
+ *                    Linux keeps them apart, as it does not neighbours
+ *                    alike): what finding room and the record cost
+ *                    with many - us
+ *   munmap_touched   munmap of 1 MiB anonymous, all of it touched, while
+ *                    a second thread runs on the other CPU (its TLB to
+ *                    be told) - us
+ *   mprotect_touched mprotect of the same to read-only and back, the
+ *                    second thread running - us for each of the two
+ *   malloc_small     malloc(64) and free, one thread - ns a pair
+ *   malloc_small_2t  the same in two threads at once - ns a pair, each
+ *   malloc_mixed     2000 blocks of 16 to 1024 bytes, then all freed,
+ *                    over and over - ns an allocation and its free
+ *   memcpy_4k        memcpy of 4 KiB, in the cache - GB/s
+ *   memcpy_big       memcpy of 16 MiB - GB/s
+ *   memset_big       memset of 16 MiB - GB/s
+ *   strlen_4k        strlen of a 4095-byte string - ns
  *   pipe_proc        a byte back and forth through two pipes between two
  *                    processes - us a round trip (two switches)
  *   pipe_thread      the same between two threads of one process
@@ -122,6 +157,14 @@ extern char **environ;
 #define BIG_CHUNK (1 << 20)
 #define SPAWNS 200
 #define MEM_MIB 256
+#define FILE_MAP_MIB 16
+#define MAP_ROUNDS 2000
+#define SHOOT_ROUNDS 500
+#define MANY_MAPS 2000
+#define MALLOCS 1000000
+#define MIXED_BLOCKS 2000
+#define MIXED_ROUNDS 200
+#define COPY_BIG (16 << 20)
 #define PAGE 4096
 #define PIPE_ROUNDS 20000
 #define YIELDS 200000
@@ -682,22 +725,333 @@ static double touch(size_t size, int pieces, int huge)
     return took * 1e3 / (double)(pages * (size_t)pieces);
 }
 
-static int mem(void)
+/* mem_touch_read: as touch, read not written. */
+static double touch_read(size_t size, int pieces)
+{
+    static char *maps[MEM_MIB];
+    for (int n = 0; n < pieces; n++) {
+        maps[n] = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (maps[n] == MAP_FAILED) {
+            failed("mmap");
+            return -1;
+        }
+#if defined(MADV_NOHUGEPAGE)
+        madvise(maps[n], size, MADV_NOHUGEPAGE);
+#endif
+    }
+    size_t pages = size / PAGE;
+    volatile char sink = 0;
+    double start = now_us();
+    for (int n = 0; n < pieces; n++)
+        for (size_t i = 0; i < pages; i++)
+            sink += maps[n][i * PAGE];
+    double took = now_us() - start;
+    (void)sink;
+    for (int n = 0; n < pieces; n++)
+        munmap(maps[n], size);
+    return took * 1e3 / (double)(pages * (size_t)pieces);
+}
+
+/* mem_file_touch: ns a page of a cached file mapped private read-only;
+ * the first mapping's into *first (mem_file_first_touch). */
+static double file_touch(const char *dir, double *first)
+{
+    char name[256];
+    snprintf(name, sizeof name, "%s/tb-map", dir);
+    int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        failed("open the mapped file");
+        return -1;
+    }
+    memset(big, 0x5a, sizeof big);
+    for (int n = 0; n < FILE_MAP_MIB; n++)
+        if (write(fd, big, BIG_CHUNK) != BIG_CHUNK) {
+            failed("write the mapped file");
+            close(fd);
+            unlink(name);
+            return -1;
+        }
+    fsync(fd);
+    size_t size = (size_t)FILE_MAP_MIB << 20;
+    /* Read whole once: what the system caches of a file it holds. */
+    lseek(fd, 0, SEEK_SET);
+    while (read(fd, big, BIG_CHUNK) > 0)
+        ;
+    double best = -1;
+    /* Twice: the first mapping may still bring the file in. */
+    for (int round = 0; round < 2; round++) {
+        char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map == MAP_FAILED) {
+            failed("mmap the file");
+            best = -1;
+            break;
+        }
+        volatile char sink = 0;
+        double start = now_us();
+        for (size_t i = 0; i < size / PAGE; i++)
+            sink += map[i * PAGE];
+        double took = (now_us() - start) * 1e3 / (double)(size / PAGE);
+        (void)sink;
+        munmap(map, size);
+        if (round == 0)
+            *first = took;
+        best = round ? took : best;
+    }
+    close(fd);
+    unlink(name);
+    return best;
+}
+
+/* A second thread busy on the other CPU while munmap and mprotect run,
+ * in the same address space: its TLB has to be told of each change. */
+static atomic_int spinning;
+static void *spinner(void *arg)
+{
+    (void)arg;
+    while (atomic_load(&spinning))
+        ;
+    return NULL;
+}
+
+static int map_costs(void)
+{
+    size_t size = (size_t)1 << 20;
+    double start = now_us();
+    for (int n = 0; n < MAP_ROUNDS; n++) {
+        char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED) {
+            failed("mmap");
+            return 1;
+        }
+        munmap(map, size);
+    }
+    result("mmap_munmap", (now_us() - start) / MAP_ROUNDS, "us");
+
+    static char *many[MANY_MAPS];
+    for (int n = 0; n < MANY_MAPS; n++) {
+        int protection = n % 2 ? PROT_READ : PROT_READ | PROT_WRITE;
+        many[n] = mmap(NULL, PAGE, protection, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (many[n] == MAP_FAILED) {
+            failed("mmap");
+            while (n--)
+                munmap(many[n], PAGE);
+            return 1;
+        }
+    }
+    start = now_us();
+    int cut = 0;
+    for (int n = 0; n < MAP_ROUNDS; n++) {
+        char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED) {
+            failed("mmap");
+            cut = 1;
+            break;
+        }
+        munmap(map, size);
+    }
+    /* No number from a loop cut short. */
+    if (!cut)
+        result("mmap_munmap_many", (now_us() - start) / MAP_ROUNDS, "us");
+    for (int n = 0; n < MANY_MAPS; n++)
+        munmap(many[n], PAGE);
+    if (cut)
+        return 1;
+
+    pthread_t other;
+    atomic_store(&spinning, 1);
+    if (pthread_create(&other, NULL, spinner, NULL)) {
+        failed("pthread_create");
+        return 1;
+    }
+    double unmapping = 0, protecting = 0;
+    int bad = 0;
+    for (int n = 0; n < SHOOT_ROUNDS && !bad; n++) {
+        char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED) {
+            failed("mmap");
+            bad = 1;
+            break;
+        }
+#if defined(MADV_NOHUGEPAGE)
+        madvise(map, size, MADV_NOHUGEPAGE);
+#endif
+        for (size_t i = 0; i < size; i += PAGE)
+            map[i] = 1;
+        double t = now_us();
+        if (mprotect(map, size, PROT_READ) || mprotect(map, size, PROT_READ | PROT_WRITE)) {
+            failed("mprotect");
+            bad = 1;
+        }
+        protecting += now_us() - t;
+        t = now_us();
+        munmap(map, size);
+        unmapping += now_us() - t;
+    }
+    atomic_store(&spinning, 0);
+    pthread_join(other, NULL);
+    if (bad)
+        return 1;
+    result("munmap_touched", unmapping / SHOOT_ROUNDS, "us");
+    result("mprotect_touched", protecting / (2.0 * SHOOT_ROUNDS), "us");
+    return 0;
+}
+
+/* mapspin: mmap_munmap's loop for `seconds`, to profile it. */
+static int map_spin(double seconds)
+{
+    size_t size = (size_t)1 << 20;
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end) {
+        for (int n = 0; n < MAP_ROUNDS; n++) {
+            char *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (map == MAP_FAILED) {
+                failed("mmap");
+                return 1;
+            }
+            munmap(map, size);
+        }
+    }
+    return 0;
+}
+
+/* readspin: mem_touch_read's loop for `seconds`, to trace or profile
+ * it. */
+static int read_spin(double seconds)
+{
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end)
+        if (touch_read((size_t)1 << 20, 1) < 0)
+            return 1;
+    return 0;
+}
+
+/* malloc_small: ns a malloc(64) and its free. */
+static void *small_mallocs(void *arg)
+{
+    double *ns = arg;
+    void *volatile keep;
+    double start = now_us();
+    for (int n = 0; n < MALLOCS; n++) {
+        void *p = malloc(64);
+        keep = p;
+        free(p);
+    }
+    (void)keep;
+    *ns = (now_us() - start) * 1e3 / MALLOCS;
+    return NULL;
+}
+
+static int malloc_costs(void)
+{
+    double one, two[2];
+    small_mallocs(&one);
+    result("malloc_small", one, "ns");
+    pthread_t other;
+    if (pthread_create(&other, NULL, small_mallocs, &two[1])) {
+        failed("pthread_create");
+        return 1;
+    }
+    small_mallocs(&two[0]);
+    pthread_join(other, NULL);
+    result("malloc_small_2t", (two[0] + two[1]) / 2, "ns");
+
+    static void *blocks[MIXED_BLOCKS];
+    unsigned seed = 12345;
+    double start = now_us();
+    for (int round = 0; round < MIXED_ROUNDS; round++) {
+        for (int n = 0; n < MIXED_BLOCKS; n++) {
+            seed = seed * 1103515245u + 12345u;
+            blocks[n] = malloc(16 + (seed >> 16) % 1009);
+            if (!blocks[n]) {
+                failed("malloc");
+                return 1;
+            }
+        }
+        for (int n = 0; n < MIXED_BLOCKS; n++)
+            free(blocks[(n * 7) % MIXED_BLOCKS]);
+    }
+    result("malloc_mixed", (now_us() - start) * 1e3 / ((double)MIXED_ROUNDS * MIXED_BLOCKS), "ns");
+    return 0;
+}
+
+static int string_costs(void)
+{
+    static char small_from[4096], small_to[4096];
+    char *from = malloc(COPY_BIG), *to = malloc(COPY_BIG);
+    if (!from || !to) {
+        failed("malloc");
+        free(from);
+        free(to);
+        return 1;
+    }
+    memset(from, 1, COPY_BIG);
+    memset(to, 2, COPY_BIG);
+    memset(small_from, 3, sizeof small_from);
+    int rounds = 200000;
+    double start = now_us();
+    for (int n = 0; n < rounds; n++) {
+        memcpy(small_to, small_from, sizeof small_to);
+        __asm__ volatile("" : : "r"(small_to) : "memory");
+    }
+    result("memcpy_4k", (double)rounds * sizeof small_to / ((now_us() - start) * 1e3), "GB/s");
+    start = now_us();
+    for (int n = 0; n < 20; n++) {
+        memcpy(to, from, COPY_BIG);
+        __asm__ volatile("" : : "r"(to) : "memory");
+    }
+    result("memcpy_big", 20.0 * COPY_BIG / ((now_us() - start) * 1e3), "GB/s");
+    start = now_us();
+    for (int n = 0; n < 20; n++) {
+        memset(to, n, COPY_BIG);
+        __asm__ volatile("" : : "r"(to) : "memory");
+    }
+    result("memset_big", 20.0 * COPY_BIG / ((now_us() - start) * 1e3), "GB/s");
+    memset(small_from, 'a', sizeof small_from - 1);
+    small_from[sizeof small_from - 1] = 0;
+    size_t total = 0;
+    start = now_us();
+    for (int n = 0; n < rounds; n++) {
+        __asm__ volatile("" : : "r"(small_from) : "memory");
+        total += strlen(small_from);
+    }
+    double took = now_us() - start;
+    if (total != (size_t)rounds * (sizeof small_from - 1))
+        failed("strlen");
+    result("strlen_4k", took * 1e3 / rounds, "ns");
+    free(from);
+    free(to);
+    return 0;
+}
+
+static int mem(const char *dir)
 {
     /* Big pages where the system gives them: TheTaaJ fills an empty
      * 2 MiB window of a reservation with one big page at its first
      * fault (K91); Linux is asked for the same (MADV_HUGEPAGE: a
      * transparent huge page at the fault, where it has one free). */
-    double big = touch((size_t)MEM_MIB << 20, 1, 1);
+    double big_touch = touch((size_t)MEM_MIB << 20, 1, 1);
     /* 4 KiB pages on both: 1 MiB mappings, which hold no whole 2 MiB
      * window on TheTaaJ; Linux told MADV_NOHUGEPAGE. */
     double small = touch((size_t)1 << 20, MEM_MIB, 0);
-    if (big < 0 || small < 0)
+    if (big_touch < 0 || small < 0)
         return 1;
-    result("mem_touch_big", big, "ns");
+    result("mem_touch_big", big_touch, "ns");
     result("mem_touch", small, "ns");
     result("mem_touch_rate", 1e9 / small, "faults/s");
-    return 0;
+    double reading = touch_read((size_t)1 << 20, MEM_MIB);
+    if (reading >= 0)
+        result("mem_touch_read", reading, "ns");
+    double first = -1;
+    double file = dir ? file_touch(dir, &first) : -1;
+    if (file >= 0) {
+        result("mem_file_first_touch", first, "ns");
+        result("mem_file_touch", file, "ns");
+    }
+    int bad = reading < 0 || (dir && file < 0);
+    bad |= map_costs();
+    bad |= malloc_costs();
+    bad |= string_costs();
+    return bad;
 }
 
 /* --- switching --- */
@@ -751,6 +1105,33 @@ static void *pong_thread(void *arg)
         if (write(p->out, &c, 1) != 1)
             break;
     return NULL;
+}
+
+/* pingspin: pipe_thread's ping-pong for `seconds`, to trace or profile
+ * it. */
+static int ping_spin(double seconds)
+{
+    int down[2], up[2];
+    if (pipe(down) != 0 || pipe(up) != 0) {
+        failed("pipe");
+        return 1;
+    }
+    struct pipes p = {down[0], up[1]};
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, pong_thread, &p) != 0) {
+        failed("pthread_create");
+        return 1;
+    }
+    double end = now_us() + seconds * 1e6;
+    while (now_us() < end)
+        if (ping(down[1], up[0], 1000) < 0)
+            break;
+    close(down[1]);
+    pthread_join(thread, NULL);
+    close(down[0]);
+    close(up[0]);
+    close(up[1]);
+    return 0;
 }
 
 /* The second yielding thread: says it runs (`started`), then yields
@@ -862,6 +1243,9 @@ static void *latency_writer(void *arg)
     return NULL;
 }
 
+/* Each chunk's latency, when latencyspin asks (else NULL). */
+static double *latencies;
+
 /* us from a chunk's write to its read's return, on average, or -1. */
 static double stream_latency(int chunks, double writer_spin_us)
 {
@@ -891,12 +1275,39 @@ static double stream_latency(int chunks, double writer_spin_us)
         double sent;
         memcpy(&sent, chunk, sizeof sent);
         total += now_us() - sent;
+        if (latencies)
+            latencies[i] = now_us() - sent;
         spin_us(10);
     }
     pthread_join(thread, NULL);
     close(fds[0]);
     close(fds[1]);
     return bad ? -1 : total / chunks;
+}
+
+/* latencyspin: pipe_latency's stream for `seconds`, to trace it; says
+ * its average at the end. */
+static int by_value(const void *a, const void *b)
+{
+    double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+static int latency_spin(double seconds)
+{
+    int chunks = (int)(seconds * 1e6 / 210);
+    latencies = calloc((size_t)chunks, sizeof *latencies);
+    double latency = stream_latency(chunks, 200);
+    if (latency < 0 || !latencies) {
+        failed("pipe_latency");
+        return 1;
+    }
+    qsort(latencies, (size_t)chunks, sizeof *latencies, by_value);
+    say("taajbench: latencyspin %.3f us on average; median %.3f, 90%% %.3f, 99%% %.3f, 99.9%% %.3f\n", latency,
+        latencies[chunks / 2], latencies[chunks * 9 / 10], latencies[chunks * 99 / 100], latencies[chunks * 999 / 1000]);
+    free(latencies);
+    latencies = NULL;
+    return 0;
 }
 
 static int switching(void)
@@ -1228,7 +1639,15 @@ int main(int argc, char **argv)
     else if (!strcmp(what, "spawn"))
         bad = spawn();
     else if (!strcmp(what, "mem"))
-        bad = mem();
+        bad = mem(argc > 2 ? argv[2] : NULL);
+    else if (!strcmp(what, "mapspin") && argc > 2)
+        bad = map_spin(atof(argv[2]));
+    else if (!strcmp(what, "readspin") && argc > 2)
+        bad = read_spin(atof(argv[2]));
+    else if (!strcmp(what, "latencyspin") && argc > 2)
+        bad = latency_spin(atof(argv[2]));
+    else if (!strcmp(what, "pingspin") && argc > 2)
+        bad = ping_spin(atof(argv[2]));
     else if (!strcmp(what, "switch"))
         bad = switching();
     else if (!strcmp(what, "syscall"))
@@ -1237,13 +1656,13 @@ int main(int argc, char **argv)
         bad = net(argv[2], atoi(argv[3]));
     else if (!strcmp(what, "all") && argc > 4) {
         bad |= syscall_cost();
-        bad |= mem();
+        bad |= mem(argv[2]);
         bad |= switching();
         bad |= spawn();
         bad |= files(argv[2]);
         bad |= net(argv[3], atoi(argv[4]));
     } else {
-        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
+        printf("usage: taajbench all DIR HOST PORT | files DIR | spawn | mem [DIR] | mapspin SECONDS | readspin SECONDS | pingspin SECONDS | latencyspin SECONDS | switch | syscall | net HOST PORT | loop WHAT DIR SECONDS\n");
         return 2;
     }
     bad |= bad_values != 0;

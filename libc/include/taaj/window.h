@@ -170,6 +170,9 @@ enum taaj_window_kind {
                                   * already - close it with taaj_window_close */
     TAAJ_WINDOW_PLACED = 19,     /* u.pointer.x, y: where a menu or tool tip went, in its parent's
                                   * pixels from the parent's top-left (after flipping and sliding) */
+    /* The accent colour (look-1): draw focus rings, selections and the
+     * system's marks in it - taaj_ui's theme already does. */
+    TAAJ_WINDOW_ACCENT = 20,     /* u.rgb: 0xRRGGBB; high contrast, when on, still wins */
 };
 
 /* u.chosen.status (gui::chooser::Status). */
@@ -241,6 +244,8 @@ struct taaj_window_event {
         /* status: TAAJ_WINDOW_PICKED...; length: the bytes of the picked
          * file's name, 1 to TAAJ_WINDOW_CHOOSER_NAME_MAX (0 when not picked). */
         struct { uint32_t status, length; } chosen;
+        /* TAAJ_WINDOW_ACCENT's colour, 0xRRGGBB. */
+        uint32_t rgb;
     } u;
 };
 

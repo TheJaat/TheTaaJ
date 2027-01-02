@@ -6,11 +6,14 @@
 #   usage: build-docread.sh ARCH OUT CFLAGS LDFLAGS LIBC_A LIBZ_A
 #          build-docread.sh host OUT
 #          build-docread.sh fuzz OUT
+#          build-docread.sh host-lib OUT
 #
 #   ARCH     x86_64 or aarch64; host: the same sources for this machine,
 #            with AddressSanitizer and UndefinedBehaviorSanitizer (the
 #            host tests run it); fuzz: the libFuzzer target
-#            (ports/docread/docread-fuzz.c) with both sanitizers
+#            (ports/docread/docread-fuzz.c) with both sanitizers;
+#            host-lib: OUT/libdocread.a alone for this machine, without
+#            them (wordgrinder-host links it)
 #   OUT      where it is built: OUT/expat and OUT/minizip (the sources
 #            taken from the releases), OUT/obj, and the results:
 #            OUT/libdocread.a (docread, expat and minizip, for any C
@@ -26,8 +29,11 @@
 # ports/minizip/UPSTREAM): expat 2.11.0, and zlib 1.3.2's release for
 # its contrib/minizip - the same zlib as ports/zlib. Only the files
 # built are taken out of them: expat's lib/ (five C files and their
-# headers) and minizip's unzip.c, ioapi.c and ints.h (no zip.c: docread never
-# writes an archive). The host needs clang, ld.lld and llvm-ar.
+# headers) and minizip's unzip.c, ioapi.c and ints.h - and its zip.c,
+# not in libdocread.a (docread never writes an archive), which
+# WordGrinder compiles from here (tools/build-wordgrinder.sh,
+# wordgrinder-doc-1), so that one minizip serves both. The host needs
+# clang, ld.lld and llvm-ar.
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 absolute() { # the Makefile's relative -isystem and -T paths, from ROOT
@@ -57,8 +63,8 @@ case $ARCH in
         LIBC_A=$(cd "$(dirname "$5")" && pwd)/$(basename "$5")
         LIBZ_A=$(cd "$(dirname "$6")" && pwd)/$(basename "$6")
         ;;
-    host | fuzz) ;;
-    *) echo "build-docread: no such machine: $ARCH (x86_64, aarch64, host or fuzz)" >&2; exit 2 ;;
+    host | fuzz | host-lib) ;;
+    *) echo "build-docread: no such machine: $ARCH (x86_64, aarch64, host, host-lib or fuzz)" >&2; exit 2 ;;
 esac
 
 EXPAT_VERSION=2.11.0
@@ -100,7 +106,7 @@ fetch "$ZLIB_TARBALL" "https://github.com/madler/zlib/releases/download/v$ZLIB_V
 # The sources, taken out again (and everything compiled again) when
 # anything that shapes the build changes.
 headers=
-case $ARCH in host | fuzz) ;; *) headers=$(find "$ROOT/libc/include" -name '*.h' | sort) ;; esac
+case $ARCH in host | fuzz | host-lib) ;; *) headers=$(find "$ROOT/libc/include" -name '*.h' | sort) ;; esac
 stamp=$( (echo "$EXPAT_VERSION $ZLIB_VERSION $ARCH ${CFLAGS:-} ${LDFLAGS:-}"; cat "$0" "$ROOT/ports/expat/expat_config.h" $headers) | sha256sum | cut -d' ' -f1)
 EXPAT=$OUT/expat
 MZ=$OUT/minizip
@@ -114,6 +120,7 @@ if [ ! -f "$OUT/.taaj-stamp" ] || [ "$(cat "$OUT/.taaj-stamp")" != "$stamp" ]; t
     tar -xzf "$ZLIB_TARBALL" -C "$MZ" --strip-components=3 \
         "zlib-$ZLIB_VERSION/contrib/minizip/unzip.c" "zlib-$ZLIB_VERSION/contrib/minizip/unzip.h" \
         "zlib-$ZLIB_VERSION/contrib/minizip/ioapi.c" "zlib-$ZLIB_VERSION/contrib/minizip/ioapi.h" \
+        "zlib-$ZLIB_VERSION/contrib/minizip/zip.c" "zlib-$ZLIB_VERSION/contrib/minizip/zip.h" "zlib-$ZLIB_VERSION/contrib/minizip/skipset.h" \
         "zlib-$ZLIB_VERSION/contrib/minizip/ints.h" "zlib-$ZLIB_VERSION/contrib/minizip/LICENSE.Info-Zip" \
         "zlib-$ZLIB_VERSION/contrib/minizip/MiniZip64_info.txt"
     echo "$stamp" > "$OUT/.taaj-stamp"
@@ -129,6 +136,7 @@ HOSTCC=${DOCREAD_HOSTCC:-/usr/bin/clang}
 case $ARCH in
     host) cc() { "$HOSTCC" -O1 -g $SAN $MAP "$@"; } ;;
     fuzz) cc() { "$HOSTCC" -O1 -g $SAN -fsanitize=fuzzer-no-link $MAP "$@"; } ;;
+    host-lib) cc() { "$HOSTCC" -D_DEFAULT_SOURCE -O2 -g0 $MAP "$@"; } ;;
     *) cc() { clang $CFLAGS $MAP "$@"; } ;;
 esac
 compile() { # SOURCE OBJECT FLAGS...
@@ -149,7 +157,8 @@ for part in xmlparse xmltok xmlrole xcs random_arc4random_buf; do
 done
 # minizip: reading only, no decryption (NOUNCRYPT: an encrypted entry is
 # refused), the 32-bit stdio calls (IOAPI_NO_64: docread hands minizip
-# its own memory functions, so these are never called).
+# its own memory functions, so docread never calls them; WordGrinder's
+# unzOpen and zipOpen, linking this library, do).
 for part in unzip ioapi; do
     compile "$MZ/$part.c" "$OBJ/mz-$part.o" -std=gnu99 -DNOUNCRYPT -DIOAPI_NO_64 $ZINC -I "$MZ" -w
 done
@@ -161,6 +170,10 @@ if [ ! -f "$OUT/libdocread.a" ] || [ -n "$(find $LIB_OBJS -newer "$OUT/libdocrea
     llvm-ar rcsD "$OUT/libdocread.a.new" $LIB_OBJS
     mv "$OUT/libdocread.a.new" "$OUT/libdocread.a"
 fi
+
+# host-lib: the library alone, without the sanitizers, for a program of
+# this machine's that links it (WordGrinder's, wordgrinder-doc-1).
+[ "$ARCH" = host-lib ] && { echo "build-docread: $OUT/libdocread.a"; exit 0; }
 
 case $ARCH in
     host | fuzz)

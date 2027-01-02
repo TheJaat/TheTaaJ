@@ -28,7 +28,9 @@
 //!   6. a request that the service dies serving (net.admin's CRASH,
 //!      K148): after the second time it is refused, and the service
 //!      stays - also for the same question twice with the service asked
-//!      to end in between, which is nobody's death (crash-count-1).
+//!      to end in between, which is nobody's death (crash-count-1);
+//!   6. two connections after that, made at once: the shard's connector
+//!      (net-fast-4) gone with the service, and asked for again.
 //!
 //! Needs "net.admin" as its "net" (its manifest).
 
@@ -258,6 +260,15 @@ fn main() -> i64 {
     if let (Ok(again), Ok(Some(taken_again))) = (&mut again, &mut taken_again) {
         checks.check(exchange(again, taken_again), "a line both ways on it");
     }
+    // And one more (net-fast-4): the first after the restart found the
+    // connector it had gone and asked the old way; this one asks for a
+    // new connector, and keeps it - for step 6 to find it gone.
+    let mut more = net.tcp_connect(LOOPBACK, port);
+    let mut taken_more = listener.accept_until(taaj::ticks() + WAIT);
+    checks.check(matches!((&more, &taken_more), (Ok(_), Ok(Some(_)))), "another connection after the restart");
+    if let (Ok(more), Ok(Some(taken_more))) = (&mut more, &mut taken_more) {
+        checks.check(exchange(more, taken_more), "a line both ways on it");
+    }
 
     // 5: the same under load.
     under_load(&net, &mut checks);
@@ -275,6 +286,22 @@ fn main() -> i64 {
     checks.check(matches!(net.crash(), Err(error) if !matches!(error, NetError::Unreachable(_))), "the third time the request is refused");
     checks.check(net.info().is_ok(), "and the service is there for the others");
     checks.check(datagram(&a, &b, b"still"), "a datagram between the same sockets");
+
+    // 6 (net-fast-4): connections after the service died - the shard's
+    // connector this program kept (step 4) went with it: the first
+    // connect finds it gone and asks the old way, the second asks for a
+    // new one and goes through it; neither waits.
+    for n in ["first", "second"] {
+        let started = taaj::ticks();
+        let mut made = net.tcp_connect(LOOPBACK, port);
+        let mut taken = listener.accept_until(taaj::ticks() + WAIT);
+        let quick = taaj::ticks() - started < WAIT;
+        checks.check(quick && matches!((&made, &taken), (Ok(_), Ok(Some(_)))), "a connection after the service died, made at once");
+        if let (Ok(made), Ok(Some(taken))) = (&mut made, &mut taken) {
+            checks.check(exchange(made, taken), "a line both ways on it");
+        }
+        println!("[netsurvive] the {n} connection after the deaths");
+    }
 
     if checks.failed == 0 {
         println!("[netsurvive] {} checks, all passed: the sockets and the listener were kept", checks.done);

@@ -85,6 +85,31 @@ impl<const B: usize> Pending<B> {
         self.block[..rest.len()].copy_from_slice(rest);
         self.filled = rest.len();
     }
+
+    /// `feed`, but the whole blocks of `data` go to `compress` in one
+    /// run (a multiple of B bytes), for the CPU's routines, which then
+    /// keep the state in registers from one block to the next
+    /// (crypto-fast-1).
+    pub(crate) fn feed_runs(&mut self, mut data: &[u8], mut compress: impl FnMut(&[u8])) {
+        if self.filled > 0 {
+            let take = (B - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled < B {
+                return;
+            }
+            compress(&self.block);
+            self.filled = 0;
+        }
+        let whole = data.len() / B * B;
+        if whole > 0 {
+            compress(&data[..whole]);
+        }
+        let rest = &data[whole..];
+        self.block[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
+    }
 }
 
 /// SHA-256, a piece at a time.
@@ -109,7 +134,7 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         self.length = self.length.wrapping_add(data.len() as u64);
         let state = &mut self.state;
-        self.pending.feed(data, |block| compress256(state, block));
+        self.pending.feed_runs(data, |blocks| compress256_run(state, blocks));
     }
 
     pub fn finish(self) -> [u8; 32] {
@@ -138,6 +163,17 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(data);
     hash.finish()
+}
+
+/// Whole 64-byte blocks: on the CPU's routine at once where it has one.
+fn compress256_run(state: &mut [u32; 8], blocks: &[u8]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::hw::sha256() {
+        return crate::hw::sha256_compress(state, blocks);
+    }
+    for block in blocks.chunks_exact(64) {
+        compress256(state, block.try_into().expect("a whole block"));
+    }
 }
 
 fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
@@ -192,7 +228,7 @@ impl Sha512 {
     pub fn update(&mut self, data: &[u8]) {
         self.length = self.length.wrapping_add(data.len() as u128);
         let state = &mut self.state;
-        self.pending.feed(data, |block| compress512(state, block));
+        self.pending.feed_runs(data, |blocks| compress512_run(state, blocks));
     }
 
     pub fn finish(self) -> [u8; 64] {
@@ -220,6 +256,17 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     let mut hash = Sha512::new();
     hash.update(data);
     hash.finish()
+}
+
+/// Whole 128-byte blocks: on the CPU's routine at once where it has one.
+fn compress512_run(state: &mut [u64; 8], blocks: &[u8]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    if crate::hw::sha512() {
+        return crate::hw::sha512_compress(state, blocks);
+    }
+    for block in blocks.chunks_exact(128) {
+        compress512(state, block.try_into().expect("a whole block"));
+    }
 }
 
 fn compress512(state: &mut [u64; 8], block: &[u8; 128]) {

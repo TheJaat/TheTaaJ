@@ -1069,37 +1069,133 @@ pub fn outline(surface: &mut Surface, rect: Rect, width: u32, colour: u32) {
 // ---------------------------------------------------------------------
 // Window frames.
 
-/// How far the frame's top corners are rounded.
-pub const FRAME_RADIUS: u32 = 4;
+/// How far the frame's top corners are rounded (look-1: 8, was 4).
+pub const FRAME_RADIUS: u32 = 8;
+/// The most a theme may round them (look-1's SHAPE): the masks below
+/// are made for each radius up to it.
+pub const RADIUS_MAX: u32 = 8;
 
-/// Whether pixel (x, y) of a frame `frame` lies in one of its rounded top
-/// corners, outside the frame: not drawn by it, what is behind shows.
-pub fn frame_corner(frame: Rect, x: i32, y: i32) -> bool {
-    let r = FRAME_RADIUS as i32;
-    let (dx, dy) = (x - frame.x, y - frame.y);
-    if dy >= r {
-        return false;
+const R: usize = RADIUS_MAX as usize;
+
+/// How much of pixel (i, j) of a corner's square - counted from the
+/// corner, `radius` on a side - lies inside the circle of `radius`
+/// round the square's far corner, of 255: 16 points a pixel (4 x 4)
+/// asked, in eighths of a pixel so all is whole numbers.
+const fn coverage(radius: usize, i: usize, j: usize) -> u8 {
+    if radius == 0 {
+        return 255;
     }
-    let right = frame.width as i32 - 1 - dx;
-    let from = |d: i32| -> bool {
-        if d >= r {
-            return false;
+    let centre = 8 * radius as i64;
+    let mut inside = 0;
+    let mut k = 0;
+    while k < 16 {
+        let (sx, sy) = (8 * i as i64 + 2 * (k % 4) as i64 + 1, 8 * j as i64 + 2 * (k / 4) as i64 + 1);
+        let (ox, oy) = (centre - sx, centre - sy);
+        let reach = 8 * radius as i64;
+        if ox <= 0 || oy <= 0 || ox * ox + oy * oy <= reach * reach {
+            inside += 1;
         }
-        let (ox, oy) = (r - d, r - dy);
-        // The pixel's centre outside the circle of radius r round the
-        // corner's centre.
-        (2 * ox - 1) * (2 * ox - 1) + (2 * oy - 1) * (2 * oy - 1) > 4 * r * r
+        k += 1;
+    }
+    ((inside * 255 + 8) / 16) as u8
+}
+
+/// A corner's coverage (`coverage`) for each radius up to `RADIUS_MAX`:
+/// [radius][row][column], 0 outside the square. Worked out when built -
+/// a frame's corners cost a lookup a pixel, not 16 samples.
+const fn masks() -> [[[u8; R]; R]; R + 1] {
+    let mut all = [[[0u8; R]; R]; R + 1];
+    let mut radius = 1;
+    while radius <= R {
+        let mut j = 0;
+        while j < radius {
+            let mut i = 0;
+            while i < radius {
+                all[radius][j][i] = coverage(radius, i, j);
+                i += 1;
+            }
+            j += 1;
+        }
+        radius += 1;
+    }
+    all
+}
+
+static CORNER_MASKS: [[[u8; R]; R]; R + 1] = masks();
+
+/// How much of pixel (i, j) of a rounded corner - counted from the
+/// corner, both under `radius` - the frame covers, of 255 (look-1).
+/// 255 for radius 0, and beyond the corner's square.
+pub fn corner_cover(radius: u32, i: u32, j: u32) -> u8 {
+    let radius = radius.min(RADIUS_MAX);
+    if i >= radius || j >= radius {
+        return 255;
+    }
+    CORNER_MASKS[radius as usize][j as usize][i as usize]
+}
+
+/// How much of pixel (i, j) of a corner lies inside the frame's edge -
+/// the circle one pixel smaller, round the same centre - of 255: the
+/// part of the pixel that is the title bar, the rest of what the frame
+/// covers being its edge.
+fn inner_cover(radius: u32, i: u32, j: u32) -> u8 {
+    if i == 0 || j == 0 {
+        return 0;
+    }
+    corner_cover(radius - 1, i - 1, j - 1)
+}
+
+/// How round a window's top corners are drawn: `radius` (the user's,
+/// FRAME_RADIUS unless a pack or `display shape` said otherwise; at most
+/// RADIUS_MAX) - square when it fills a part of the screen (`fills`:
+/// maximised or snapped, `Desktop::fills`) and in high contrast, where
+/// nothing is mixed.
+pub fn frame_radius(fills: bool, contrast: bool, radius: u32) -> u32 {
+    if contrast || fills {
+        0
+    } else {
+        radius.min(RADIUS_MAX)
+    }
+}
+
+/// The corners and the shadows as settingsd keeps them (look-1's packs):
+/// `CORNERS,SHADOW`, as `8,2` - the radius (0 to RADIUS_MAX) and the
+/// strength (0 to 3, `compose::shadow_of`).
+pub const SHAPE_SETTING: &str = "desktop.shape";
+/// Today's: corners of FRAME_RADIUS, shadows as they were.
+pub const SHAPE_DEFAULT: (u8, u8) = (FRAME_RADIUS as u8, 2);
+
+/// The kept value read untrusted: two numbers in range and a comma,
+/// nothing else (spaces round it allowed).
+pub fn read_shape(value: &str) -> Option<(u8, u8)> {
+    let (corners, shadow) = value.trim().split_once(',')?;
+    let number = |text: &str, most: u32| -> Option<u8> {
+        let text = text.trim();
+        (!text.is_empty() && text.len() <= 2 && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<u32>().ok()).flatten().filter(|&n| n <= most).map(|n| n as u8)
     };
-    from(dx) || from(right)
+    Some((number(corners, RADIUS_MAX)?, number(shadow, 3)?))
+}
+
+/// The value kept for `shape`.
+pub fn shape_value((corners, shadow): (u8, u8)) -> alloc::string::String {
+    alloc::format!("{corners},{shadow}")
+}
+
+/// A watched change's text, `name=value`: the shape read (None inside
+/// for a value refused), if it is this setting's.
+pub fn changed_shape(text: &str) -> Option<Option<(u8, u8)>> {
+    let (name, value) = text.split_once('=')?;
+    (name == SHAPE_SETTING).then(|| read_shape(value))
 }
 
 /// Draws a window's frame - its edge, the title bar (a gentle gradient,
 /// the title centred), the minimise, maximise and close buttons - with
 /// the screen's (0, 0) at (`dx`, `dy`) of `surface`. Not the content:
-/// that is the program's. The top corners are rounded: what is behind
-/// shows through them, as it was drawn before the frame.
+/// that is the program's. The top corners are rounded by `radius`
+/// (`frame_radius`), anti-aliased: what is behind shows through them,
+/// as it was drawn before the frame, and is mixed with their edge.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: &Theme, chrome: &mut Chrome, format: &Format, dx: i32, dy: i32) {
+pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, radius: u32, theme: &Theme, chrome: &mut Chrome, format: &Format, dx: i32, dy: i32) {
     let frame = window.frame().offset(dx, dy);
     let bar = window.title_bar().offset(dx, dy);
     let edge = if focused { theme.frame_focused } else { theme.border };
@@ -1107,8 +1203,9 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
     // The edge round the content and the title bar: four strips, not a
     // filled rectangle - what is inside is drawn by others.
     surface.fill(Rect::new(frame.x, frame.y + (frame.height - b) as i32, frame.width, b), edge);
-    surface.fill(Rect::new(frame.x, frame.y + FRAME_RADIUS as i32, b, frame.height - FRAME_RADIUS), edge);
-    surface.fill(Rect::new(frame.x + (frame.width - b) as i32, frame.y + FRAME_RADIUS as i32, b, frame.height - FRAME_RADIUS), edge);
+    let radius = radius.min(RADIUS_MAX).min(frame.width / 2).min((bar.y + bar.height as i32 - frame.y).max(0) as u32);
+    surface.fill(Rect::new(frame.x, frame.y + radius as i32, b, frame.height - radius), edge);
+    surface.fill(Rect::new(frame.x + (frame.width - b) as i32, frame.y + radius as i32, b, frame.height - radius), edge);
     // The title bar, its top row the edge's: a vertical gradient from a
     // shade lighter to the bar's colour, so it does not look flat.
     let (top, bottom) = if focused { (theme.title_focused_top, theme.title_focused) } else { (theme.title_unfocused_top, theme.title_unfocused) };
@@ -1117,20 +1214,33 @@ pub fn draw_frame(surface: &mut Surface, window: &Window, focused: bool, theme: 
         let share = (row * 255 / band.height.saturating_sub(1).max(1)) as u8;
         let colour = if row == 0 { edge } else { format.mix(top, bottom, share) };
         let y = band.y + row as i32;
-        // Each row's ends cut by the rounded corners.
-        let mut x0 = band.x;
-        while x0 < band.x + band.width as i32 && frame_corner(frame, x0, y) {
-            x0 += 1;
+        if row >= radius {
+            surface.fill(Rect::new(band.x, y, band.width, 1), colour);
+            // The edge's pixel at each end of the row.
+            if row > 0 {
+                surface.put(band.x, y, edge);
+                surface.put(band.x + band.width as i32 - 1, y, edge);
+            }
+            continue;
         }
-        let x1 = band.x + band.width as i32 - (x0 - band.x);
-        if x1 > x0 {
-            surface.fill(Rect::new(x0, y, (x1 - x0) as u32, 1), colour);
-        }
-        // The edge's pixel at each end of the row, where the corner's
-        // curve meets it.
-        if row > 0 && x1 > x0 {
-            surface.put(x0, y, edge);
-            surface.put(x1 - 1, y, edge);
+        // In the corners' rows: the middle one colour, each corner's
+        // pixels by its mask - the edge's ring (the mask one pixel in)
+        // mixed into the row's colour, then the whole over what is
+        // behind by how much of the pixel the frame covers.
+        let r = radius as i32;
+        surface.fill(Rect::new(band.x + r, y, band.width - 2 * radius, 1), colour);
+        for i in 0..radius {
+            let cover = corner_cover(radius, i, row);
+            if cover == 0 {
+                continue;
+            }
+            let ring = if row == 0 || radius < 2 { 0 } else { inner_cover(radius, i, row) };
+            let own = format.mix(edge, colour, ring);
+            for x in [band.x + i as i32, band.x + band.width as i32 - 1 - i as i32] {
+                if let Some(behind) = surface.get(x, y) {
+                    surface.put(x, y, format.mix(behind, own, cover));
+                }
+            }
         }
     }
     // The buttons: close a red square with a white cross, minimise and
@@ -1224,7 +1334,7 @@ pub fn draw_task(surface: &mut Surface, format: &Format, rect: Rect, title: &str
     if task.attention && !task.focused {
         surface.fill(foot, theme.close);
     } else if task.focused {
-        surface.fill(foot, theme.title_focused);
+        surface.fill(foot, theme.focus);
     } else if task.minimised {
         surface.fill(Rect::new(foot.x + foot.width as i32 / 3, foot.y + 1, foot.width / 3, 2), theme.band_muted);
     }
@@ -1344,7 +1454,7 @@ pub fn draw_menu_row(surface: &mut Surface, format: &Format, rect: Rect, row: &R
     if row.lit {
         let lit = Rect::new(rect.x + 4, rect.y + 2, rect.width.saturating_sub(8), rect.height.saturating_sub(4));
         fill_round(surface, format, lit, 4, theme.menu_lit);
-        surface.fill(Rect::new(lit.x, lit.y + 4, 3, lit.height.saturating_sub(8)), theme.title_focused);
+        surface.fill(Rect::new(lit.x, lit.y + 4, 3, lit.height.saturating_sub(8)), theme.focus);
     }
     let mut x = rect.x + 12;
     if let Some(icon) = row.icon {
@@ -1377,11 +1487,12 @@ pub fn draw_desk_menu(surface: &mut Surface, format: &Format, menu: &crate::desk
 }
 
 /// A button of the power group's question: rounded, its label in the
-/// middle; the focused one in the focus colour, with a ring.
+/// middle; the focused one's face the accent (its ink on it), with a
+/// ring in `focus`.
 fn draw_question_button(surface: &mut Surface, format: &Format, rect: Rect, label: &str, focused: bool, theme: &Theme, chrome: &mut Chrome) {
     fill_round(surface, format, rect, 4, if focused { theme.title_focused } else { theme.button });
     if focused {
-        outline(surface, Rect::new(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4), 1, theme.title_focused);
+        outline(surface, Rect::new(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4), 1, theme.focus);
     } else {
         outline(surface, rect, 1, theme.button_edge);
     }
@@ -1389,7 +1500,9 @@ fn draw_question_button(surface: &mut Surface, format: &Format, rect: Rect, labe
     let width = chrome.width(&shown);
     let x = rect.x + (rect.width.saturating_sub(width) / 2) as i32;
     let y = rect.y + (rect.height.saturating_sub(chrome.height()) / 2) as i32;
-    chrome.draw(surface, format, x, y, &shown, if focused { theme.menu_lit_text } else { theme.button_text });
+    // The focused face is the accent: its own ink (look-1; the menu's
+    // lit text was cream on the amber, 1.9:1).
+    chrome.draw(surface, format, x, y, &shown, if focused { theme.title_text } else { theme.button_text });
 }
 
 /// The power group's question (desktop-basics-1) at `layout`: a box in
@@ -1398,7 +1511,7 @@ pub fn draw_question(surface: &mut Surface, format: &Format, ask: &crate::deskme
     let panel = layout.panel.offset(dx, dy);
     surface.fill(panel, theme.menu);
     outline(surface, panel, 1, theme.menu_line);
-    surface.fill(Rect::new(panel.x, panel.y, panel.width, 3), theme.title_focused);
+    surface.fill(Rect::new(panel.x, panel.y, panel.width, 3), theme.focus);
     let margin = crate::deskmenu::MARGIN as i32;
     let room = panel.width.saturating_sub(2 * crate::deskmenu::MARGIN);
     let line = chrome.height() as i32 + 8;
@@ -1628,7 +1741,7 @@ pub fn draw_desk_icon(surface: &mut Surface, format: &Format, cell: Rect, label:
             }
         }
         // Two pixels: the mix alone barely shows on high contrast's black.
-        outline(surface, lit, 2, theme.title_focused);
+        outline(surface, lit, 2, theme.focus);
     }
     icon.draw(surface, format, picture.x, picture.y, true);
     let x = line.x + (line.width.saturating_sub(width) / 2) as i32;
@@ -1875,7 +1988,7 @@ mod tests {
         let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
         let t = theme();
         let mut chrome = Chrome::new(Face::Bitmap);
-        draw_frame(&mut surface, &window, true, &t, &mut chrome, &F, 0, 0);
+        draw_frame(&mut surface, &window, true, FRAME_RADIUS, &t, &mut chrome, &F, 0, 0);
         let frame = window.frame();
         // The rounded corner: left as it was; the edge below it drawn.
         assert_eq!(surface.get(frame.x, frame.y), Some(0));
@@ -1903,9 +2016,100 @@ mod tests {
             }
         }
         // Unfocused: the other colours.
-        draw_frame(&mut surface, &window, false, &t, &mut chrome, &F, 0, 0);
+        draw_frame(&mut surface, &window, false, FRAME_RADIUS, &t, &mut chrome, &F, 0, 0);
         assert_eq!(surface.get(bar.x + 3, bar.y + bar.height as i32 - 1), Some(t.title_unfocused));
         assert_eq!(surface.get(frame.x, frame.y + 10), Some(t.border));
+    }
+
+    #[test]
+    fn the_top_corners_are_round_and_smooth() {
+        // look-1: radius 8, anti-aliased against what is behind (a
+        // colour no theme has), each corner the other's mirror; square
+        // with radius 0.
+        let mut d = Desktop::new(400, 300);
+        let (id, _) = d.open(b"hi", 200, 50, true, Some((10, 60))).unwrap();
+        let window = *d.window(id).unwrap();
+        let t = theme();
+        let behind = 0x0000_FF00;
+        let mut chrome = Chrome::new(Face::Bitmap);
+        let frame = window.frame();
+        let draw = |radius: u32, chrome: &mut Chrome| {
+            let mut pixels = vec![behind; 400 * 300];
+            draw_frame(&mut Surface::new(&mut pixels, 400, 300, 400).unwrap(), &window, true, radius, &t, chrome, &F, 0, 0);
+            pixels
+        };
+        let round = draw(FRAME_RADIUS, &mut chrome);
+        let at = |pixels: &[u32], x: i32, y: i32| pixels[y as usize * 400 + x as usize];
+        // The very corner: what is behind; the corner's square has some
+        // pixels partly the frame's (neither behind nor a theme colour).
+        assert_eq!(at(&round, frame.x, frame.y), behind);
+        assert_eq!(at(&round, frame.x + frame.width as i32 - 1, frame.y), behind);
+        let r = FRAME_RADIUS as i32;
+        let partly = (0..r).flat_map(|i| (0..r).map(move |j| (i, j))).filter(|&(i, j)| {
+            let p = at(&round, frame.x + i, frame.y + j);
+            p != behind && channels(&F, p).1 > 0x40 && p != t.frame_focused
+        });
+        assert!(partly.count() >= 4, "anti-aliased pixels in the corner");
+        // Mirrored, where the curve is (the close box comes near the
+        // right end further in).
+        for j in 0..r {
+            for i in (0..r).filter(|&i| corner_cover(FRAME_RADIUS, i as u32, j as u32) < 255) {
+                let (left, right) = (at(&round, frame.x + i, frame.y + j), at(&round, frame.x + frame.width as i32 - 1 - i, frame.y + j));
+                assert_eq!(left, right, "({i}, {j})");
+            }
+        }
+        // Past the corner's rows, the edge at each end; the middle of the
+        // top row the edge.
+        assert_eq!(at(&round, frame.x, frame.y + r), t.frame_focused);
+        assert_eq!(at(&round, frame.x + frame.width as i32 / 2, frame.y), t.frame_focused);
+        // Radius 0: nothing of what is behind is left in the bar.
+        let square = draw(0, &mut chrome);
+        assert_eq!(at(&square, frame.x, frame.y), t.frame_focused);
+        assert!((frame.x..frame.x + frame.width as i32).all(|x| at(&square, x, frame.y + 1) != behind));
+        // Which windows get which: square when filling a part of the
+        // screen or in high contrast.
+        assert_eq!(frame_radius(false, false, FRAME_RADIUS), FRAME_RADIUS);
+        assert_eq!(frame_radius(false, false, 3), 3);
+        assert_eq!(frame_radius(false, false, 50), RADIUS_MAX, "never past the masks");
+        assert_eq!(frame_radius(false, true, FRAME_RADIUS), 0);
+        assert_eq!(frame_radius(true, false, FRAME_RADIUS), 0);
+        // The kept shape, read untrusted.
+        assert_eq!((read_shape("8,2"), read_shape(" 0 , 3 ")), (Some((8, 2)), Some((0, 3))));
+        for bad in ["", "8", "9,2", "8,4", "8,2,1", "-1,2", "a,b", "08,2x", "100,1"] {
+            assert_eq!(read_shape(bad), None, "{bad:?}");
+        }
+        assert_eq!(read_shape(&shape_value(SHAPE_DEFAULT)), Some(SHAPE_DEFAULT));
+        assert_eq!(changed_shape("desktop.shape=4,1"), Some(Some((4, 1))));
+        assert_eq!(changed_shape("desktop.shape=4"), Some(None));
+        assert_eq!(changed_shape("desktop.shapes=4,1"), None);
+    }
+
+    #[test]
+    fn a_corner_s_mask_is_its_circle() {
+        // Every radius: full far from the curve, empty at the very
+        // corner, growing towards the centre along the diagonal, and as
+        // `coverage` works it out.
+        for radius in 1..=RADIUS_MAX {
+            // The pixel next to the centre is whole from radius 2 (radius
+            // 1's one pixel is the corner itself).
+            assert!(radius < 2 || corner_cover(radius, radius - 1, radius - 1) == 255, "radius {radius}");
+            assert!(corner_cover(radius, 0, 0) < 255, "radius {radius}: the very corner is cut");
+            assert!(radius < 3 || corner_cover(radius, 0, 0) < 64, "radius {radius}: mostly cut");
+            for k in 1..radius {
+                assert!(corner_cover(radius, k, k) >= corner_cover(radius, k - 1, k - 1));
+            }
+            for j in 0..radius {
+                for i in 0..radius {
+                    assert_eq!(corner_cover(radius, i, j), coverage(radius as usize, i as usize, j as usize));
+                    assert_eq!(corner_cover(radius, i, j), corner_cover(radius, j, i), "symmetric");
+                }
+            }
+            assert_eq!(corner_cover(radius, radius, 0), 255, "past the square");
+        }
+        assert_eq!(corner_cover(0, 0, 0), 255);
+        assert_eq!(corner_cover(RADIUS_MAX + 4, 0, 0), corner_cover(RADIUS_MAX, 0, 0), "cut to the most");
+        assert_eq!(coverage(0, 0, 0), 255);
+        assert_eq!(inner_cover(4, 0, 2), 0);
     }
 
     #[test]
@@ -1918,7 +2122,7 @@ mod tests {
             let mut pixels = vec![0u32; 400 * 300];
             let mut surface = Surface::new(&mut pixels, 400, 300, 400).unwrap();
             let mut chrome = Chrome::new(face);
-            draw_frame(&mut surface, &window, true, &t, &mut chrome, &F, 0, 0);
+            draw_frame(&mut surface, &window, true, FRAME_RADIUS, &t, &mut chrome, &F, 0, 0);
             // The title's ink ends the padding short of the first button
             // (whose marks are in the same ink, so only the gap is
             // looked at).

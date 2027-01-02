@@ -44,7 +44,8 @@
 //! `string.rs`, `errno.rs`, `number.rs`, `words.rs` and `sh.rs` are
 //! also compiled alone for the host and tested there (`make libc-test`). `memcpy`, `memmove`,
 //! `memset`, `memcmp` and `strlen` are not here: they come with Rust's
-//! own support library, which is inside libc.a.
+//! own support library, which is inside libc.a - but on x86-64, whose
+//! libc.a has `c/mem.c`'s (mem-fast-1).
 //!
 //! The C half, in `c/`, for what C does that stable Rust will not
 //! define - a function taking any number of arguments - and what is

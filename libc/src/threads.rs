@@ -892,7 +892,15 @@ fn record_word() -> usize {
 /// own.
 #[inline]
 pub(crate) fn signals_wait() {
-    let thread = current_or_null();
+    signals_wait_on(current_or_null());
+}
+
+/// `signals_wait` on `thread`, the running thread's `current_or_null`,
+/// read once by a caller that needs it more than once (memory.rs's
+/// malloc and free, mem-fast-2): the fences made each of the three
+/// reads its own.
+#[inline(always)]
+pub(crate) fn signals_wait_on(thread: *mut Thread) {
     if thread.is_null() {
         return;
     }
@@ -924,8 +932,13 @@ pub(crate) fn signals_go() -> bool {
 /// nothing there, and nothing waits.
 #[inline]
 pub(crate) fn signals_go_noting() -> Option<bool> {
+    signals_go_noting_on(current_or_null())
+}
+
+/// `signals_go_noting` on `thread`, as `signals_wait_on`.
+#[inline(always)]
+pub(crate) fn signals_go_noting_on(thread: *mut Thread) -> Option<bool> {
     compiler_fence(Ordering::SeqCst);
-    let thread = current_or_null();
     if thread.is_null() {
         return None;
     }
@@ -1103,10 +1116,17 @@ pub extern "C" fn __taaj_signals_wait_test(on: core::ffi::c_int) {
 
 /// The running thread's malloc cache (memory.rs): its own, so used
 /// with no lock - by this thread alone, and with no signal handler
-/// running on it meanwhile (memory.rs's `without_handlers`).
-pub(crate) fn malloc_cache() -> *mut heap::pieces::Cache {
+/// running on it meanwhile (memory.rs's `handlers_wait`). From
+/// `thread`, the running thread's `current_or_null`, read once by the
+/// caller (mem-fast-2, as `signals_wait_on`), never null: a thread
+/// that is not the C library's has no cache, and memory.rs takes from
+/// the pieces under their lock for it (`take_foreign`). It once had
+/// MAIN's - with the main thread using it too, unlocked.
+#[inline(always)]
+pub(crate) fn malloc_cache_of(thread: *mut Thread) -> *mut heap::pieces::Cache {
+    debug_assert!(!thread.is_null(), "malloc_cache_of: a thread with no record has no cache");
     // SAFETY: the running thread's own record, alive while it runs.
-    unsafe { &raw mut (*current()).cache }
+    unsafe { &raw mut (*thread).cache }
 }
 
 /// The running thread's signal stack (sigaltstack): base and size.
@@ -1122,12 +1142,27 @@ pub(crate) fn set_signal_stack(stack: (usize, usize)) {
 }
 
 /// errno's home: the running thread's (errno.h:
-/// `#define errno (*__errno_location())`).
+/// `#define errno (*__errno_location())`). On a thread that is not the
+/// C library's (`current_or_null`), FOREIGN_ERRNO - never the main
+/// thread's, as `current`'s MAIN would be (mem-fast-2, second review):
+/// a malloc failing there, or posix_memalign keeping errno as it was,
+/// wrote the main thread's errno under it.
 #[no_mangle]
 pub extern "C" fn __errno_location() -> *mut c_int {
+    let thread = current_or_null();
+    if thread.is_null() {
+        return FOREIGN_ERRNO.as_ptr();
+    }
     // SAFETY: the running thread's own record, which lives as long as it.
-    unsafe { &raw mut (*current()).errno }
+    unsafe { &raw mut (*thread).errno }
 }
+
+/// errno for threads that are not the C library's (`__errno_location`):
+/// one for all of them, since they have no record - only spawn.rs's
+/// `forwarded` is one in a C program, and it reads no errno. `init`
+/// gives the main thread its record before anything runs, so the main
+/// thread never uses it.
+static FOREIGN_ERRNO: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 /// Threads that were detached and have ended: their stacks unmapped,
 /// their records freed.

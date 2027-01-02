@@ -42,6 +42,15 @@
 //!
 //! measures TCP in alone, MIB from SOURCE (net-fast-2): long enough,
 //! with a large MIB, for `profile` to say where receiving's time goes.
+//!
+//!   netbench -o HOST SINK SOURCE CLOSE [MIB]
+//!
+//! measures TCP out alone, MIB to SINK (net-fast-3), as -i does in.
+//!
+//!   netbench -c HOST SINK SOURCE CLOSE [COUNT]
+//!
+//! measures connections a second alone (net-fast-3): COUNT (default
+//! 200) to CLOSE, each made and ended - for `profile` with a large one.
 
 #![no_std]
 #![no_main]
@@ -128,15 +137,32 @@ fn from_source(net: &Net, host: Ipv4, port: u16, bulk: u64) -> Result<u64, NetEr
     Ok(megabytes_per_second(bulk, ns))
 }
 
-fn connections(net: &Net, host: Ipv4, port: u16) -> Result<u64, NetError> {
+fn connections(net: &Net, host: Ipv4, port: u16, count: usize) -> Result<u64, NetError> {
+    connections_timed(net, host, port, count).map(|(rate, _)| rate)
+}
+
+/// As `connections`, with where each connection's time went on average
+/// (net-fast-3): in the connect, waiting for the other side's end, and
+/// in the close - in us.
+fn connections_timed(net: &Net, host: Ipv4, port: u16, count: usize) -> Result<(u64, [u64; 3]), NetError> {
     let start = taaj::monotonic_ns();
-    for _ in 0..CONNECTIONS {
+    let mut spent = [0u64; 3];
+    for _ in 0..count {
+        let before = taaj::monotonic_ns();
         let mut stream = net.tcp_connect(host, port)?;
+        let made = taaj::monotonic_ns();
         // Until the other side has closed: the connection whole.
         let _ = read_all(&mut stream);
+        let ended = taaj::monotonic_ns();
+        drop(stream);
+        let closed = taaj::monotonic_ns();
+        spent[0] += made - before;
+        spent[1] += ended - made;
+        spent[2] += closed - ended;
     }
     let ns = taaj::monotonic_ns() - start;
-    Ok(CONNECTIONS as u64 * 1_000_000_000 / ns.max(1))
+    let each = spent.map(|total| total / count.max(1) as u64 / 1000);
+    Ok((count as u64 * 1_000_000_000 / ns.max(1), each))
 }
 
 fn pings(net: &Net, host: Ipv4) -> Option<(u64, u64)> {
@@ -351,6 +377,10 @@ fn main() -> i64 {
     let mut loopback_only = false;
     // -i: TCP in alone (net-fast-2), for `profile` to look at receiving.
     let mut in_only = false;
+    // -c: connections alone (net-fast-3), for `profile` to look at them.
+    let mut connections_only = false;
+    // -o: TCP out alone (net-fast-3).
+    let mut out_only = false;
     loop {
         match arguments.as_slice() {
             [flag, count, ..] if flag == "-p" => match count.parse::<u16>() {
@@ -359,7 +389,7 @@ fn main() -> i64 {
                     streams = Some(usize::from(n));
                 }
                 _ => {
-                    eprintln!("usage: netbench [-i] [-p STREAMS [-l]] HOST SINK SOURCE CLOSE [MIB]  (STREAMS 1 to {STREAMS_MAX})");
+                    eprintln!("usage: netbench [-i | -o | -c] [-p STREAMS [-l]] HOST SINK SOURCE CLOSE [MIB]  (STREAMS 1 to {STREAMS_MAX})");
                     return 2;
                 }
             },
@@ -371,11 +401,23 @@ fn main() -> i64 {
                 arguments.remove(0);
                 in_only = true;
             }
+            [flag, ..] if flag == "-c" => {
+                arguments.remove(0);
+                connections_only = true;
+            }
+            [flag, ..] if flag == "-o" => {
+                arguments.remove(0);
+                out_only = true;
+            }
             _ => break,
         }
     }
     if in_only && streams.is_some() {
         eprintln!("netbench: -i measures one connection: not with -p");
+        return 2;
+    }
+    if [in_only, connections_only, out_only].iter().filter(|&&on| on).count() > 1 || ((connections_only || out_only) && streams.is_some()) {
+        eprintln!("netbench: -i, -o and -c measure one thing alone: one of them, and not with -p");
         return 2;
     }
     let numbers: Vec<u16> = arguments.iter().skip(1).filter_map(|a| a.parse().ok()).collect();
@@ -401,6 +443,27 @@ fn main() -> i64 {
         println!("netbench: done");
         return 0;
     }
+    if connections_only {
+        // MIB, here: how many connections.
+        let count = if rest.is_empty() { CONNECTIONS } else { mib as usize };
+        match connections_timed(&net, host, *close, count) {
+            Ok((rate, [made, ended, closed])) => {
+                println!("netbench: connections, {count} made and ended: {rate} a second");
+                println!("netbench: each, on average: {made} us to make, {ended} us until the other side ended, {closed} us to close");
+            }
+            Err(error) => println!("netbench: connections: FAILED - {}", error.describe()),
+        }
+        println!("netbench: done");
+        return 0;
+    }
+    if out_only {
+        match to_sink(&net, host, *sink, bulk) {
+            Ok((rate, way)) => println!("netbench: TCP out, {mib} MiB: {rate} MB/s ({way})"),
+            Err(error) => println!("netbench: TCP out: FAILED - {}", error.describe()),
+        }
+        println!("netbench: done");
+        return 0;
+    }
     if in_only {
         match from_source(&net, host, *source, bulk) {
             Ok(rate) => println!("netbench: TCP in, {mib} MiB: {rate} MB/s"),
@@ -417,7 +480,7 @@ fn main() -> i64 {
         Ok(rate) => println!("netbench: TCP in, {mib} MiB: {rate} MB/s"),
         Err(error) => println!("netbench: TCP in: FAILED - {}", error.describe()),
     }
-    match connections(&net, host, *close) {
+    match connections(&net, host, *close, CONNECTIONS) {
         Ok(rate) => println!("netbench: connections, {CONNECTIONS} made and ended: {rate} a second"),
         Err(error) => println!("netbench: connections: FAILED - {}", error.describe()),
     }

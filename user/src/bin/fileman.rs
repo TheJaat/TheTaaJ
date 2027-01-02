@@ -16,9 +16,10 @@
 //! A file opened (Enter, a click on the selected row, Open in the menu;
 //! desktop-basics-1) is shown by the program that opens its kind - a
 //! picture in `view`, a sound in `player`, a film in `video`, a page in
-//! `browse`, anything else in `edit` (`gui::launcher::opener`) - started
-//! through init as `search` starts it, with that program's own
-//! manifest's rights, not fileman's.
+//! `browse`, anything else in `edit` (`gui::launcher::opener`) - asked
+//! of the desk, which has the terminal's shell start it as it starts a
+//! desk icon's (files-launch-1): with that program's own manifest's
+//! rights, not fileman's.
 
 #![no_std]
 #![no_main]
@@ -103,6 +104,12 @@ struct FileMan {
     /// The file dragged with it (desktop-k232-1), opened read-only: held
     /// until the release - the display has a copy of its channel.
     dragged_file: Option<File>,
+    /// A press on the selected row (the list's Activated): opened at the
+    /// release, if the press never became a drag. Opened at the press, a
+    /// drag of the selected row opened it too - its program's window
+    /// over Files, or where the file was being dragged to (stack-batch-2,
+    /// monitors64-test, once Files' Open started a program that shows).
+    open_at_release: Option<usize>,
 }
 
 impl FileMan {
@@ -112,22 +119,42 @@ impl FileMan {
     /// "..". Tried once a press.
     fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> FormEvent {
         if buttons & 1 == 0 {
+            // A click on the selected row - pressed and let go without
+            // becoming a drag (the press is then still `(_, true)`):
+            // opened now.
+            // Still the selected row, of these entries: nothing moved the
+            // list while the button was held.
+            let selected = self.form.list(LIST).and_then(List::selected);
+            let open = self.open_at_release.take().filter(|&at| !self.dragging && matches!(self.press, Some((_, true))) && selected == Some(at) && at < self.entries.len());
             self.press = None;
             self.dragging = false;
             self.dragged_file = None;
-            return self.form.pointer(x, y, buttons);
+            let event = self.form.pointer(x, y, buttons);
+            return match open {
+                Some(at) => FormEvent::Activated(LIST, at),
+                None => event,
+            };
         }
         if self.dragging {
             return FormEvent::Nothing;
         }
-        let event = self.form.pointer(x, y, buttons);
+        let mut event = self.form.pointer(x, y, buttons);
         match self.press {
             None => {
                 let on_list = self.form.list(LIST).is_some_and(|list| list.rect.contains(x, y));
                 self.press = Some(((x, y), on_list));
+                // Held until the release: this press may yet be a drag.
+                self.open_at_release = match event {
+                    FormEvent::Activated(LIST, at) if on_list => Some(at),
+                    _ => None,
+                };
+                if self.open_at_release.is_some() {
+                    event = FormEvent::Redraw;
+                }
             }
             Some((from, true)) if gui::drag::far_enough(from, (x, y)) => {
                 self.press = Some((from, false));
+                self.open_at_release = None;
                 let row = self.form.list(LIST).and_then(List::selected);
                 if let Some((name, _, _)) = row.and_then(|at| self.entries.get(at)).filter(|(name, _, _)| name != "..") {
                     let path = self.full(name);
@@ -195,6 +222,7 @@ impl FileMan {
             list.set_items(items);
         }
         self.entries = entries;
+        self.open_at_release = None;
         if let Some(Widget::Label { text, .. }) = self.form.widgets.get_mut(PATH) {
             text.clone_from(&self.path);
         }
@@ -254,17 +282,20 @@ impl FileMan {
         }
         let path = self.full(&name);
         let program = gui::launcher::opener(&path, false);
-        match taaj::start::start(program, &[path.as_str()], taaj::start::Given::default()) {
-            Ok(process) => {
-                let _ = taaj::close(process);
-                log!("opened {path} with {program}");
-                self.info(alloc::format!("{name}: opened in {program}"));
-                self.app.say(&alloc::format!("{name}, opening"));
-            }
-            Err(why) => {
-                log!("could not open {path} with {program}: {why}");
-                self.info(alloc::format!("{program} did not start: {why}"));
-            }
+        // Asked of the desk, which asks the terminal's shell, as a desk
+        // icon is opened (files-launch-1): the program gets exactly its
+        // own manifest's rights. Started here it got no names at all -
+        // no window, nothing shown. A package's program (gaps-1's
+        // video) is started by the shell from /system/bin with its
+        // package's grants (J99); gaps-1's start from here gave it only
+        // those Files itself had (stack-batch-2).
+        if self.app.window.open_path(&path) {
+            log!("asked the desk to open {path} with {program}");
+            self.info(alloc::format!("{name}: opening in {program}"));
+            self.app.say(&alloc::format!("{name}, opening"));
+        } else {
+            log!("could not ask the desk to open {path}: not a path it carries");
+            self.info(alloc::format!("{name}: cannot be opened from here (a blank, a quote or a long path)"));
         }
     }
 
@@ -282,7 +313,7 @@ impl FileMan {
                 let (Some((x, y)), Some(picture)) = (list.icon_place(n), &self.icons[icon_of(name, *dir)]) else { continue };
                 let under = match list.selected() == Some(n) {
                     true if focused => theme.title_focused,
-                    true => theme.title_unfocused,
+                    true => theme.selection_unfocused,
                     false => theme.panel,
                 };
                 draw_picture(&mut surface, &format, x, y + 2, picture, under);
@@ -359,7 +390,7 @@ fn main() -> i64 {
         Widget::List(list),
         Widget::Label { rect: right[0], text: String::new() },
     ]);
-    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None, press: None, dragging: false, dragged_file: None };
+    let mut man = FileMan { app, files, form: Form::new(widgets), path: start, entries: Vec::new(), preview: right[1], picture: None, icons: [None, None, None], dialog: None, menu: None, press: None, dragging: false, dragged_file: None, open_at_release: None };
     man.icons = [icon("folder", FOLDER_PNG), icon("picture", PICTURE_PNG), icon("file", FILE_PNG)];
     let sizes: Vec<String> = man.icons.iter().flatten().map(|p| alloc::format!("{}x{}", p.width, p.height)).collect();
     log!("icons from PNGs: {} decoded ({})", sizes.len(), sizes.join(", "));
@@ -369,6 +400,21 @@ fn main() -> i64 {
     log!("window {} open, {}x{}", man.app.window.id(), WIDTH, HEIGHT);
     loop {
         let event = man.app.next();
+        // A press held for opening at its release (`open_at_release`):
+        // forgotten at what may move the list or take the release first -
+        // a key (Enter opened it already; Backspace or Down moved the
+        // list), the right button, the focus lost (the pointer's grab
+        // gone with it), or a dialog or the menu up. Not at the focus
+        // given: the display gives it just after the press that clicks
+        // an unfocused Files.
+        let forget = match event {
+            AppEvent::Key(_) | AppEvent::Escape | AppEvent::Focus(false) => true,
+            AppEvent::Pointer { buttons, .. } => buttons & 2 != 0,
+            _ => false,
+        };
+        if forget || man.dialog.is_some() || man.menu.is_some() {
+            man.open_at_release = None;
+        }
         // A dialog up: it takes everything.
         if let Some((dialog, _)) = man.dialog.as_mut() {
             let choice = match event {
