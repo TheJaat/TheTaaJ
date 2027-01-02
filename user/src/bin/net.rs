@@ -93,6 +93,28 @@ const TYPES: [u16; 3] = [ethernet::TYPE_IPV4, ethernet::TYPE_ARP, net::wire::ipv
 /// requests' and a few more, everything it waits on.
 const SOCKETS: usize = 64;
 const LISTENERS: usize = TCP_LISTENERS;
+// Every keep this service makes through its hold is of a live socket or
+// listener - one name each ("udp.PORT", "listen.PORT", one of each a
+// port), one handle each - and the hold owes one op a name, a newer in
+// place of an older, a forget in place of a keep (keeper-leak-1). So the
+// keeps owed at once are at most the sockets and listeners there are,
+// and the owed list's bounds never refuse one (accept-keep-1: a keep
+// refused was said once and forgotten, its record left behind).
+const _: () = assert!(SOCKETS + LISTENERS <= servicefile::backlog::KEEPS_MAX && SOCKETS + LISTENERS <= servicefile::backlog::HANDLES_OWED_MAX);
+/// How often the sockets and listeners whose keeps failed (a channel not
+/// copied: this service's handle table full, or memory short) are kept
+/// again, in ticks: those pass in moments, and once a second costs
+/// nothing while they last (accept-keep-1).
+const KEEP_AGAIN_EVERY: u64 = 100;
+/// How long this service, asked to end (K59's RESTART), waits for room in
+/// init's queue for the keeps and forgets its hold still owes, in ticks
+/// (accept-keep-1): two seconds. init serves a hold every pass of its
+/// loop unless keeper's queue is full, and then waits 10 ticks a pass for
+/// room (KEEPER_ROOM_WAIT) - a full queue is a burst, emptied in ticks.
+/// Half the patience of this service's watchdog (`watch net.out net-info
+/// 400`, net.service): a ping sent just before the end goes unanswered
+/// while it waits, and must not have init stop it as hung.
+const END_SETTLE_WAIT: u64 = 2 * abi::TICKS_PER_SECOND;
 // Every channel is waited on through one port (K55, TheTaaJ net-1): not
 // WAIT_HANDLES_MAX at most, as in one object_wait (10 sockets, 4
 // listeners and 16 connections before), but the service's handles -
@@ -125,6 +147,10 @@ struct Socket {
     /// Its messages carry IPv6's addresses (K36: UDP_BIND6), and IPv4's
     /// as ::ffff:a.b.c.d; else IPv4's alone.
     six: bool,
+    /// Its last keep failed - its channel could not be copied (no room in
+    /// this service's handle table, or no memory): kept again by the
+    /// control thread (`keep_again`), as a listener's is (accept-keep-1).
+    unkept: bool,
 }
 
 /// A TCP port that is listened on.
@@ -137,6 +163,11 @@ struct Listener {
     /// Connections from either kind of machine, handed over with IPv6's
     /// addresses (K36: TCP_LISTEN6); else from IPv4's alone.
     six: bool,
+    /// Its last keep failed (its channel could not be copied): the hold's
+    /// record may be behind `wanted`, and a restart then would hand over
+    /// fewer connections than its program waits for - kept again by the
+    /// control thread (`keep_again`, accept-keep-1).
+    unkept: bool,
 }
 
 /// A TCP connection's other half: the channel to its program. (Which
@@ -716,6 +747,9 @@ struct Shared {
     /// INFO's count of an interface's frames in beside the control
     /// thread's own.
     frames_in: [AtomicU64; CARDS_MAX],
+    /// A socket or listener is `unkept`: the control thread keeps it
+    /// again (`keep_again`).
+    unkept: core::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -842,25 +876,40 @@ struct Service {
     hosts: Option<taaj::net::HostsFile>,
     /// Asked to end (RESTART, K59's test): after this turn.
     ending: bool,
+    /// When the sockets and listeners whose keeps failed are next kept
+    /// again (`keep_again`).
+    keep_again_at: u64,
     /// The requests it died serving (K148).
     crashes: Option<servicefile::crashes::Crashes<'static>>,
 }
 
 /// Socket `socket` left in the hold (K59): under its port, whether it is
 /// IPv6's, and its channel.
-fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
-    if let Some(hold) = hold {
-        hold.keep(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six)], &[socket.channel]);
+/// One whose channel could not be copied is `unkept`, and kept again
+/// later (accept-keep-1).
+fn keep_socket(shared: &Shared, socket: &mut Socket) {
+    if let Some(hold) = shared.hold.as_ref() {
+        socket.unkept = !hold.keep_checked(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six)], &[socket.channel]);
+        if socket.unkept {
+            shared.unkept.store(true, Ordering::Relaxed);
+        }
     }
 }
 
 /// Listener `listener` left in the hold (K59): under its port, whether
 /// it is IPv6's and how many connections its program will take, and its
-/// channel. Kept again whenever that number changes.
-fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
-    if let Some(hold) = hold {
+/// channel. Kept again whenever that number changes - under the
+/// listeners' lock, so the keeps go in the order the number changed. One
+/// whose channel could not be copied is `unkept`, and kept again later
+/// (accept-keep-1); one init's queue had no room for is owed by the hold,
+/// sent later in order, and before this service ends (`settle_owed`).
+fn keep_listener(shared: &Shared, listener: &mut Listener) {
+    if let Some(hold) = shared.hold.as_ref() {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
-        hold.keep(&alloc::format!("listen.{}", listener.port), &[u8::from(listener.six), a, b, c, d], &[listener.channel]);
+        listener.unkept = !hold.keep_checked(&alloc::format!("listen.{}", listener.port), &[u8::from(listener.six), a, b, c, d], &[listener.channel]);
+        if listener.unkept {
+            shared.unkept.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1067,6 +1116,34 @@ impl Service {
         }
     }
 
+    /// The sockets and listeners whose keeps failed (`unkept`) kept
+    /// again, every KEEP_AGAIN_EVERY ticks while any is (accept-keep-1).
+    /// Before, the failure was said and forgotten: the hold's record of a
+    /// listener stayed behind its count until the count changed again,
+    /// and a restart meanwhile handed its program fewer connections than
+    /// it waited for; a socket's was not kept at all.
+    fn keep_again(&mut self, now: u64) {
+        if now < self.keep_again_at || !self.shared.unkept.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        self.keep_again_at = now + KEEP_AGAIN_EVERY;
+        for socket in self.sockets.iter_mut().flatten().filter(|socket| socket.unkept) {
+            keep_socket(&self.shared, socket);
+        }
+        for listener in self.shared.listeners.lock().iter_mut().flatten().filter(|listener| listener.unkept) {
+            keep_listener(&self.shared, listener);
+        }
+    }
+
+    /// When `keep_again` is next due, if a keep failed.
+    fn keep_again_due(&self) -> u64 {
+        if self.shared.unkept.load(Ordering::Relaxed) {
+            self.keep_again_at
+        } else {
+            u64::MAX
+        }
+    }
+
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
             forget(self.shared.hold.as_ref(), "udp", socket.port);
@@ -1104,7 +1181,7 @@ impl Service {
                     let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
                     match self.sockets.iter().position(Option::is_none).filter(|_| free) {
                         Some(slot) => {
-                            let socket = Socket { port, channel, six: six == 1 };
+                            let socket = Socket { port, channel, six: six == 1, unkept: false };
                             self.sockets[slot] = Some(socket);
                             sockets += 1;
                             true
@@ -1117,7 +1194,7 @@ impl Service {
                     let slot = kept.iter().position(Option::is_none);
                     match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
                         Some(slot) => {
-                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1 };
+                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1, unkept: false };
                             kept[slot] = Some(listener);
                             listeners += 1;
                             true
@@ -1675,10 +1752,9 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        let listener = Listener { port, channel, wanted: 0, six };
         let mut listeners = self.shared.listeners.lock();
-        listeners[slot] = Some(listener);
-        keep_listener(self.shared.hold.as_ref(), &listener);
+        let listener = listeners[slot].insert(Listener { port, channel, wanted: 0, six, unkept: false });
+        keep_listener(&self.shared, listener);
         drop(listeners);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
@@ -1698,7 +1774,7 @@ impl Service {
                 }
                 if message[..length] == [protocol::LISTENER_ACCEPT] {
                     listener.wanted = listener.wanted.saturating_add(1);
-                    keep_listener(self.shared.hold.as_ref(), listener);
+                    keep_listener(&self.shared, listener);
                     drop(listeners);
                     // A connection may wait on any shard for it.
                     for bell in &self.shared.bells {
@@ -2127,7 +2203,7 @@ impl ShardThread {
                 }
             }
             if listener.wanted != wanted {
-                keep_listener(shared.hold.as_ref(), listener);
+                keep_listener(&shared, listener);
             }
         }
 
@@ -2308,9 +2384,8 @@ impl Service {
             self.next_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
             port
         };
-        let socket = Socket { port, channel, six };
-        self.sockets[slot] = Some(socket);
-        keep_socket(self.shared.hold.as_ref(), &socket);
+        let socket = self.sockets[slot].insert(Socket { port, channel, six, unkept: false });
+        keep_socket(&self.shared, socket);
         let [low, high] = port.to_le_bytes();
         answer(reply, &[protocol::OK, low, high]);
     }
@@ -2720,6 +2795,7 @@ fn main() -> i64 {
         lost: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
         loss: AtomicU8::new(0),
         frames_in: core::array::from_fn(|_| AtomicU64::new(0)),
+        unkept: core::sync::atomic::AtomicBool::new(false),
     });
     if shared.bells.len() < SHARDS {
         println!("[net] no channels for its threads' doorbells");
@@ -2762,6 +2838,7 @@ fn main() -> i64 {
         hot_slots: [None; HOTPLUGS],
         hosts: None,
         ending: false,
+        keep_again_at: 0,
         crashes: taaj::crash_record().map(|(crashes, died)| {
             if let Some((hash, deaths)) = died {
                 println!("[net] the last one died serving a request ({hash:016x}), its death number {deaths}");
@@ -2998,7 +3075,9 @@ fn main() -> i64 {
             hold.flush_owed();
         }
         let forgets = service.shared.hold.as_ref().and_then(Hold::owed_deadline).unwrap_or(u64::MAX);
-        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next).min(forgets) };
+        // And the keeps that failed (accept-keep-1).
+        service.keep_again(now);
+        let deadline = if service.stack.has_looped() || !asleep { now } else { service.next_timer().min(usb_next).min(forgets).min(service.keep_again_due()) };
         let waited = taaj::port_wait(port, &mut keys, Some(deadline));
         for f in frames.iter().flatten() {
             f.awake();
@@ -3131,6 +3210,24 @@ fn main() -> i64 {
             },
         }
         if service.ending {
+            // What init's queue had no room for sent first (accept-keep-1):
+            // owed, it ended with this process, and the next took back a
+            // listener's count from before it - lower than its program's,
+            // which then waited in accept for a connection never handed
+            // over. The keeps that failed tried once more first (a handle
+            // table full, or memory short, may have passed); and the owed
+            // list left locked, so a shard's thread lowering a count after
+            // the settle waits for the exit rather than owing a keep that
+            // ends with it (the review). Only this end: a crash, or a
+            // kill by the watchdog, still loses what is owed then.
+            service.keep_again_at = 0;
+            service.keep_again(taaj::ticks());
+            if let Some(hold) = service.shared.hold.as_ref() {
+                let left = hold.settle_owed(taaj::ticks() + END_SETTLE_WAIT, true);
+                if left > 0 {
+                    println!("[net] {left} of its hold's keeps and forgets still found no room in init's queue at its end: they end with this service");
+                }
+            }
             println!("[net] asked to end (K59's test): its sockets and listeners are in its hold");
             return 5;
         }

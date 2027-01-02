@@ -3398,6 +3398,11 @@ fn keep_all_young<S: Store>(service: &mut Service<S>) {
 /// Before a clean stop (fs-pages-1's review): the keeps and forgets
 /// still owed sent again a tick apart, until none is owed or half a
 /// second has gone - the stop does not wait longer for init than that.
+/// Then, in what is left of that half second, those the hold itself owes
+/// (accept-keep-1): the watches', the live queries', the power channel's
+/// and the served tree's keeps (`Hold::keep`), which init's queue had no
+/// room for - before, they ended with the process, and the next service
+/// took back their records as they were before them.
 fn keeps_out_before_stop<S: Store>(service: &mut Service<S>) {
     let until = taaj::ticks() + abi::TICKS_PER_SECOND / 2;
     while !service.owed.is_empty() && service.hold.is_some() {
@@ -3406,6 +3411,12 @@ fn keeps_out_before_stop<S: Store>(service: &mut Service<S>) {
             break;
         }
         taaj::sleep(1);
+    }
+    if let Some(hold) = service.hold.as_ref() {
+        let left = hold.settle_owed(until, false);
+        if left > 0 {
+            println!("[{}] stopping: {left} of its hold's keeps and forgets still found no room in init's queue; they end with this service", service.name);
+        }
     }
 }
 

@@ -307,6 +307,32 @@ impl<P> Owed<P> {
         }
         done
     }
+
+    /// Everything owed sent before the service ends (accept-keep-1):
+    /// flushed, and while any still waits, `wait_room` - false once the
+    /// caller's limit has passed - then flushed again; not `flush`'s
+    /// backoff, as nothing comes back later to try again. What is still
+    /// owed then ends with the process: a keep lost leaves keeper the
+    /// record before it, so the count a restarted network service takes
+    /// back is lower than its program's (a connection asked for is never
+    /// handed over). Whether nothing is left owed; each keep's payload
+    /// given back, as `flush` gives them. `wait_room` is told whether the
+    /// flush before it moved anything: one that did not, after a wait
+    /// that said there was room, must not be tried again at once (the
+    /// review: a queue said writable that still refuses would spin).
+    pub fn settle(&mut self, mut now: impl FnMut() -> u64, mut send: impl FnMut(&str, &Op<P>) -> Try, mut wait_room: impl FnMut(bool) -> bool) -> (bool, Vec<(bool, P)>) {
+        let mut done = Vec::new();
+        loop {
+            let before = self.len();
+            done.extend(self.flush(now(), &mut send));
+            if self.is_empty() {
+                return (true, done);
+            }
+            if !wait_room(self.len() < before) {
+                return (false, done);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -675,6 +701,115 @@ mod tests {
             true
         });
         assert!(sent);
+    }
+
+    /// A service's keeps of one record's count through its hold, as
+    /// `Hold::put` makes them: sent if nothing is owed and init has room,
+    /// else owed in place of the one owed before.
+    fn keep_count(owed: &mut Owed<u32>, keeper: &mut Keeper, name: &str, count: u32) {
+        let mut send = |name: &str, op: &Op<u32>| match op {
+            Op::Keep(count) => keeper.offer(&(true, String::from(name), *count)),
+            Op::Forget => keeper.offer(&(false, String::from(name), 0)),
+        };
+        assert!(owed.flush(0, &mut send).iter().all(|&(sent, _)| sent));
+        if owed.is_empty() && send(name, &Op::Keep(count)) == Try::Sent {
+            return;
+        }
+        assert!(owed.owe(name, Op::Keep(count), 1, 0).is_ok());
+    }
+
+    /// accept-keep-1: a listener's count raised eight times while init's
+    /// queue (two here) is full, then the service ends. Without a settle
+    /// the keeps owed end with it, and keeper's record is the count two
+    /// asks in - six connections the program asked for are never handed
+    /// over after the restart. Settled, keeper ends with the count.
+    #[test]
+    fn an_end_settles_what_is_owed_or_its_count_is_lost() {
+        let asks = |owed: &mut Owed<u32>, keeper: &mut Keeper| {
+            for count in 1..=8 {
+                keep_count(owed, keeper, "listen.80", count);
+            }
+        };
+        // Before: the process ends with its owed list.
+        let mut keeper = Keeper::new(2);
+        let mut owed = Owed::new();
+        asks(&mut owed, &mut keeper);
+        assert_eq!(owed.owed("listen.80"), Some(&Op::Keep(8)));
+        drop(owed);
+        keeper.file(usize::MAX);
+        assert_eq!(keeper.kept.get("listen.80"), Some(&2), "the count kept is behind the program's");
+        // Now: settled, keeper filing one each wait for room.
+        let mut keeper = Keeper::new(2);
+        let mut owed = Owed::new();
+        asks(&mut owed, &mut keeper);
+        let keeper = core::cell::RefCell::new(keeper);
+        let mut waits = 0;
+        let (all, done) = owed.settle(
+            || 5,
+            |name, op| match op {
+                Op::Keep(count) => keeper.borrow_mut().offer(&(true, String::from(name), *count)),
+                Op::Forget => keeper.borrow_mut().offer(&(false, String::from(name), 0)),
+            },
+            |moved| {
+                assert!(!moved, "init's queue full: nothing moved before the wait");
+                waits += 1;
+                keeper.borrow_mut().file(1);
+                true
+            },
+        );
+        assert!(all && owed.is_empty());
+        assert_eq!(done, [(true, 8)], "the newest count alone, sent");
+        assert_eq!(waits, 1);
+        let mut keeper = keeper.into_inner();
+        keeper.file(usize::MAX);
+        assert_eq!(keeper.kept.get("listen.80"), Some(&8));
+    }
+
+    /// The limit passed with init's queue still full: nothing sent, the
+    /// keep given back unsent (its handle copies the caller's to close),
+    /// and said to be still owed. One refused for good is dropped, not
+    /// waited for.
+    #[test]
+    fn a_settle_stops_at_its_limit_and_drops_what_is_refused_for_good() {
+        let mut owed: Owed<u32> = Owed::new();
+        assert_eq!(owed.owe("listen.80", Op::Keep(3), 1, 0), Ok(None));
+        let mut waits = 0;
+        let (all, done) = owed.settle(|| 1, |_, _| Try::Full, |moved| {
+            assert!(!moved);
+            waits += 1;
+            waits < 3
+        });
+        assert!(!all);
+        assert_eq!(waits, 3);
+        assert!(done.is_empty());
+        assert_eq!(owed.owed("listen.80"), Some(&Op::Keep(3)), "still owed: the caller says so");
+        assert_eq!(owed.owe("udp.53", Op::Forget, 0, 0), Ok(None));
+        let (all, done) = owed.settle(|| 2, |_, _| Try::Failed, |_| panic!("waited after a refusal for good"));
+        assert!(all && owed.is_empty());
+        assert_eq!(done, [(false, 3)]);
+        // Two owed, room for one: the wait is told the flush moved one.
+        assert_eq!(owed.owe("a", Op::Keep(1), 0, 0), Ok(None));
+        assert_eq!(owed.owe("b", Op::Keep(2), 0, 0), Ok(None));
+        let room = core::cell::Cell::new(1);
+        let mut told = vec![];
+        let (all, done) = owed.settle(
+            || 3,
+            |_, _| {
+                if room.get() == 0 {
+                    return Try::Full;
+                }
+                room.set(room.get() - 1);
+                Try::Sent
+            },
+            |moved| {
+                told.push(moved);
+                room.set(1);
+                true
+            },
+        );
+        assert_eq!(told, [true]);
+        assert!(all && owed.is_empty());
+        assert_eq!(done, [(true, 1), (true, 2)]);
     }
 
     /// The kernel's wait gives the lowest ready: with the list rotated
