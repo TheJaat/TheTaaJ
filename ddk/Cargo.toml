@@ -1,0 +1,20 @@
+[package]
+name = "taaj-ddk"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's driver development kit (ddk-1): a packaged driver's device, registers, interrupt, DMA, virtqueues and clients - unstable, 0.x"
+publish = false
+
+[lib]
+name = "taaj_ddk"
+path = "src/lib.rs"
+
+[dependencies]
+abi = { path = "../kernel/abi" }
+taaj = { package = "user", path = "../user", optional = true }
+virtio = { path = "../virtio" }
+
+[features]
+# The runtime: everything but the host tests of the pure parts.
+default = ["rt"]
+rt = ["dep:taaj"]

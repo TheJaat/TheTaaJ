@@ -207,6 +207,19 @@ pub fn wired_only_pin(handle: Handle) -> Option<u8> {
     (1..=4).contains(&pin).then_some(pin)
 }
 
+/// What an IOMMU confines of the device now (ddk-1, abi::device::
+/// CONFINED): `CONFINED_DMA` and `CONFINED_INTERRUPTS` bits; 0 if the
+/// kernel cannot say, or is a kernel before ddk-1 (an unknown op).
+pub fn confined(handle: Handle) -> u64 {
+    device(handle, op::CONFINED, 0, 0).unwrap_or(0)
+}
+
+/// Lowers the device's DMA budget to `pages`, for every holder, for good
+/// (ddk-1, abi::device::DMA_LIMIT): never raises it.
+pub fn dma_limit(handle: Handle, pages: u64) -> Result<(), Error> {
+    device(handle, op::DMA_LIMIT, pages, 0).map(|_| ())
+}
+
 /// Whether the device's DMA sees the CPUs' caches (K164). If not, its
 /// driver makes its DMA memory agree with them around each transfer
 /// (`dma_sync`, or `sync_through` and `sync_physical`). A kernel that

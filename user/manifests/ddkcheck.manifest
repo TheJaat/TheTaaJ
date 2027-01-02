@@ -1,0 +1,7 @@
+# ddkcheck: the packaged drivers' harness's client (ddk-1): `drivers` to
+# open a packaged driver and send it its declaration's test request,
+# `drivers.admin` to list, kill and restart drivers and to make a device
+# lie - the harness's alone, the shell's. Started by `drivers` as the
+# escape probe, it is given no names at all.
+uses drivers
+uses drivers.admin

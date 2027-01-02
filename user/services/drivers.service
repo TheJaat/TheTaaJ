@@ -1,0 +1,27 @@
+# The packaged drivers' manager (ddk-1, docs/design/ddk.md): a third
+# party's driver for a device no row of the device table takes, from a
+# signed package - its program in /system/bin, its declaration in
+# /system/drivers. It starts each driver with no names, only for a
+# device an IOMMU confines, watches it and starts it again; its
+# clients wait meanwhile. init sends it the devices (below) before it
+# starts, as i2chid's controllers.
+when packaged-devices
+# Its clients (0): OPEN NAME - a packaged driver's requests channel.
+grant drivers.in receive
+# Its administrator (1): the shell and ddkcheck - list, kill, restart,
+# and the harness's lying device and escape probe.
+grant drivers.admin.in receive
+# The devices (2), a message each from init.
+grant drivers.devices.rx receive
+# The requests it died serving (K148), then its hold (K146): each
+# device's DMA memory and requests channel, and each driver's process,
+# kept across its own restart.
+grant crashes read write
+grant hold send receive
+# Its names (5): init, to start drivers; files and packages, to read
+# the declarations and programs in /system through the packages service
+# alone.
+grant names send
+uses init files packages
+serves drivers drivers.out send
+serves drivers.admin drivers.admin.out send

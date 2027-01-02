@@ -402,11 +402,15 @@ def library_manifest(text, crate):
 
 
 def copy_crates(root, out):
-    """rust/crates/: user's library and every crate it reaches, by path,
-    with the tree's layout (their manifests' paths stay right)."""
+    """rust/crates/: user's library, the DDK's crate, and every crate they
+    reach, by path, with the tree's layout (their manifests' paths stay
+    right)."""
     kept = library_deps(root)
     crates, todo = {"user"}, [os.path.normpath(os.path.join("user", spec)) for spec in
                               [re.search(r'path = "([^"]+)"', line).group(1) for _, line in kept]]
+    # The driver development kit (ddk-1): rust/crates/ddk, beside the
+    # runtime it is built on, its manifest's paths as in the tree.
+    todo.append("ddk")
     while todo:
         crate = todo.pop()
         if crate in crates:
@@ -632,6 +636,18 @@ def tarball(out, name, epoch, destination):
                     tar.addfile(info, file)
 
 
+def ddk_version(root):
+    """The DDK's 0.y: ddk/Cargo.toml's version, which must be
+    abi::ddk's VERSION_MAJOR.VERSION_MINOR (the START message's)."""
+    version = tomllib.loads((root / "ddk" / "Cargo.toml").read_text())["package"]["version"]
+    major, minor = version.split(".")[:2]
+    abi = (root / "kernel" / "abi" / "src" / "lib.rs").read_text()
+    found = re.search(r"pub mod ddk \{.*?VERSION_MAJOR: u8 = (\d+);.*?VERSION_MINOR: u8 = (\d+);", abi, re.S)
+    if not found or (found.group(1), found.group(2)) != (major, minor):
+        raise Stop(f"ddk/Cargo.toml says {major}.{minor}, abi::ddk's VERSION another")
+    return f"{major}.{minor}"
+
+
 def main():
     parser = argparse.ArgumentParser()
     for option in ("root", "out", "iso", "disk", "pkgtool", "tfstool", "commit", "epoch", "os-version", "programs",
@@ -662,7 +678,7 @@ def main():
     (sdk / "VERSION").write_text(
         "# What this SDK is (docs/sdk.md): one 'key value' a line.\n"
         f"sdk {sdk_version}\nos {args.os_version}\ncommit {args.commit}\ntoolkit {toolkit}\ntaajui {taajui}\n"
-        f"rustc {rustc}\nhost {HOST}\ncpus {' '.join(CPUS)}\nrun x86_64\n")
+        f"rustc {rustc}\nhost {HOST}\ncpus {' '.join(CPUS)}\nrun x86_64\nddk {ddk_version(root)}\n")
 
     # The tools.
     copy(root / "sdk" / "taaj-sdk", sdk / "bin" / "taaj-sdk", 0o755)
@@ -703,6 +719,7 @@ def main():
     # Docs, samples, licences.
     copy(root / "docs" / "sdk.md", sdk / "docs" / "sdk.md", 0o644)
     copy(root / "docs" / "app-guide.md", sdk / "docs" / "app-guide.md", 0o644)
+    copy(root / "docs" / "ddk.md", sdk / "docs" / "ddk.md", 0o644)
     samples(root, sdk, {"@SDK@": sdk_version, "@TOOLKIT@": toolkit, "@TAAJUI@": taajui, "@RUSTC@": rustc})
     for source, target in LICENCES:
         copy(root / source, sdk / "licenses" / target, 0o644)

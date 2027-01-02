@@ -37,8 +37,12 @@ pub const BIN: &str = "system/bin";
 pub const GRANTS: &str = "taaj:grants";
 
 /// The names a package's program may be given, sorted: a user's
-/// program's (`developer::ALLOWED`), and `packages` - /system, read-only.
-pub const ALLOWED: [&str; 11] = ["audio", "dev", "files", "files.look", "init", "net", "packages", "proc", "tmp", "tmp.look", "windows"];
+/// program's (`developer::ALLOWED`), `packages` - /system, read-only -
+/// and `drivers` (ddk-1): the packaged drivers' manager's clients'
+/// channel, which opens a packaged driver's requests channel by name and
+/// does nothing else (its administration is `drivers.admin`, never a
+/// package's).
+pub const ALLOWED: [&str; 12] = ["audio", "dev", "drivers", "files", "files.look", "init", "net", "packages", "proc", "tmp", "tmp.look", "windows"];
 
 /// The most names one package's program may ask for.
 pub const USES_MAX: usize = crate::developer::USES_MAX;
@@ -109,12 +113,13 @@ mod tests {
             assert_eq!(allowed(name), Some(name));
         }
         assert_eq!(allowed("packages"), Some("packages"));
-        assert_eq!(ALLOWED.len(), crate::developer::ALLOWED.len() + 1);
+        assert_eq!(allowed("drivers"), Some("drivers"));
+        assert_eq!(ALLOWED.len(), crate::developer::ALLOWED.len() + 2);
     }
 
     #[test]
     fn nothing_that_administers() {
-        for name in ["mnt", "disk", "disk.look", "keyring.admin", "net.admin", "settings", "files.unlock", "windows.sessions", "keys", "display", "system", "init.power", "registry", "swap", ""] {
+        for name in ["mnt", "disk", "disk.look", "keyring.admin", "net.admin", "settings", "files.unlock", "windows.sessions", "keys", "display", "system", "init.power", "registry", "swap", "drivers.admin", ""] {
             assert_eq!(allowed(name), None, "{name}");
             assert_eq!(uses(&[(name, name)]), Err(name));
         }

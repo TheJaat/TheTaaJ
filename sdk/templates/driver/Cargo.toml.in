@@ -1,0 +1,36 @@
+[package]
+name = "@NAME@"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# A workspace of its own: no Cargo workspace above the project takes it in.
+[workspace]
+
+[dependencies]
+# The driver development kit (0.x: unstable - docs/ddk.md in the SDK),
+# and through it TheTaaJ's runtime (`taaj_ddk::rt`). .taaj-sdk is a link
+# to the SDK that runs `taaj-sdk driver build`, made by it.
+taaj-ddk = { path = ".taaj-sdk/rust/crates/ddk" }
+
+[[bin]]
+name = "@NAME@"
+path = "src/bin/@NAME@.rs"
+
+[[bin]]
+name = "@NAME@-read"
+path = "src/bin/@NAME@-read.rs"
+
+# As TheTaaJ's own programs: no unwinding, small, one unit, stripped.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.release.package.crypto]
+opt-level = 3

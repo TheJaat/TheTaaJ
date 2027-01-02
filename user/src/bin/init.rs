@@ -2392,6 +2392,13 @@ fn main() -> i64 {
     // Intel's Serial IO I2C controllers (i2c-hid-1, K220): each with its
     // device handle, sent to each `i2chid` that is started.
     let mut i2c_controllers: Vec<(PciDeviceInfo, Handle)> = Vec::new();
+    // The PCI functions no row of the device table takes, of a class a
+    // third party's driver may have (ddk-1, devices::packaged::offered):
+    // each with its device handle, sent to `drivers`, the packaged
+    // drivers' manager, which starts a signed package's driver for one
+    // if a declaration in /system matches it. Never routed: a packaged
+    // driver has MSI or MSI-X, never a shared wired line.
+    let mut unclaimed: Vec<(PciDeviceInfo, Handle)> = Vec::new();
     // How the machine is switched off: its description and handles
     // (abi::power), for `power`.
     // (Up to 8 handles: with the power button, K15, the event ports and
@@ -2565,6 +2572,13 @@ fn main() -> i64 {
                     }
                 },
                 (Some((_, kind, _)), _) => taken.give_back(kind),
+                // No row's: a packaged driver's, perhaps (ddk-1) - the
+                // system's classes never (bridges, displays, disks, USB,
+                // the platform's own devices).
+                (None, 1) if devices::for_pci(&pci).is_none() && devices::packaged::offered(&pci) && unclaimed.len() < devices::packaged::DEVICES_MAX => {
+                    unclaimed.push((info, handles[0]));
+                    used = true;
+                }
                 _ => {}
             }
         } else if (message, count) == (&b"log"[..], 1) {
@@ -3040,6 +3054,13 @@ fn main() -> i64 {
     // The I2C controllers, to i2chid (i2c-hid-1): one message each, as
     // hid's devices.
     let Ok((i2chid_devices_tx, i2chid_devices_rx)) = keeper.pair("i2chid.devices.tx") else { return 2 };
+    // The packaged drivers' manager (ddk-1): the devices no row takes, a
+    // message each, as i2chid's; its clients' channel ("drivers": OPEN a
+    // packaged driver by name) and its administrator's ("drivers.admin":
+    // the shell's and ddkcheck's).
+    let Ok((drivers_devices_tx, drivers_devices_rx)) = keeper.pair("drivers.devices.tx") else { return 2 };
+    let Ok((drivers_in, drivers_out)) = keeper.pair("drivers") else { return 2 };
+    let Ok((drivers_admin_in, drivers_admin_out)) = keeper.pair("drivers.admin") else { return 2 };
     let Ok((hid_ping_tx, hid_ping_rx)) = keeper.pair("hid.ping.tx") else { return 2 };
     let Ok((display_tx, display_rx)) = keeper.pair("display.tx") else { return 2 };
     // With a screen, the keyboard drivers' keys go to the window server,
@@ -3456,7 +3477,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 189] = [
+    let named: [(&str, Handle); 194] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3560,6 +3581,11 @@ fn main() -> i64 {
         ("net.ssh.out", net_ssh_out),
         ("hid.devices.rx", hid_devices_rx),
         ("i2chid.devices.rx", i2chid_devices_rx),
+        ("drivers.devices.rx", drivers_devices_rx),
+        ("drivers.in", drivers_in),
+        ("drivers.out", drivers_out),
+        ("drivers.admin.in", drivers_admin_in),
+        ("drivers.admin.out", drivers_admin_out),
         ("hid.ping.rx", hid_ping_rx),
         ("hid.ping.tx", hid_ping_tx),
         ("shell.keys.in", shell_keys_in),
@@ -3751,6 +3777,8 @@ fn main() -> i64 {
         "card" => cards[0].is_some(),
         "inputs" => has_inputs,
         "i2c" => !i2c_controllers.is_empty(),
+        // A device a packaged driver may take (ddk-1).
+        "packaged-devices" => !unclaimed.is_empty(),
         "ps2" => PS2_KEYBOARD,
         "power" => power.is_some(),
         // Its firmware is ACPI's (platform-dev-1): power runs the AML.
@@ -4052,8 +4080,13 @@ fn main() -> i64 {
                 // write.
                 let mut copies = [0u64; 3];
                 let mut made = 0;
-                for &handle in &handles[..*count] {
-                    match taaj::duplicate(handle, READ | WRITE | TRANSFER) {
+                for (n, &handle) in handles[..*count].iter().enumerate() {
+                    // The device's handle without WRITE (ddk-1): the
+                    // kernel keeps ROUTE and CONFIG_WINDOW to a handle
+                    // with it (init's own, and usb's). Its DMA memory
+                    // keeps WRITE.
+                    let rights = if n == 0 { READ | TRANSFER } else { READ | WRITE | TRANSFER };
+                    match taaj::duplicate(handle, rights) {
                         Ok(copy) => {
                             copies[made] = copy;
                             made += 1;
@@ -4083,8 +4116,31 @@ fn main() -> i64 {
                 }
             }
             for (info, device) in &i2c_controllers {
-                if let Ok(copy) = taaj::duplicate(*device, READ | WRITE | TRANSFER) {
+                // Without WRITE, as hid's devices above (ddk-1).
+                if let Ok(copy) = taaj::duplicate(*device, READ | TRANSFER) {
                     if taaj::send(i2chid_devices_tx, &info.to_bytes(), &[copy]).is_err() {
+                        let _ = taaj::close(copy);
+                    }
+                }
+            }
+        }
+        // The packaged drivers' manager (ddk-1), as i2chid's controllers:
+        // what an earlier one left unread thrown away, then each device's
+        // description with a copy of its handle - READ, DUPLICATE (it
+        // copies it for each driver it starts) and TRANSFER; never WRITE,
+        // so neither it nor a driver can ROUTE or make a window.
+        if service.name == "drivers" {
+            let mut stale = alloc::vec![0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            while let Ok(Some(_)) = taaj::poll(&[drivers_devices_rx]) {
+                let Ok((_, count)) = taaj::receive(drivers_devices_rx, &mut stale, &mut handles) else { break };
+                for &handle in &handles[..count] {
+                    let _ = taaj::close(handle);
+                }
+            }
+            for (info, device) in &unclaimed {
+                if let Ok(copy) = taaj::duplicate(*device, READ | DUPLICATE | TRANSFER) {
+                    if taaj::send(drivers_devices_tx, &info.to_bytes(), &[copy]).is_err() {
                         let _ = taaj::close(copy);
                     }
                 }

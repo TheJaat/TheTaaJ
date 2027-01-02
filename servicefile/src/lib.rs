@@ -165,6 +165,9 @@ pub const FACTS: &[&str] = &[
     // An I2C controller a laptop's touchpad may be on: Intel's Serial IO
     // (i2c-hid-1, K220).
     "i2c",
+    // A PCI function no row of the device table takes, of a class a
+    // third party's packaged driver may have (ddk-1): for `drivers`.
+    "packaged-devices",
     // A PS/2 keyboard (the PC).
     "ps2",
     // A way to switch the machine off.

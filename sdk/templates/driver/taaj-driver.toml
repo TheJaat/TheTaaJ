@@ -1,0 +1,25 @@
+# @NAME@: a TheTaaJ packaged driver (taaj-sdk driver new). docs/ddk.md in
+# the SDK says every key.
+[driver]
+name = "@NAME@"
+version = "0.1.0"
+summary = "@NAME@, a virtio entropy source's driver"
+# The DDK it is written for: 0.y must be this SDK's exactly (unstable).
+ddk = "@DDK@"
+# Which devices it drives: QEMU's virtio-rng-pci, modern (1 to 4 lines:
+# pci-ids VENDOR DEVICE, pci-class C S I, pci-subclass C S).
+match = ["pci-ids 1af4 1044"]
+# Pages of DMA memory, asked once per device (1 to 64).
+dma = 4
+# Seconds one request may take the device (1 to 10).
+timeout = 1
+# The request the harness sends (hex bytes, the first its op, 0x10 or
+# more): READ 32 bytes.
+test = "10 20"
+# A client in the same package (optional): `@NAME@-read N`.
+client = "@NAME@-read"
+
+[device]
+# What `taaj-sdk driver run` and `driver test` give QEMU
+# (disable-legacy=on,iommu_platform=on are added).
+qemu = "virtio-rng-pci"

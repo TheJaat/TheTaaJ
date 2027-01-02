@@ -38,7 +38,9 @@ use crate::{println, Handle};
 /// - `mnt.release` (installer-gui-1, review round 2's S-a): mnt lets go
 ///   of one of those disks and stops mounting it - given only to the
 ///   installers; a user with it could hide another disk from /mnt.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release"];
+/// - `drivers.admin` (ddk-1): stops and starts the packaged drivers, and
+///   makes their devices lie - the harness's, an administrator's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

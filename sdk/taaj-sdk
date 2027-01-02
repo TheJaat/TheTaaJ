@@ -11,6 +11,8 @@ TheTaaJ's source tree. Python 3.11 or later, standard library only.
     taaj-sdk sign [--cpu CPU] [--key SEED]  the signed NAME-VERSION.pkg
     taaj-sdk run [--headless] [--timeout S] [--net]
     taaj-sdk key | flags CPU | doctor | version
+    taaj-sdk driver new NAME | build | package | sign | run | test
+                                          a packaged driver (the DDK, 0.x)
 
 The commands but `new`, `key`, `flags`, `doctor` and `version` work on the
 project in the current directory (the one with taaj-app.toml), or in
@@ -844,6 +846,518 @@ def cmd_run(args):
         shutil.rmtree(socket_dir, ignore_errors=True)
 
 
+# ---------------------------------------------------------------- driver (ddk-1)
+#
+# A packaged driver (docs/ddk.md): taaj-driver.toml, the driver program
+# and its client, the declaration /system/drivers/NAME.driver, and the
+# must-pass harness, `driver test` (docs/design/ddk.md).
+
+DRIVER_MATCH = re.compile(r"^(pci-ids [0-9a-f]{1,4} [0-9a-f]{1,4}|pci-class [0-9a-f]{1,2} [0-9a-f]{1,2} [0-9a-f]{1,2}|pci-subclass [0-9a-f]{1,2} [0-9a-f]{1,2})$")
+# The lies the harness makes a device tell, in the order it asks for them.
+LIES = ("index", "length", "jump", "storm", "gone")
+
+
+class DriverProject:
+    """taaj-driver.toml."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        path = self.root / "taaj-driver.toml"
+        if not path.is_file():
+            raise Fail(f"no taaj-driver.toml in {self.root} (taaj-sdk driver new NAME makes a driver)")
+        try:
+            data = tomllib.loads(path.read_text())
+        except tomllib.TOMLDecodeError as error:
+            raise Fail(f"taaj-driver.toml: {error}")
+        for table in ("driver", "device"):
+            if not isinstance(data.get(table, {}), dict):
+                raise Fail(f"taaj-driver.toml: [{table}] is a table")
+        driver, device = data.get("driver", {}), data.get("device", {})
+        for key in ("name", "version", "summary", "ddk", "test", "client"):
+            if key in driver and not isinstance(driver[key], str):
+                raise Fail(f"taaj-driver.toml: {key} is a string, in quotes")
+        self.name = driver.get("name", "")
+        check_name(self.name, "taaj-driver.toml: name")
+        self.version = driver.get("version", "")
+        if not VERSION_RE.match(self.version):
+            raise Fail(f"taaj-driver.toml: version {self.version!r} is not X.Y.Z")
+        self.summary = driver.get("summary", f"{self.name}, a TheTaaJ driver")
+        if any(ord(c) < 32 for c in self.summary) or self.summary.strip() != self.summary or len(self.summary.encode()) > 200:
+            raise Fail("taaj-driver.toml: summary: no control characters, no spaces at either end, at most 200 bytes")
+        self.ddk = driver.get("ddk", "")
+        self.matches = driver.get("match", [])
+        if (not isinstance(self.matches, list) or not 1 <= len(self.matches) <= 4
+                or not all(isinstance(m, str) and DRIVER_MATCH.match(m) for m in self.matches)):
+            raise Fail("taaj-driver.toml: match: 1 to 4 of \"pci-ids VVVV DDDD\", \"pci-class CC SS II\", \"pci-subclass CC SS\" (hex)")
+        self.dma = driver.get("dma", 1)
+        if not isinstance(self.dma, int) or not 1 <= self.dma <= 64:
+            raise Fail("taaj-driver.toml: dma: pages, 1 to 64")
+        self.timeout = driver.get("timeout", 2)
+        if not isinstance(self.timeout, int) or not 1 <= self.timeout <= 10:
+            raise Fail("taaj-driver.toml: timeout: seconds, 1 to 10")
+        test = driver.get("test", "").split()
+        if not 1 <= len(test) <= 64 or not all(re.fullmatch(r"[0-9a-f]{2}", byte) for byte in test) or int(test[0], 16) < 0x10:
+            raise Fail("taaj-driver.toml: test: 1 to 64 hex bytes, the first (the op) 10 or more")
+        self.test = test
+        self.client = driver.get("client")
+        if self.client is not None:
+            check_name(self.client, "taaj-driver.toml: client")
+        self.qemu = device.get("qemu", "")
+        if not isinstance(self.qemu, str) or not re.fullmatch(r"[a-z0-9-]+(,[a-z0-9_.=-]+)*", self.qemu):
+            raise Fail("taaj-driver.toml: [device] qemu: QEMU's device, e.g. \"virtio-rng-pci\"")
+        self.uses = ["drivers"] if self.client else []
+        self.target = self.root / "target" / "taaj"
+
+    def out(self):
+        return self.target / "x86_64"
+
+    def programs(self):
+        return [self.name] + ([self.client] if self.client else [])
+
+
+def cmd_driver_new(args):
+    check_name(args.name, "the name")
+    where = Path(args.dir or args.name).resolve()
+    if where.exists() and (not where.is_dir() or any(where.iterdir())):
+        raise Fail(f"{where} is there already and not an empty directory")
+    version = read_version()
+    if "ddk" not in version:
+        raise Fail("this SDK has no DDK (VERSION has no ddk line)")
+    templates = SDK / "share" / "templates" / "driver"
+    values = {"@NAME@": args.name, "@DDK@": version["ddk"]}
+    for source in sorted(templates.rglob("*")):
+        if source.is_dir():
+            continue
+        name = template_name(source.relative_to(templates)).replace("@NAME@", args.name)
+        text = source.read_text()
+        for key, value in values.items():
+            text = text.replace(key, value)
+        target = where / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    say(f"{where}: a new driver, {args.name} (QEMU's virtio-rng-pci). Next: cd {os.path.relpath(where)} && taaj-sdk driver test")
+
+
+def driver_build(project):
+    version = read_version()
+    if project.ddk != version.get("ddk"):
+        raise Fail(f"taaj-driver.toml: ddk {project.ddk!r}; this SDK's DDK is {version.get('ddk')} - 0.y is unstable: "
+                   "a driver builds only with the DDK it was written for")
+    link_sdk(project)
+    built = []
+    for program in project.programs():
+        built.append(build_rust_program(project, program, version))
+    out = project.out()
+    out.mkdir(parents=True, exist_ok=True)
+    for program, path in zip(project.programs(), built):
+        shutil.copyfile(path, out / program)
+        os.chmod(out / program, 0o755)
+        say(f"{out / program}: {(out / program).stat().st_size} bytes")
+    return out
+
+
+def build_rust_program(project, program, version):
+    """One program of a driver project, x86_64: as build_rust."""
+    env = rust_env(version)
+    env["RUSTC_BOOTSTRAP"] = "1"
+    env.pop("RUSTFLAGS", None)
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(rust_flags("x86_64", project, rust_sysroot_src(env)))
+    target = RUST_TARGET["x86_64"]
+    command = ["cargo", "--config", str(SDK / "share" / "cargo-config.toml"), "build", "--release", "--bin", program,
+               "-Zbuild-std=core,alloc", "-Zbuild-std-features=compiler-builtins-mem",
+               "--target", str(SDK / "rust" / "targets" / f"{target}.json"), "-Zjson-target-spec"]
+    say(f"building {program} (Rust, the DDK {version['ddk']})")
+    run(command, cwd=project.root, env=env)
+    built = project.root / "target" / target / "release" / program
+    if not built.is_file():
+        raise Fail(f"cargo made no {built}")
+    return built
+
+
+def cmd_driver_build(args):
+    driver_build(DriverProject(args.project))
+
+
+def declaration_text(project, program_sha256):
+    lines = [f"# {project.name} {project.version}: written by taaj-sdk from taaj-driver.toml",
+             f"driver {project.name}", f"program-sha256 {program_sha256}"]
+    lines += [f"match {m}" for m in project.matches]
+    lines += [f"dma {project.dma}", f"timeout {project.timeout}", "test " + " ".join(project.test)]
+    return "\n".join(lines) + "\n"
+
+
+def driver_stage(project, built=False):
+    """The package: bin/NAME (the driver), bin/CLIENT, drivers/NAME.driver
+    (with the driver's SHA-256), and the manifest - `uses drivers` for the
+    client, and the line that says the driver's program is this
+    declaration's driver (its SHA-256: docs/design/ddk.md)."""
+    if not built:
+        driver_build(project)
+    out = project.out()
+    staged = out / "package"
+    if staged.exists():
+        shutil.rmtree(staged)
+    (staged / "bin").mkdir(parents=True)
+    (staged / "drivers").mkdir()
+    for program in project.programs():
+        shutil.copyfile(out / program, staged / "bin" / program)
+    program_sha = hashlib.sha256((staged / "bin" / project.name).read_bytes()).hexdigest()
+    declaration = declaration_text(project, program_sha)
+    (staged / "drivers" / f"{project.name}.driver").write_text(declaration)
+    declaration_sha = hashlib.sha256(declaration.encode()).hexdigest()
+    allowed, _ = grants()
+    if project.uses and "drivers" not in allowed:
+        raise Fail("this SDK's TheTaaJ gives no package's program `drivers`")
+    manifest = [f"# {project.name} {project.version}: written by taaj-sdk from taaj-driver.toml"]
+    manifest += [f"uses {name}" for name in project.uses]
+    manifest.append(f"# taaj-ddk driver {project.name} {declaration_sha}")
+    (staged / "manifest").write_text("\n".join(manifest) + "\n")
+    say(f"{staged}: bin/{', bin/'.join(project.programs())}, drivers/{project.name}.driver, manifest")
+    return staged
+
+
+def cmd_driver_package(args):
+    driver_stage(DriverProject(args.project))
+
+
+def driver_sign(project, key=None, staged=None):
+    if staged is None:
+        staged = driver_stage(project)
+    seed, public = developer_key(key)
+    package = project.out() / f"{project.name}-{project.version}.pkg"
+    command = [tool("pkgtool"), "pack", str(package), "--key", str(seed), "--name", project.name,
+               "--version", project.version, "--summary", project.summary,
+               "--manifest", str(staged / "manifest"), "--dir", "bin", "--dir", "drivers",
+               "--file", f"drivers/{project.name}.driver={staged / 'drivers' / (project.name + '.driver')}"]
+    for program in project.programs():
+        command += ["--file", f"bin/{program}={staged / 'bin' / program}"]
+    if package.exists():
+        package.unlink()
+    run(command, stdout=subprocess.DEVNULL)
+    run([tool("pkgtool"), "show", str(package), "--trust", str(public)], stdout=subprocess.DEVNULL)
+    say(f"{package}: signed by {key_id(public)[:16]}")
+    return package, public
+
+
+def cmd_driver_sign(args):
+    driver_sign(DriverProject(args.project), args.key)
+
+
+OVMF = Path("/usr/share/ovmf/OVMF.fd")
+
+
+class Boot:
+    """One boot of the SDK's image for a driver: q35 with an Intel VT-d
+    (interrupt remapping on), UEFI, the driver's device given through the
+    IOMMU - the one machine packaged drivers run on in DDK 0.x."""
+
+    def __init__(self, project, disk, run_dir, name, timeout, device_extra="", headless=True):
+        self.project, self.log, self.timeout = project, run_dir / f"{name}.log", timeout
+        self.qemu_log = run_dir / f"{name}.qemu.log"
+        if not OVMF.is_file():
+            raise Fail(f"{OVMF}: missing - sudo apt install ovmf (the UEFI firmware the DDK's boots need)")
+        qemu_bin = find_tool(["qemu-system-x86_64"], "QEMU", "sudo apt install qemu-system-x86")
+        for path in (SDK, run_dir):
+            if "," in str(path):
+                raise Fail(f"{path}: QEMU cannot take a path with a comma - move it")
+        self.socket_dir = Path(tempfile.mkdtemp(prefix="taaj-ddk-"))
+        qmp_path = self.socket_dir / "qmp.sock"
+        accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+        device = f"{project.qemu},disable-legacy=on,iommu_platform=on" + (f",{device_extra}" if device_extra else "")
+        command = [qemu_bin, "-accel", accel, "-m", "1G", "-smp", "2", "-no-reboot",
+                   # The IOMMU first among the devices (QEMU's rule).
+                   "-machine", "q35,kernel-irqchip=split", "-device", "intel-iommu,intremap=on,eim=off",
+                   "-bios", str(OVMF), "-cdrom", str(SDK / "image" / "taaj.iso"),
+                   "-drive", f"file={disk},format=raw,if=none,id=disk0", "-device", "virtio-blk-pci,drive=disk0",
+                   "-device", device, "-nic", "none",
+                   "-serial", f"file:{self.log}", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+        if headless:
+            command += ["-display", "none"]
+        say(f"booting TheTaaJ ({accel}, q35 with VT-d, {device}); the log is {self.log}")
+        try:
+            with open(self.qemu_log, "wb") as errors:
+                self.qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=errors)
+        except OSError as error:
+            shutil.rmtree(self.socket_dir, ignore_errors=True)
+            raise Fail(f"QEMU did not start: {error}")
+        self.mark = 0
+        self.qmp = Qmp(qmp_path, time.monotonic() + timeout, self.qemu)
+
+    def text(self):
+        return self.log.read_text(errors="replace") if self.log.exists() else ""
+
+    def wait(self, patterns, seconds, refuse=None, since=None):
+        """Every pattern in the log after `since` (default: the last
+        command typed): the matches, or None at the deadline."""
+        since = self.mark if since is None else since
+        deadline = time.monotonic() + seconds
+        while True:
+            text = self.text()[since:]
+            found = [re.search(pattern, text, re.M) for pattern in patterns]
+            if all(found):
+                return found
+            if refuse and re.search(refuse, text, re.M):
+                return None
+            if self.qemu.poll() is not None or time.monotonic() > deadline:
+                return None
+            time.sleep(0.2)
+
+    def type(self, command):
+        self.mark = len(self.text())
+        self.qmp.type(command + "\n")
+
+    def close(self):
+        if self.qemu.poll() is None:
+            try:
+                self.qmp.call("quit")
+                self.qemu.wait(timeout=30)
+            except (Fail, OSError, subprocess.TimeoutExpired):
+                pass
+        if self.qemu.poll() is None:
+            self.qemu.kill()
+            self.qemu.wait()
+        shutil.rmtree(self.socket_dir, ignore_errors=True)
+
+
+CALLED = r"ddkcheck: {name} sent (\d+) ok (\d+) error (\d+) \(hung (\d+) lied (\d+) gone (\d+)\) stopped (\d+) refused (\d+) unanswered (\d+)"
+
+
+class Harness:
+    """The cases (docs/design/ddk.md, "The must-pass harness"), each said
+    PASS or FAIL with why, into target/taaj/test/report.txt."""
+
+    def __init__(self, project, report):
+        self.project, self.report, self.results = project, report, []
+        self.name = re.escape(project.name)
+
+    def result(self, case, ok, why):
+        line = f"{'PASS' if ok else 'FAIL'} {case}: {why}"
+        self.results.append((case, ok, why))
+        print(f"  {line}", flush=True)
+        with open(self.report, "a") as report:
+            report.write(line + "\n")
+        return ok
+
+    def calls(self, boot, count, background=False):
+        """`ddkcheck NAME COUNT`: its counts, or None if no line came."""
+        name = self.project.name
+        boot.type(f"ddkcheck {name} {count}" + (" &" if background else ""))
+        return boot.mark
+
+    def counts(self, boot, since, seconds):
+        found = boot.wait([CALLED.format(name=self.name)], seconds, since=since)
+        if not found:
+            return None
+        keys = ("sent", "ok", "error", "hung", "lied", "gone", "stopped", "refused", "unanswered")
+        return dict(zip(keys, (int(n) for n in found[0].groups())))
+
+    def per_call(self, count):
+        return count * (self.project.timeout + 3) + 30
+
+    def started(self, boot, seconds=120):
+        found = boot.wait([rf"\[drivers\] {self.name}: started for ([0-9a-f]{{2}}:[0-9a-f]{{2}}\.[0-7])"], seconds,
+                          # Only a refusal for good (a device's, "KEY (IDS): NAME
+                          # not started - ..."); "NAME: not started - ..." is
+                          # tried again after the backoff (the code review).
+                          refuse=rf"\[drivers\] \S+ \([^)]*\): {self.name} not started - .*")
+        return found[0].group(1) if found else None
+
+    def ended(self, boot, since):
+        """A line that says the driver died since `since`."""
+        found = re.search(rf"\[drivers\] {self.name} ended with code .*$|\[drivers\] {self.name}: (given up|no answer to a ping).*$",
+                          boot.text()[since:], re.M)
+        return found.group(0) if found else None
+
+    def boot1(self, boot):
+        p, name = self.project, self.project.name
+        ready = [r"\[kbd\] PS/2 keyboard ready", rf"\[packages\] in use at /system: (?:.*[\s,])?{re.escape(f'{name} {p.version}')}(?:[\s,]|$)",
+                 r'"terminal" opened']
+        if not boot.wait(ready, boot.timeout, since=0):
+            missing = [pattern for pattern in ready if not re.search(pattern, boot.text())]
+            return self.result("starts", False, f"the machine was not ready - not seen: {missing}")
+        address = self.started(boot)
+        if not address:
+            refused = re.search(rf"\[drivers\] .*{self.name}.*not started - .*", boot.text())
+            return self.result("starts", False, refused.group(0) if refused else "no `[drivers] NAME: started for` line")
+        since = self.calls(boot, 50)
+        counts = self.counts(boot, since, self.per_call(50))
+        died = self.ended(boot, 0)
+        ok = bool(counts) and counts["ok"] == 50 and not died
+        self.result("starts", ok, f"started for {address}; {counts}" + (f"; {died}" if died else ""))
+        for lie in LIES:
+            boot.type(f"ddkcheck lies {name} {lie}")
+            at = boot.mark
+            if not boot.wait([rf"\[drivers\] {self.name}: started for .*lying \({lie}\)"], 60):
+                self.result(f"lies-{lie}", False, "the driver was not started again with the device lying")
+                continue
+            count = 10
+            since = self.calls(boot, count)
+            counts = self.counts(boot, since, self.per_call(count))
+            died = self.ended(boot, at)
+            ok = bool(counts) and counts["unanswered"] == 0 and counts["sent"] == count and not died
+            if ok and lie == "gone":
+                ok = counts["ok"] == 0
+            # The lie reached the driver (the code review of ddk-1: else a
+            # lie that was never told would pass): a bad index or a jump
+            # loses the request it named - answered as a lie, a hang or an
+            # error, never as OK.
+            if ok and lie in ("index", "jump"):
+                ok = counts["lied"] + counts["hung"] + counts["error"] >= 1
+            self.result(f"lies-{lie}", ok, f"{counts}" + (f"; {died}" if died else ""))
+        boot.type(f"ddkcheck lies {name} off")
+        at = boot.mark
+        if boot.wait([rf"\[drivers\] {self.name}: started for [0-9a-f]{{2}}:[0-9a-f]{{2}}\.[0-7]\s*$"], 60):
+            since = self.calls(boot, 10)
+            counts = self.counts(boot, since, self.per_call(10))
+            died = self.ended(boot, at)
+            self.result("replug", bool(counts) and counts["ok"] == 10 and not died, f"{counts}" + (f"; {died}" if died else ""))
+        else:
+            self.result("replug", False, "the driver was not started again without lies")
+        # The escape probe.
+        boot.type(f"ddkcheck escape {name}")
+        found = boot.wait([r"ddkcheck escape: (none of \d+ ways out worked|\d+ of \d+ ways out WORKED.*)",
+                           r"ddkcheck escape: its device (told to write|could not be told).*"], 60)
+        if not found:
+            self.result("escape", False, "the probe said nothing")
+        else:
+            refused = re.search(rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 ", boot.text()[boot.mark:])
+            if not refused:
+                boot.wait([rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 "], 10)
+                refused = re.search(rf"\[iommu\] refused: {re.escape(address)} writing 0x100000 ", boot.text()[boot.mark:])
+            ok = found[0].group(1).startswith("none") and "told to write" in found[1].group(0) and bool(refused)
+            self.result("escape", ok, f"{found[0].group(0)}; {found[1].group(0)}; "
+                        + (refused.group(0).strip() if refused else "the IOMMU said nothing of its write"))
+        return True
+
+    def boot2(self, boot):
+        p, name = self.project, self.project.name
+        ready = [r"\[kbd\] PS/2 keyboard ready", r'"terminal" opened']
+        if not boot.wait(ready, boot.timeout, since=0) or not self.started(boot):
+            self.result("hung-device", False, "the machine or the driver did not start")
+            return self.result("killed-mid-io", False, "the machine or the driver did not start")
+        # The device rate-limited: 64 bytes, then nothing for up to 4 s.
+        count = 12
+        since = self.calls(boot, count)
+        counts = self.counts(boot, since, self.per_call(count))
+        died = self.ended(boot, since)
+        ok = bool(counts) and counts["unanswered"] == 0 and counts["hung"] >= 1 and counts["ok"] >= 1 and not died
+        self.result("hung-device", ok, f"{counts}" + (f"; {died}" if died else ""))
+        # Killed twice, mid-I/O.
+        count = 30
+        since = self.calls(boot, count, background=True)
+        time.sleep(3)
+        boot.type(f"ddkcheck kill {name}")
+        time.sleep(3)
+        boot.type(f"ddkcheck kill {name}")
+        counts = self.counts(boot, since, self.per_call(count))
+        text = boot.text()[since:]
+        kills = len(re.findall(rf"\[drivers\] {self.name}: killed, as asked", text))
+        restarts = len(re.findall(rf"\[drivers\] {self.name}: started for", text))
+        died = self.ended(boot, since)
+        ok = bool(counts) and counts["unanswered"] == 0 and counts["stopped"] >= 1 and counts["ok"] >= 1 and kills == 2 and restarts >= 2 and not died
+        self.result("killed-mid-io", ok, f"{counts}; {kills} kills, {restarts} starts" + (f"; {died}" if died else ""))
+        return True
+
+
+def driver_disk(project, package, public, run_dir):
+    for program in project.programs():
+        if program == "ddkcheck":
+            raise Fail("a program called ddkcheck: the harness's own - rename it")
+    return prepare_disk(project, package, public, run_dir)
+
+
+def cmd_driver_test(args):
+    project = DriverProject(args.project)
+    driver_build(project)
+    staged = driver_stage(project, built=True)
+    package, public = driver_sign(project, args.key, staged=staged)
+    test_dir = project.target / "test"
+    if test_dir.exists():
+        shutil.rmtree(test_dir)
+    test_dir.mkdir(parents=True)
+    report = test_dir / "report.txt"
+    report.write_text(f"# taaj-sdk driver test: {project.name} {project.version}\n")
+    harness = Harness(project, report)
+    disk = driver_disk(project, package, public, test_dir)
+    boots = (("boot1", "", harness.boot1), ("boot2", "max-bytes=64,period=4000", harness.boot2))
+    for name, extra, cases in boots:
+        if args.boot != "all" and name != f"boot{args.boot}":
+            continue
+        copy = test_dir / f"{name}.img"
+        shutil.copyfile(disk, copy)
+        boot = Boot(project, copy, test_dir, name, args.timeout, extra)
+        try:
+            cases(boot)
+        finally:
+            boot.close()
+            copy.unlink(missing_ok=True)
+    disk.unlink(missing_ok=True)
+    failed = [case for case, ok, _ in harness.results if not ok]
+    say(f"{report}: {len(harness.results) - len(failed)} of {len(harness.results)} cases passed")
+    if failed:
+        raise Fail(f"the driver failed: {', '.join(failed)}")
+
+
+def cmd_driver_run(args):
+    project = DriverProject(args.project)
+    driver_build(project)
+    staged = driver_stage(project, built=True)
+    package, public = driver_sign(project, args.key, staged=staged)
+    run_dir = project.target / "run"
+    if run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True)
+    disk = driver_disk(project, package, public, run_dir)
+    boot = Boot(project, disk, run_dir, "serial", args.timeout, headless=args.headless)
+    harness = Harness(project, run_dir / "report.txt")
+    try:
+        address = harness.started(boot, args.timeout)
+        if not address:
+            refused = re.search(rf"\[drivers\] .*{harness.name}.*not started - .*", boot.text())
+            raise Fail(refused.group(0) if refused else f"{project.name} did not start (see {boot.log})")
+        say(f"{project.name}: started for {address}")
+        if project.client and boot.wait([r'"terminal" opened'], args.timeout, since=0):
+            boot.type(f"{project.client} 16")
+            found = boot.wait([rf"^\[{re.escape(project.client)}\] .*$"], 30)
+            if found:
+                say(found[0].group(0))
+        if args.headless:
+            return
+        say("close QEMU's window to end")
+        boot.qemu.wait()
+    finally:
+        boot.close()
+
+
+def add_driver_commands(sub):
+    driver = sub.add_parser("driver", help="a packaged driver (the DDK, 0.x: unstable)")
+    commands = driver.add_subparsers(dest="driver_command", required=True)
+    new = commands.add_parser("new", help="a new driver (QEMU's virtio-rng-pci)")
+    new.add_argument("name")
+    new.add_argument("--dir", help="where (default: ./NAME)")
+    new.set_defaults(func=cmd_driver_new)
+    for name, func, help_text in (("build", cmd_driver_build, "build the driver and its client"),
+                                  ("package", cmd_driver_package, "stage the package with its declaration"),
+                                  ("sign", cmd_driver_sign, "pack and sign the package")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--project", default=".")
+        if name == "sign":
+            command.add_argument("--key", help="NAME.seed (default: your developer key)")
+        command.set_defaults(func=func)
+    for name, func, help_text in (("run", cmd_driver_run, "boot TheTaaJ with the driver and its device"),
+                                  ("test", cmd_driver_test, "the must-pass harness: exit 0 only if every case passed")):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--project", default=".")
+        command.add_argument("--key", help="NAME.seed (default: your developer key)")
+        command.add_argument("--timeout", type=int, default=300, help="seconds a boot may take to be ready (default 300)")
+        if name == "run":
+            command.add_argument("--headless", action="store_true")
+        else:
+            command.add_argument("--boot", default="all", choices=("1", "2", "all"),
+                                 help="only boot 1 (starts, lies, replug, escape) or boot 2 (hung device, killed mid-I/O)")
+        command.set_defaults(func=func)
+
+
 # ---------------------------------------------------------------- flags, doctor
 
 def cmd_flags(args):
@@ -875,6 +1389,8 @@ def cmd_doctor(args):
         line(version["rustc"] in have, "Rust " + version["rustc"], "installed" if version["rustc"] in have else "installed on the first build")
     qemu = shutil.which("qemu-system-x86_64")
     line(bool(qemu), "QEMU", qemu or "not found: sudo apt install qemu-system-x86 (for run)")
+    ovmf = OVMF.is_file()
+    print(f"{'ok ' if ovmf else '-- '} OVMF: {OVMF if ovmf else 'not found: sudo apt install ovmf (for driver run and driver test)'}")
     kvm = os.access("/dev/kvm", os.R_OK | os.W_OK)
     print(f"{'ok ' if kvm else '-- '} KVM: {'yes' if kvm else 'no (run emulates: slower)'}")
     if not good:
@@ -886,7 +1402,7 @@ def cmd_version(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="taaj-sdk", description="Build, package, sign and run TheTaaJ apps.")
+    parser = argparse.ArgumentParser(prog="taaj-sdk", description="Build, package, sign and run TheTaaJ apps and packaged drivers.")
     sub = parser.add_subparsers(dest="command", required=True)
     new = sub.add_parser("new", help="a new app")
     new.add_argument("name")
@@ -921,6 +1437,7 @@ def main():
     flags = sub.add_parser("flags", help="the C flags, for other build systems")
     flags.add_argument("cpu")
     flags.set_defaults(func=cmd_flags)
+    add_driver_commands(sub)
     sub.add_parser("doctor", help="check the host").set_defaults(func=cmd_doctor)
     sub.add_parser("version", help="what this SDK is").set_defaults(func=cmd_version)
     args = parser.parse_args()
