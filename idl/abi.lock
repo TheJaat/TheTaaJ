@@ -1129,3 +1129,10 @@ net 1 FirewallRules reply status:u8 policy:u8 count:u8 rules:bytes
 net 1 FirewallCounts reply status:u8 counts:bytes
 net 1 FirewallFlowList reply status:u8 next:u32 flows:bytes
 net 1 KeepReady 44 &answer
+wireguard 1 Version 0 version:u16 &answer
+wireguard 1 Import 1 name:text8 config:bytes &answer
+wireguard 1 Up 2 name:text8 &answer
+wireguard 1 Down 3 name:text8 &answer
+wireguard 1 Show 4 &answer
+wireguard 1 Set 5 words:text &answer
+wireguard 1 Answer reply status:u8 text:text

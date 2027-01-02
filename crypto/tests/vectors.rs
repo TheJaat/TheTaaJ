@@ -1233,3 +1233,44 @@ fn mldsa65_mutations_each_suite() {
     knob();
     for_each_pq_build!(mldsa65_mutations);
 }
+
+/// BLAKE2s-256 as a `Hash` (wireguard-1: WireGuard's HMAC and HKDF are
+/// over it): RFC 7693's appendix B ("abc"), in two updates and cut
+/// short; and HMAC-BLAKE2s as RFC 2104 builds it by hand (64-byte
+/// blocks) against `hmac::<Blake2s>`.
+#[test]
+fn blake2s_as_a_hash() {
+    use crypto::blake2::Blake2s;
+    use crypto::Hash;
+    let mut h = <Blake2s as Hash>::new();
+    Hash::update(&mut h, b"a");
+    Hash::update(&mut h, b"bc");
+    let mut out = [0u8; 32];
+    Hash::finish_into(h, &mut out);
+    assert_eq!(out.to_vec(), hex("508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"));
+    let mut short = [0u8; 16];
+    let mut h = <Blake2s as Hash>::new();
+    Hash::update(&mut h, b"abc");
+    Hash::finish_into(h, &mut short);
+    assert_eq!(short[..], out[..16]);
+    let key = [0x0b; 20];
+    let data = b"Hi There";
+    let digest = |parts: &[&[u8]]| {
+        let mut d = Blake2s::new(32, &[]).unwrap();
+        for part in parts {
+            d.update(part);
+        }
+        let mut out = [0u8; 32];
+        d.finish_into(&mut out);
+        out
+    };
+    let mut padded = [0u8; 64];
+    padded[..20].copy_from_slice(&key);
+    let ipad: Vec<u8> = padded.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = padded.iter().map(|b| b ^ 0x5c).collect();
+    let inner = digest(&[&ipad, data]);
+    let want = digest(&[&opad, &inner]);
+    let mut got = [0u8; 32];
+    crypto::hmac::hmac::<Blake2s>(&key, data, &mut got);
+    assert_eq!(got, want);
+}

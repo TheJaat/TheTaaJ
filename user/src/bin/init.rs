@@ -3225,6 +3225,9 @@ fn main() -> i64 {
     // keyring.wifi (k218-wifi-1, K218): wlan's kept networks' sealing
     // key, the same for wlan.
     let Ok((keyring_wifi_in, keyring_wifi_out)) = keeper.pair("keyring.wifi.in") else { return 2 };
+    // keyring.wireguard (wireguard-1): the wireguard service's tunnels'
+    // keys' sealing key, the same for it.
+    let Ok((keyring_wireguard_in, keyring_wireguard_out)) = keeper.pair("keyring.wireguard.in") else { return 2 };
     // keyring.hibernate (keyd-hibernate-1, K245): keyd's receiving end is
     // named below, for keyd.service's grant; the sending end is not - no
     // service file can ask for it, and the registry never has it. Init
@@ -3429,6 +3432,10 @@ fn main() -> i64 {
     // as every service's are; wlan runs only with `wifisim`.
     let Ok((wlan_nic_in, wlan_nic_out)) = keeper.pair("wlan.nic.in") else { return 2 };
     let Ok((wlan_in, wlan_out)) = keeper.pair("wlan.in") else { return 2 };
+    // WireGuard's (wireguard-1): its tunnel as a card, served as
+    // "nic.wg", and its own requests, as "wireguard", for `wg`.
+    let Ok((wireguard_nic_in, wireguard_nic_out)) = keeper.pair("wireguard.nic.in") else { return 2 };
+    let Ok((wireguard_in, wireguard_out)) = keeper.pair("wireguard.in") else { return 2 };
     // And its administration (bt-le-1), served as "bluetooth.admin":
     // pairing and bonds, for what the user runs.
     let Ok((bluetooth_admin_in, bluetooth_admin_out)) = keeper.pair("bluetooth.admin.in") else { return 2 };
@@ -3477,7 +3484,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 194] = [
+    let named: [(&str, Handle); 200] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3531,6 +3538,8 @@ fn main() -> i64 {
         ("keyring.kernels.out", keyring_kernels_out),
         ("keyring.wifi.in", keyring_wifi_in),
         ("keyring.wifi.out", keyring_wifi_out),
+        ("keyring.wireguard.in", keyring_wireguard_in),
+        ("keyring.wireguard.out", keyring_wireguard_out),
         ("keyring.hibernate.in", keyring_hibernate_in),
         // Logging in over SSH, asked of logind (K185, logind-1).
         ("login.remote.in", login_remote_in),
@@ -3614,6 +3623,10 @@ fn main() -> i64 {
         ("wlan.nic.out", wlan_nic_out),
         ("wlan.in", wlan_in),
         ("wlan.out", wlan_out),
+        ("wireguard.nic.in", wireguard_nic_in),
+        ("wireguard.nic.out", wireguard_nic_out),
+        ("wireguard.in", wireguard_in),
+        ("wireguard.out", wireguard_out),
         ("bluetooth.admin.in", bluetooth_admin_in),
         ("bluetooth.admin.out", bluetooth_admin_out),
         ("bluetooth.audio.in", bluetooth_audio_in),

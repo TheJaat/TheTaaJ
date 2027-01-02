@@ -23,6 +23,7 @@ gdbremote 96
 wifi 97
 tls 96
 ssh 97
+wireguard 93
 pkg 99
 keyring 100
 gfx 100

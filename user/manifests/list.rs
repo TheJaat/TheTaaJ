@@ -160,6 +160,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("wallcheck", include_str!("wallcheck.manifest")),
     ("wallpaper", include_str!("wallpaper.manifest")),
     ("wc", include_str!("wc.manifest")),
+    ("wg", include_str!("wg.manifest")),
     ("widgets", include_str!("widgets.manifest")),
     ("wifi", include_str!("wifi.manifest")),
     ("wordgrinder", include_str!("wordgrinder.manifest")),

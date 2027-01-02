@@ -954,6 +954,9 @@ struct Service {
     /// had one, by HOTPLUG's order: its link is looked at through its
     /// INFO answers, not by `link`.
     hot_slots: [Option<usize>; HOTPLUGS],
+    /// The closed channel the WireGuard tunnel's gone card was swapped
+    /// for (wireguard-1): closed when its card comes back.
+    wg_placeholder: Option<Handle>,
     /// `/etc/hosts`, read through "files.look" (hosts-1) for programs
     /// given the network and not the files: None until first asked.
     hosts: Option<taaj::net::HostsFile>,
@@ -998,8 +1001,9 @@ struct Before {
 // The protocol's longest trial is the table's (settings-net-1).
 const _: () = assert!(protocol::TRIAL_MAX_SECONDS == net::addressing::TRIAL_MAX_SECONDS && protocol::INTERFACES_MAX == CARDS_MAX);
 // ADDRESSING's card: HOTPLUG's first is the USB adapter, its second the
-// Wi-Fi station.
-const _: () = assert!(HOTPLUGS == 2);
+// Wi-Fi station, its third the WireGuard tunnel (wireguard-1; mak-hand-1
+// put it in ADDRESSING as CARD_TUNNEL, not as the Wi-Fi station).
+const _: () = assert!(HOTPLUGS == 3 && WG == 2);
 
 /// ADDRESS_SET's and ADDRESS_CONFIRM's refusals, as statuses.
 fn addressing_status(refused: net::addressing::Refused) -> u8 {
@@ -1180,6 +1184,8 @@ const KEY_FRAMES_OF: [u64; CARDS_MAX] = [KEY_FRAMES, KEY_FRAMES_2, KEY_FRAMES_3,
 /// and the Wi-Fi station's (k218-sim-1).
 const KEY_USB_INFO: u64 = 5;
 const KEY_WLAN_INFO: u64 = 8;
+/// And the WireGuard tunnel's (wireguard-1).
+const KEY_WG_INFO: u64 = 10;
 
 /// The cards that come and go: their names, what the log calls them,
 /// and the key their INFO's answer comes with. The USB adapter first
@@ -1187,8 +1193,14 @@ const KEY_WLAN_INFO: u64 = 8;
 /// there from the start, its link up only while it has joined a
 /// network, and DHCP asked when it comes up, as for an adapter plugged
 /// in.
-const HOTPLUG: [(&str, &str, u64); HOTPLUGS] = [("nic.usb", "USB adapter", KEY_USB_INFO), ("nic.wlan", "Wi-Fi station", KEY_WLAN_INFO)];
-const HOTPLUGS: usize = 2;
+/// The WireGuard tunnel (wireguard-1) is the third: its card there while
+/// the wireguard service runs, its link up while a tunnel is. Unlike the
+/// others, its interface is never the first (a tunnel needs a network to
+/// run over), and it is kept when the card goes (`hot_changed`).
+const HOTPLUG: [(&str, &str, u64); HOTPLUGS] = [("nic.usb", "USB adapter", KEY_USB_INFO), ("nic.wlan", "Wi-Fi station", KEY_WLAN_INFO), ("nic.wg", "WireGuard tunnel", KEY_WG_INFO)];
+const HOTPLUGS: usize = 3;
+/// The WireGuard tunnel's place in HOTPLUG.
+const WG: usize = 2;
 
 /// A card that comes and goes: its driver found and asked without
 /// holding up the loop - "nic.usb" answers INFO only once an adapter is
@@ -2518,6 +2530,37 @@ impl Service {
                         self.link_up[on] = false;
                         println!("[net] the {what}'s link is down: nothing reaches its network until it is back");
                     }
+                    // The WireGuard tunnel's card gone (its service ended
+                    // or was stopped - wireguard-1): its interface kept,
+                    // its address and the routes through it with it, so
+                    // that what was to go through the tunnel goes nowhere
+                    // rather than around it, until `wg down` takes the
+                    // routes away - the kill switch. Frames to it are
+                    // dropped meanwhile (no card listens).
+                    hotplug::Change::Gone if which == WG => {
+                        self.link_up[on] = false;
+                        frames[on] = None;
+                        card.set_sends(on, alloc::vec::Vec::new());
+                        self.shared.hand_receives(on, alloc::vec::Vec::new());
+                        // Its card swapped for one that answers nothing at
+                        // once: the gone driver's channel is init's, kept
+                        // for the service's next start, so a question to it
+                        // (the IPv6 groups, told again below) would wait
+                        // for ever - net stopped by init's watchdog, and
+                        // its routes, the kill switch, lost with it
+                        // (wireguard-1's boot test found this).
+                        if let Ok((ours, theirs)) = taaj::channel_create() {
+                            let _ = taaj::close(theirs);
+                            if let Some(slot) = card.lock().get_mut(on) {
+                                *slot = Nic::new(ours);
+                            }
+                            if let Some(old) = self.wg_placeholder.replace(ours) {
+                                let _ = taaj::close(old);
+                            }
+                        }
+                        self.groups_told = None;
+                        println!("[net] the {what}'s card has gone: its interface and routes kept - nothing through it goes anywhere until it is back or `wg down`");
+                    }
                     hotplug::Change::Gone => {
                         self.link_up[on] = false;
                         frames[on] = None;
@@ -2544,6 +2587,13 @@ impl Service {
         // machine with no other card; or a new one.
         let on = match self.hot_slots[which] {
             Some(on) => on,
+            // A tunnel needs a network to run over (wireguard-1): never
+            // the first interface, the one DHCP's name server and a
+            // machine's own traffic are on.
+            None if which == WG && card.lock().is_empty() => {
+                println!("[net] a {what}, and no network card to carry it: not taken");
+                return;
+            }
             None if card.lock().is_empty() => 0,
             None => match self.stack.add_interface(empty(mac)) {
                 Some(on) if on == card.lock().len() && on < CARDS_MAX => on,
@@ -2553,11 +2603,17 @@ impl Service {
                 }
             },
         };
-        self.stack.reset_interface(on, empty(mac));
-        // The same adapter plugged in again too: what was set by hand for
-        // it is not kept (settings-net-1's Not done).
-        self.forget_addressing(on);
-        self.dhcp[on] = None;
+        // The WireGuard tunnel's card back after it went (wireguard-1): its
+        // interface as it was kept - address, routes - not dropped, and
+        // what was set for it kept too. Any other adapter, or the same one
+        // plugged in again: reset, and what was set by hand for it is not
+        // kept (settings-net-1's Not done). (mak-hand-1: both.)
+        let kept = which == WG && self.stack.interfaces().get(on).is_some_and(|config| config.mac == mac && config.address != Ipv4::NONE);
+        if !kept {
+            self.stack.reset_interface(on, empty(mac));
+            self.forget_addressing(on);
+            self.dhcp[on] = None;
+        }
         let mut cards = card.lock();
         if on == cards.len() {
             cards.push(Nic::new(driver));
@@ -2566,6 +2622,11 @@ impl Service {
             cards[on] = Nic::new(driver);
         }
         drop(cards);
+        if which == WG {
+            if let Some(placeholder) = self.wg_placeholder.take() {
+                let _ = taaj::close(placeholder);
+            }
+        }
         self.hot_slots[which] = Some(on);
         self.link_up[on] = link_up;
         self.groups_told = None;
@@ -4042,9 +4103,11 @@ impl Service {
                     let said = self.addressing.describe(on, now * MS_PER_TICK);
                     let (lease_server, lease_seconds) = said.lease.map_or(([0; 4], 0), |lease| (lease.server.0, lease.seconds));
                     let mode = if said.manual { protocol::ADDRESSING_MANUAL } else { protocol::ADDRESSING_DHCP };
-                    // HOTPLUG's order: the USB adapter, the Wi-Fi station.
+                    // HOTPLUG's order: the USB adapter, the Wi-Fi station,
+                    // the WireGuard tunnel.
                     let card = match self.hot_slots.iter().position(|slot| *slot == Some(on)) {
                         Some(0) => protocol::CARD_USB,
+                        Some(WG) => protocol::CARD_TUNNEL,
                         Some(_) => protocol::CARD_WIFI,
                         None => protocol::CARD_FIXED,
                     };
@@ -4313,6 +4376,7 @@ fn main() -> i64 {
         said6: alloc::vec::Vec::new(),
         registry,
         hot_slots: [None; HOTPLUGS],
+        wg_placeholder: None,
         hosts: None,
         ending: false,
         keep_again_at: 0,
@@ -4643,8 +4707,8 @@ fn main() -> i64 {
         };
         let now = taaj::ticks();
         match key {
-            KEY_USB_INFO | KEY_WLAN_INFO => {
-                let which = usize::from(key == KEY_WLAN_INFO);
+            KEY_USB_INFO | KEY_WLAN_INFO | KEY_WG_INFO => {
+                let which = HOTPLUG.iter().position(|&(_, _, k)| k == key).unwrap_or(0);
                 let one = &mut hot[which];
                 let Some(answer) = one.asked else { continue };
                 let change = match Nic::info_answer(answer) {

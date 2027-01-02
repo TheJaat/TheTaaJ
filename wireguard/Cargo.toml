@@ -1,0 +1,14 @@
+[package]
+name = "wireguard"
+version = "0.1.0"
+edition = "2021"
+description = "WireGuard (wireguard-1): the Noise_IKpsk2 handshake, cookies, timers, the replay window, cryptokey routing and wg-quick's config format, as the whitepaper says - bytes and a clock in, bytes out, no machine needed; tested on the host against the Noise vectors, Linux's self-test cases and Linux's WireGuard"
+publish = false
+
+[features]
+# crypto::Chosen (K180) as the suite, as the programs build it; it needs
+# the audited libraries' C (crypto's `audited`).
+audited = ["crypto/audited"]
+
+[dependencies]
+crypto = { path = "../crypto" }

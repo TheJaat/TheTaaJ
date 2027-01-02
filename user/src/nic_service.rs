@@ -208,7 +208,27 @@ pub trait Card {
         let _ = groups;
         Err(alloc::string::String::from("it does not sleep while running"))
     }
+
+    /// For a card with no interrupt (wireguard-1): channels whose
+    /// messages are the card's work - a UDP socket's datagrams, its own
+    /// requests - waited on beside the clients' requests, so that the
+    /// service sleeps until one of them or a client has something,
+    /// instead of looking at the card every tick. A message on one is
+    /// the card's to take, in `receive`. None, the default: looked at
+    /// each tick, as before.
+    fn wakes(&self) -> [Option<Handle>; WAKES] {
+        [None; WAKES]
+    }
+    /// With `wakes`: the tick by which the card must be looked at again
+    /// even if nothing comes (its timers); None for no time.
+    fn wake_by(&self) -> Option<u64> {
+        None
+    }
 }
+
+/// The most channels a card with no interrupt may be woken by
+/// (`Card::wakes`).
+pub const WAKES: usize = 2;
 
 /// What `Card::idle_sleep` did (K83, big-pm-1).
 pub enum IdleSleep {
@@ -1020,7 +1040,33 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
         // Awake with an idle time: woken at its end, to put it to sleep
         // (a tick on at least: a card still sending is looked at again).
         let until = idle.deadline().map(|at| at.max(crate::ticks() + 1));
+        // A card with no interrupt that says what wakes it (wireguard-1):
+        // its channels after the requests, waited on until its time, or
+        // the idle time's (at least a tick on).
+        let mut woken = [requests; 1 + WAKES];
+        let mut wakes = 0;
+        if lines.is_empty() {
+            for wake in card.wakes().into_iter().flatten() {
+                wakes += 1;
+                woken[wakes] = wake;
+            }
+        }
+        let by = match (card.wake_by(), until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .map(|at| at.max(crate::ticks() + 1));
         let ready = match lines {
+            [] if wakes > 0 && pending => crate::poll(&woken[..=wakes]),
+            [] if wakes > 0 && full => crate::object_wait_until(&woken[1..=wakes], crate::ticks() + 1),
+            [] if wakes > 0 && sleeps => stopped(match by {
+                Some(at) => crate::stop::wait_until(&woken[..=wakes], at),
+                None => crate::stop::wait(&woken[..=wakes]),
+            }),
+            [] if wakes > 0 => match by {
+                Some(at) => crate::object_wait_until(&woken[..=wakes], at),
+                None => crate::object_wait(&woken[..=wakes]).map(Some),
+            },
             [_, ..] if pending => crate::poll(both),
             [] if pending => crate::poll(&[requests, requests]),
             // At most GONE_WRONG_AFTER: then the card is asked whether
@@ -1062,6 +1108,10 @@ pub fn serve_lines(card: &mut impl Card, name: &str, requests: Handle, lines: &[
                 }
                 continue;
             }
+            // One of the card's own channels (`Card::wakes`): its to take,
+            // above. (With `full`, the index is one less: the requests
+            // were not waited on.)
+            Ok(Some(n)) if wakes > 0 && (n > 0 || full) => continue,
             Ok(Some(_)) => {}
             Ok(None) => continue,
             Err(_) => return 6,

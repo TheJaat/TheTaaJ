@@ -3311,3 +3311,37 @@ fn p256_keys_sign_only_as_p256_keys() {
     assert_eq!(Kind::SignP256.secret_length(), 32);
     assert_eq!(Kind::SignP256.name(), "sign-p256");
 }
+
+#[test]
+fn keyring_wireguard_reaches_wireguard_sealing_keys_alone() {
+    use protocols::keyring::*;
+    assert!(wireguard_key_allowed("wireguard.keys", Kind::Seal));
+    for name in ["wireguard.", "wireguard", "wireguardkeys", "wifi.keys", "wireguard.Keys", "bluetooth.keys", ""] {
+        assert!(!wireguard_key_allowed(name, Kind::Seal), "{name}");
+    }
+    for kind in [Kind::Sign, Kind::Derive, Kind::SignHybrid, Kind::SignP256] {
+        assert!(!wireguard_key_allowed("wireguard.keys", kind), "{kind:?}");
+    }
+    // (every_request's Make and Open name another key: refused here; the
+    // wireguard.keys ones are below.)
+    let allowed = ["Version", "Ping", "State", "WaitUnlocked"];
+    for (what, message) in every_request() {
+        let refused = wireguard_refuses(&message);
+        assert_eq!(refused.is_none(), allowed.contains(&what), "{what}: {:?}", refused.map(|r| core::str::from_utf8(r).unwrap()));
+    }
+    assert_eq!(wireguard_refuses(&encoded(|b| Open { name: "wireguard.keys" }.encode(b))), None);
+    assert_eq!(wireguard_refuses(&encoded(|b| Make { kind: 1, name: "wireguard.keys" }.encode(b))), None);
+    let narrow = Some(&b"keyring.wireguard opens, makes and waits for a WireGuard key alone: a sealing key named wireguard.*"[..]);
+    for name in ["host.ssh-ed25519", "wifi.networks", "bluetooth.bonds", "wireguard.", "wireguard.Bad"] {
+        assert_eq!(wireguard_refuses(&encoded(|b| Open { name }.encode(b))), narrow, "Open {name}");
+        assert_eq!(wireguard_refuses(&encoded(|b| Make { kind: 1, name }.encode(b))), narrow, "Make {name}");
+    }
+    assert_eq!(wireguard_refuses(&encoded(|b| Make { kind: 2, name: "wireguard.keys" }.encode(b))), narrow);
+    assert_eq!(wireguard_refuses(&encoded(|b| Make { kind: 1, name: "" }.encode(b))), narrow);
+    assert_eq!(wireguard_refuses(&encoded(|b| Make { kind: 1, name: "wireguard.keys" }.encode(b))), None);
+    assert_eq!(wireguard_refuses(&encoded(|b| Open { name: "wireguard.keys" }.encode(b))), None);
+    // Its keys seal and unseal alone.
+    for (what, message) in every_request() {
+        assert_eq!(wireguard_key_refuses(&message).is_none(), ["Seal", "Unseal", "Describe"].contains(&what), "{what}");
+    }
+}

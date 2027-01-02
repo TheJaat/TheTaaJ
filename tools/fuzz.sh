@@ -338,6 +338,17 @@ first = bytes([1 | 1 << 6]) + answer[:cut] + bytes([0xC0])
 second = bytes([1]) + answer[cut:]
 open(sys.argv[1] + "/pieces", "wb").write(bytes([2, len(first)]) + first + bytes([len(second)]) + second)' "$2"
         ;;
+    wireguard)
+        # wireguard-1: a wg-quick file as a provider gives one (keys of
+        # 32 bytes of 1 and 2 - no one's), and a datagram of each type.
+        python3 -I -c '
+import base64, sys
+key = lambda b: base64.b64encode(bytes([b]) * 32).decode()
+conf = f"[Interface]\nPrivateKey = {key(1)}\nAddress = 10.99.0.2/24, fd00::2/64\nDNS = 10.99.0.1\n\n[Peer]\nPublicKey = {key(2)}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = vpn.example.org:51820\nPersistentKeepalive = 25\n"
+open(sys.argv[1] + "/conf", "wb").write(bytes([0]) + conf.encode())
+pieces = b"".join(bytes([n]) + bytes([kind]) + bytes(n - 1) for kind, n in ((1, 148), (2, 92), (3, 64), (4, 32)))
+open(sys.argv[1] + "/datagrams", "wb").write(bytes([1]) + pieces)' "$2"
+        ;;
     bt_adv)
         # bt-adv-1: a keyboard's advertisement (flags, appearance, the HID
         # service), its scan response (its name, with an escape in it),

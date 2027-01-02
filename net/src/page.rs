@@ -154,6 +154,8 @@ pub enum Card {
     Wired,
     Usb,
     Wifi,
+    /// The WireGuard tunnel (wireguard-1's "nic.wg").
+    Tunnel,
 }
 
 impl Card {
@@ -162,6 +164,7 @@ impl Card {
             Card::Wired => "wired",
             Card::Usb => "USB",
             Card::Wifi => "Wi-Fi",
+            Card::Tunnel => "WireGuard",
         }
     }
 }

@@ -1,0 +1,28 @@
+# WireGuard (wireguard-1): tunnels imported from wg-quick's files, the
+# tunnel up served as a network card, "nic.wg", which the network
+# service takes as it takes a USB adapter - its link up while a tunnel
+# is; and its requests, "wireguard", for the `wg` command. Started only
+# when an administrator asks (`service start wireguard`) or keeps it on
+# at boot (`service enable wireguard`): a machine with no tunnel runs
+# nothing of it. Holds no device. Not in a recovery start (K133).
+start when-asked
+unless recovery
+# Its heap holds the tunnel's private key and every session's keys.
+swap no a tunnel's keys in swap outlive the boot's key in a hibernate image (keyd's reason)
+grant wireguard.nic.in receive
+grant wireguard.in receive
+serves nic.wg wireguard.nic.out send
+serves wireguard wireguard.out send
+# Its names (handle 2): the network service for its one UDP socket (net,
+# never net.admin: the routes are `wg up`'s), the files for
+# /var/wireguard, and keyd's narrow keyring.wireguard, whose one key,
+# wireguard.keys, seals each tunnel's private and preshared keys. Never
+# keyring.admin.
+grant names send
+uses net files keyring.wireguard
+# Init's watchdog, as for wlan's card: the card protocol's INFO on
+# nic.wg, answered each turn of its loop. Patient (10 s): an import or
+# up waits for keyd, which answers nothing while someone's unlock runs
+# Argon2id.
+watch wireguard.nic.out nic-info 1000
+priority watched

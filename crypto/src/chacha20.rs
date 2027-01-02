@@ -86,6 +86,39 @@ pub fn block_into(key: &[u8; 32], nonce: &[u8; 12], counter: u32, out: &mut [u8;
     crate::ct::wipe_value(&mut s, [0; 16]);
 }
 
+/// HChaCha20 (draft-irtf-cfrg-xchacha-03, 2.2; wireguard-1): a 32-byte
+/// subkey from `key` and a 16-byte nonce - ChaCha20's 20 rounds over the
+/// key and the nonce in words 12-15, and then words 0-3 and 12-15 of the
+/// state *without* the final addition. It is how XChaCha20 makes its
+/// 24-byte nonce (`chacha20poly1305::xseal`), which WireGuard's cookie
+/// reply is sealed with. No new rounds: `quarter`, as the block's.
+pub fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+    let mut s = [0u32; 16];
+    s[..4].copy_from_slice(&CONSTANTS);
+    for (word, bytes) in s[4..12].iter_mut().zip(key.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    for (word, bytes) in s[12..].iter_mut().zip(nonce.chunks_exact(4)) {
+        *word = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+    }
+    for _ in 0..10 {
+        quarter(&mut s, 0, 4, 8, 12);
+        quarter(&mut s, 1, 5, 9, 13);
+        quarter(&mut s, 2, 6, 10, 14);
+        quarter(&mut s, 3, 7, 11, 15);
+        quarter(&mut s, 0, 5, 10, 15);
+        quarter(&mut s, 1, 6, 11, 12);
+        quarter(&mut s, 2, 7, 8, 13);
+        quarter(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for (bytes, word) in out.chunks_exact_mut(4).zip(s[..4].iter().chain(&s[12..])) {
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    crate::ct::wipe_value(&mut s, [0; 16]);
+    out
+}
+
 /// Encrypts or decrypts `data` in place (the same thing: an xor), from
 /// block `counter` on.
 pub fn xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [u8]) {

@@ -22,7 +22,7 @@ grant net.ssh.in receive
 # Wi-Fi station (k218-sim-1: wlan, served only with `wifisim`); and
 # the files, read-only, for /etc/hosts (hosts-1): HOSTS answers programs
 # given the network and not the files.
-uses nic nic.2 nic.usb nic.wlan files.look
+uses nic nic.2 nic.usb nic.wlan nic.wg files.look
 serves net net.out send
 serves net.admin net.admin.out send
 serves net.ssh net.ssh.out send

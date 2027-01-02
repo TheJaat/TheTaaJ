@@ -151,6 +151,25 @@ macro_rules! blake2 {
 blake2!(Blake2b, blake2b, u64, 128, 64, 12, crate::sha2::H512, (32, 24, 16, 63), "BLAKE2b: 64-bit words, up to 64 bytes out.");
 blake2!(Blake2s, blake2s, u32, 64, 32, 10, crate::sha2::H256, (16, 12, 8, 7), "BLAKE2s: 32-bit words, up to 32 bytes out.");
 
+/// BLAKE2s-256 as a `Hash` (wireguard-1): WireGuard's HMAC and HKDF are
+/// over it (the whitepaper's 5.4: HMAC-BLAKE2s, 64-byte blocks).
+impl crate::Hash for Blake2s {
+    const BLOCK: usize = 64;
+    const OUTPUT: usize = 32;
+    fn new() -> Self {
+        Blake2s::new(32, &[]).expect("32 bytes, no key")
+    }
+    fn update(&mut self, data: &[u8]) {
+        Blake2s::update(self, data);
+    }
+    fn finish_into(self, out: &mut [u8]) {
+        let mut digest = [0u8; 32];
+        Blake2s::finish_into(self, &mut digest);
+        out.copy_from_slice(&digest[..out.len()]);
+        crate::ct::wipe(&mut digest);
+    }
+}
+
 /// BLAKE2b-512 as a `Hash`, for HMAC and HKDF.
 impl crate::Hash for Blake2b {
     const BLOCK: usize = 128;

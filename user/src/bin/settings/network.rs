@@ -216,6 +216,7 @@ fn card_of(code: u8) -> Card {
     match code {
         abi::net::CARD_USB => Card::Usb,
         abi::net::CARD_WIFI => Card::Wifi,
+        abi::net::CARD_TUNNEL => Card::Tunnel,
         _ => Card::Wired,
     }
 }

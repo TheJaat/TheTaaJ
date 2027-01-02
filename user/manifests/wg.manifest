@@ -1,0 +1,9 @@
+# wg: WireGuard tunnels (wireguard-1) - imported, up, down, shown -
+# asked of the wireguard service.
+uses wireguard
+# The routes `wg up` sets and `wg down` takes away (K209), which the
+# network service allows only on "net.admin" - given here as its "net".
+uses net from net.admin
+# The wg-quick file `wg import` reads, with this user's rights - the
+# service never reads a path it is given. Read-only.
+uses files from files.look

@@ -23,4 +23,5 @@ pub mod registry;
 pub mod settings;
 pub mod swap;
 pub mod window;
+pub mod wireguard;
 pub mod wlan;
