@@ -289,3 +289,5 @@ The first two should come first. K301 holds all five.
   - **boot64, kill64, escape64, raceescape64:** the lifeline's kill on drop runs in every handle close.
   - **aarch64-test and riscv64-test:** the same code on other page-table formats (`has_leaf_table`). aarch64-test's fault boots fail on main (an Image over 16 MiB; stack-batch-2's TheKernel 380971ba fixes it, not ported here).
 - The `[measure]` line (each ended process's most records, if 16 or more) was a temporary kernel change for the counts above. It is not in any commit.
+
+**When merging with ipc-fast-2 (batch 2):** its `zero_page_read`, the first path of every read fault, makes page tables too. It must run `tables_refused` first, as `fill` does, or K299 is open again. Found by mak-hand-1's review on 2027-01-02, and fixed there in TheKernel e24402b2. Take that fix, and run this branch's self-test boot (mapflood's "reads refused one table past the limit") on the merged kernel.
