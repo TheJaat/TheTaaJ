@@ -50,6 +50,7 @@ use core::fmt;
 use crypto::Suite;
 
 use crate::signature::{self, Policy, PublicKey, Refused, Signer};
+use crate::active::Active;
 use crate::{valid_name, Header, Need, Version, NEEDS_MAX};
 
 /// What an index's signature signs (docs/signatures.md).
@@ -295,12 +296,53 @@ impl Index {
 /// signature first, by a key trusted, then the text. Not whether it is
 /// fresh: that is `Index::fresh`, given what was seen before.
 pub fn open<S: Suite>(bytes: &[u8], trusted: &[PublicKey], policy: Policy) -> Result<Index, Refusal> {
+    open_signed::<S>(bytes, trusted, policy).map(|(index, _)| index)
+}
+
+/// `open`, and the key that checked it: whatever else is signed for
+/// this repository - its `details` (appstore-1) - must be signed by the
+/// same key.
+pub fn open_signed<S: Suite>(bytes: &[u8], trusted: &[PublicKey], policy: Policy) -> Result<(Index, PublicKey), Refusal> {
     if bytes.len() > INDEX_MAX {
         return Err(Refusal::TooBig);
     }
-    let (text, _) = signature::verify::<S>(CONTEXT, bytes, trusted, policy).map_err(Refusal::Signature)?;
+    let (text, signer) = signature::verify::<S>(CONTEXT, bytes, trusted, policy).map_err(Refusal::Signature)?;
     let text = core::str::from_utf8(text).map_err(|_| Refusal::Format("not text"))?;
-    Index::parse(text)
+    Ok((Index::parse(text)?, signer))
+}
+
+/// The packages in use that `index` has a newer version of, by name:
+/// what `pkg update` fetches, and what the Software window's Updates
+/// list shows (appstore-1) - one rule for both.
+pub fn newer(index: &Index, list: &Active) -> Vec<String> {
+    list.packages.iter().filter(|(name, version)| index.find(name).is_some_and(|listed| listed.version > *version)).map(|(name, _)| name.clone()).collect()
+}
+
+/// `names` and what they need that is not in use (or not new enough),
+/// as `index` lists them: what `pkg fetch` and `pkg update` fetch (moved
+/// from pkg.rs for the Software window, which shows them first). A need
+/// the index does not have, or has too old, is left for `pkg add`'s own
+/// check to refuse, with its reason.
+pub fn with_needs(index: &Index, list: &Active, names: &[String]) -> Result<Vec<Listed>, String> {
+    let mut wanted: Vec<Listed> = Vec::new();
+    let mut queue: Vec<String> = names.to_vec();
+    while let Some(name) = queue.pop() {
+        if wanted.iter().any(|listed| listed.name == name) {
+            continue;
+        }
+        let listed = index.find(&name).ok_or_else(|| alloc::format!("{name} is not in {}'s index", index.repository))?;
+        for need in &listed.needs {
+            let enough = |version: Version| need.least.is_none_or(|least| version >= least);
+            if list.version(&need.name).is_some_and(enough) {
+                continue;
+            }
+            if index.find(&need.name).is_some_and(|there| enough(there.version)) {
+                queue.push(need.name.clone());
+            }
+        }
+        wanted.push(listed.clone());
+    }
+    Ok(wanted)
 }
 
 /// The index's bytes: its text, signed with `key`.
@@ -478,6 +520,25 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn newer_and_what_comes_with_it() {
+        let v = |major, minor, patch| Version { major, minor, patch };
+        let i = index();
+        let signed = build::<Ours>(&i, &key(), &[0; 32]);
+        let (opened, signer) = open_signed::<Ours>(&signed, &[key().public::<Ours>()], Policy::RequireHybrid).unwrap();
+        assert_eq!((opened, signer.id::<Ours>()), (index(), key().public::<Ours>().id::<Ours>()));
+        let list = |pairs: &[(&str, Version)]| Active { packages: pairs.iter().map(|(n, v)| (String::from(*n), *v)).collect() };
+        // hello 2.0.0 listed; 1.0.0 in use: newer. base 1.0.0 the same: not.
+        assert_eq!(newer(&i, &list(&[("base", v(1, 0, 0)), ("hello", v(1, 0, 0)), ("other", v(9, 0, 0))])), alloc::vec![String::from("hello")]);
+        assert_eq!(newer(&i, &list(&[("hello", v(3, 0, 0))])), Vec::<String>::new());
+        // hello needs base 1.0.0 (listed) and libc (not listed: left to add).
+        let names = |wanted: Vec<Listed>| wanted.into_iter().map(|l| l.name).collect::<Vec<_>>();
+        assert_eq!(with_needs(&i, &list(&[]), &[String::from("hello")]).map(names), Ok(alloc::vec![String::from("hello"), String::from("base")]));
+        assert_eq!(with_needs(&i, &list(&[("base", v(1, 0, 0))]), &[String::from("hello")]).map(names), Ok(alloc::vec![String::from("hello")]));
+        assert_eq!(with_needs(&i, &list(&[("base", v(0, 9, 0))]), &[String::from("hello")]).map(names), Ok(alloc::vec![String::from("hello"), String::from("base")]), "too old in use");
+        assert_eq!(with_needs(&i, &list(&[]), &[String::from("nope")]), Err(String::from("nope is not in test's index")));
+    }
     #[test]
     fn a_package_against_its_entry() {
         let i = index();

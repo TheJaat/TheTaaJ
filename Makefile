@@ -909,8 +909,9 @@ EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog
 # (drivers drivers.admin, after jit: ddk-1's, added here by ddk-2.)
 # (wireguard, after wlan: wireguard-1's `wg`.)
 # (mdns mdns.publish, after imaged: mdns-1's `dns-sd` and `print`.)
+# software.admin, after mdns.publish: appstore-1's (the Software window's service).
 # (smb smb.look smb.admin, after them: smb-1's `smb`.)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan wireguard power.watch imaged mdns mdns.publish smb smb.look smb.admin jit drivers drivers.admin carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan wireguard power.watch imaged mdns mdns.publish software.admin smb smb.look smb.admin jit drivers drivers.admin carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1265,6 +1266,9 @@ APP_PROGRAMS += gldemo
 # Files and settings found by name, in a window (K233): what the panel
 # menu's search must not look for itself - the display never waits on the disk.
 APP_PROGRAMS += search
+# Programs found, installed, updated and removed, in a window (K236,
+# appstore-1): it asks softwared, built into the kernel, for each change.
+APP_PROGRAMS += software
 # A reader of local web pages (K235's first step): HTML laid out in a window.
 APP_PROGRAMS += browse
 # The time, a stopwatch and a timer (K236), on the toolkit.
@@ -10283,6 +10287,22 @@ packages64-test: iso64 user64 user-aarch64 kernel-aarch64 tfstool-rs cprogs64 cp
 	    $(CURDIR)/$(USER_BIN)/cat $(CURDIR)/$(A64_USER_BIN)/cat $(CURDIR)/$(C_BIN)/sh $(CURDIR)/$(C_A64_BIN)/sh
 	@echo "packages64-test passed"
 
+# The Software window (K236, appstore-1): from the keyboard, with a
+# repository on the disk (/repo, made here with pkgtool and its
+# details): offline, refreshed, a program's page and its permissions in
+# words, installed with its need and started from the menu, updated
+# (asked first, kept), removed, a tampered package refused; then a
+# user's session read-only, the packages' lock hidden from it. x86_64
+# (scripts/appstore-test.sh); LOG.page.ppm and LOG.updates.ppm are the
+# window's screenshots.
+APPSTORE64_LOG = $(BUILD_DIR)/appstore64.log
+.PHONY: appstore64-test
+appstore64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(APPSTORE64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),software)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(CURDIR)/$(PKGTOOL) $(KERNEL64_DIR)/scripts/appstore-test.sh $(ISO64_IMG) $(APPSTORE64_LOG).disk \
+	    $(APPSTORE64_LOG) $(SIGNING_KEY) $(USER_BIN)
+	@echo "appstore64-test passed"
+
 # A signed repository (J101): pkg update and pkg fetch over HTTPS from
 # openssl s_server on the host, and from a directory on the disk - a
 # forged, a replayed, a forked and an expired index refused, a tampered
@@ -12154,6 +12174,7 @@ TEST64_PARTS = \
 	packages64-test \
 	repo64-test \
 	update64-test \
+	appstore64-test \
 	conformance64-test \
 	aarch64-conformance-test \
 	aarch64-thread-test \

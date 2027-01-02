@@ -1,0 +1,7 @@
+# software: programs found, installed, updated and removed (K236,
+# appstore-1) - one of the system's optional menu entries, shown when
+# software is installed (gui::apps, OPTIONAL).
+name Software
+program software
+icon settings
+category system

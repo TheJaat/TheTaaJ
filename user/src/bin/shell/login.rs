@@ -1235,6 +1235,14 @@ impl Shell {
             self.services.give(&alloc::format!("chooser-{}", user.number), &[], &[("files", "files")])
         } else {
             let home = alloc::format!("/{}", user.home());
+            // A view reads /etc/private once, as it opens: put right first
+            // (appstore-1 - the packages' lock must be hidden from it, as
+            // from the session's own, taaj::session::names).
+            if let Err(why) = taaj::session::private_listed(files) {
+                let _ = taaj::close(requests);
+                println!("[login] /etc/private: {why}: no file chooser for user {}", user.number);
+                return Err("/etc/private cannot be put right");
+            }
             let Ok(view) = files.open(&home, open::VIEW | open::DIRECTORY | open::READ | open::WRITE).and_then(|file| file.share()) else {
                 let _ = taaj::close(requests);
                 return Err("the view of the disk could not be opened for the file chooser");

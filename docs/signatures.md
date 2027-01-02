@@ -107,6 +107,7 @@ The context keeps a signature on one kind of thing from ever being good for anot
 |---|---|---|
 | `TheTaaJ package 1` | a package: everything before its block (`pkg`) | J98 |
 | `TheTaaJ repository 1` | a repository's index: its text, everything before its block (`pkg::repo`) | J101 |
+| `TheTaaJ details 1` | a repository's details - its words for people beside its index (category, summary, description, what each package's programs are given and what its files carry): its text, everything before its block; signed by the index's own key and bound to one index by its SHA-256 (`pkg::details`) | appstore-1 |
 | `TheTaaJ programs 1` | a disk's list of programs, `/bin/signed`: its text, each program's name, size and SHA-256 (`pkg::programs`). It took the place of the `TheTaaJ program 1` reserved for one signature per program: one list is checked once, and a program's manifest needs no signature of its own, being built into the shell (K105), which is in the list | K106 |
 | `TheTaaJ boot 1` | what the machine boots | K107 - reserved for MaK-WSL to define the bytes |
 | `TheTaaJ key 1` | a release line's intermediate key, certified by a root (`pkg::release`) | K106 |

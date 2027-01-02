@@ -47,6 +47,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("settingsd", include_str!("settingsd.service")),
     ("shell", include_str!("shell.service")),
     ("smbfs", include_str!("smbfs.service")),
+    ("softwared", include_str!("softwared.service")),
     ("sshd", include_str!("sshd.service")),
     ("swapd", include_str!("swapd.service")),
     ("term", include_str!("term.service")),

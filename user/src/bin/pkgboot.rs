@@ -47,6 +47,53 @@ use pkgdisk::{at_root, OnDisk};
 
 taaj::program!(main);
 
+/// The list in use's bytes, as they are now (None: none, or unread).
+fn read_list_bytes(files: &Files) -> Option<alloc::vec::Vec<u8>> {
+    let mut bytes = alloc::vec::Vec::new();
+    files.read(&at_root(active::LIST), |piece| bytes.extend_from_slice(piece)).ok()?;
+    Some(bytes)
+}
+
+/// The changes' lock (pkgdisk::lock, appstore-1), as pkgboot had it.
+enum Held {
+    Yes(#[allow(dead_code)] pkgdisk::Lock),
+    /// The disk cannot be written: then no
+    /// change can take it either, and none is being made.
+    NoOne,
+    /// Another change held it all the while, or it could not be had
+    /// (said in the log).
+    Busy,
+}
+
+/// The lock, tried once a second for `seconds`: pkgboot never waits on
+/// it unbounded - init's "now" at a shutdown, and the kernel's mark
+/// after it, wait on pkgboot. A change from the Software window can be
+/// being made then: on a disk K109 locks, this runs after a log-in.
+fn hold_lock(files: &Files, seconds: u64) -> Held {
+    // Tried every tenth of a second: a change holds it briefly, and the
+    // start's set must be settled before the shell runs (update64-test's
+    // sixth boot: a wait of a whole second let `pkg list` see the set
+    // before it was put back).
+    let tries = seconds * 10;
+    for tried in 0..=tries {
+        match pkgdisk::try_lock(files) {
+            Ok(Some(held)) => return Held::Yes(held),
+            Ok(None) if tried < tries => taaj::sleep(abi::TICKS_PER_SECOND / 10),
+            Ok(None) => {}
+            // A disk that cannot be written: no change can be made to
+            // it, so none need be held off. Any other failure (the file
+            // service restarting, say) is taken as another holding it:
+            // nothing is tried or put back at this start.
+            Err(error) if error.read_only => return Held::NoOne,
+            Err(error) => {
+                println!("[pkgboot] the packages' lock could not be had: {}", error.why);
+                return Held::Busy;
+            }
+        }
+    }
+    Held::Busy
+}
+
 /// The names of a set, for the log: "base 1.0.0, hello 1.0.0".
 fn names(set: &Active) -> String {
     let mut out = String::new();
@@ -147,6 +194,33 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
     // The system's programs (J100's updater, pkg::system) first: an
     // update of /bin cut off is finished before anything runs from it,
     // then tried or undone as /system's set is below.
+    // The changes' lock (appstore-1: softwared may be making one now),
+    // held while the sets are looked at and maybe put back. Not had in
+    // 10 minutes (softwared's own patience: a change from the window
+    // started first - on a disk K109 locks, this runs after a log-in - is
+    // waited for): nothing is tried, put back or removed at this start - done
+    // without it, a rollback or a `collect` would cut into the change
+    // being made (the design review's) - and the next start looks again.
+    let before = read_list_bytes(files);
+    let held = hold_lock(files, 600);
+    // A change made while it waited (the design review's): the set in use
+    // now never started - trying it at this start would mark it as come
+    // up after the grace. Looked at by the next start instead.
+    let changed = !matches!(held, Held::NoOne) && read_list_bytes(files) != before;
+    if let Held::Busy = held {
+        println!("[pkgboot] another change to the packages is being made: nothing tried or put back at this start; the next looks again");
+        if !started.recovery {
+            let _ = taaj::send(signals, SETTLED, &[]);
+        }
+        return Ok(());
+    }
+    if changed {
+        println!("[pkgboot] the packages in use changed while this start waited for them: nothing tried or put back at this start; the next looks again");
+        if !started.recovery {
+            let _ = taaj::send(signals, SETTLED, &[]);
+        }
+        return Ok(());
+    }
     let (system_trying, system_kernel) = system_at_boot(files, started.booted);
     let trying = match switch::at_boot(&mut OnDisk(files)).inspect(|_| sync_marks(files)).map_err(|why| {
         // Said, not only returned: init hears no "settled" then, and its
@@ -178,6 +252,7 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
             true
         }
     };
+    drop(held);
     // A recovery start marks nothing (init says no "up" there).
     if started.recovery {
         return Ok(());
@@ -235,6 +310,14 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
     } else {
         return Ok(());
     }
+    // At the marks, the lock for 10 s at most: held longer (a change
+    // being made across the grace or a shutdown), the marks are written
+    // without it - they are only the trial's files, and not writing them
+    // would put back, at the next start, a set that came up.
+    let held = hold_lock(files, 10);
+    if let Held::Busy = held {
+        println!("[pkgboot] another change to the packages is being made: the marks written without waiting for it");
+    }
     let done = if trying { switch::came_up(&mut OnDisk(files)) } else { Ok(false) };
     // Said before init is answered: its shutdown's lines come after.
     if let Ok(true) = done {
@@ -251,6 +334,7 @@ fn boot(files: &Files, signals: Handle, started: Started) -> Result<(), String> 
             }
         }
     }
+    drop(held);
     // Then init: the kernel is marked good only after the packages'
     // marks are on the disk, and not if one failed.
     let verdict = if marked { MARKED } else { UNMARKED };

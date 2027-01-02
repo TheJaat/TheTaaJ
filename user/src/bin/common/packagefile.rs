@@ -66,6 +66,7 @@ pub fn trusted(files: &Files, root: &str) -> Trust {
 }
 
 /// What signed a package checked by [`check_either`].
+#[allow(dead_code)] // pkg's and softwared's (through pkgops); the Software window's own program reads packages only (mak-hand-1)
 pub enum Signer {
     /// A key the system trusts (`trusted`): a system package.
     System,
@@ -81,6 +82,7 @@ pub enum Signer {
 /// Ed25519 half must not turn the system's Ed25519 signatures into
 /// refusals), and a publisher's only with hybrid signatures. A package
 /// no key signed: why, as the system's check says it.
+#[allow(dead_code)] // as Signer
 pub fn check_either(file: &File, size: u64, system: &Trust, publishers: &taaj::signed::Publishers) -> Result<(Index, Signer), String> {
     let why = match check(file, size, system) {
         Ok(index) => return Ok((index, Signer::System)),
@@ -99,6 +101,7 @@ pub fn check_either(file: &File, size: u64, system: &Trust, publishers: &taaj::s
 /// The bytes of apps/NAME.entry in a checked package, if it has the
 /// file: at most one byte more than an entry may be, so a longer one is
 /// refused as too long.
+#[allow(dead_code)] // as Signer
 pub fn entry_bytes(file: &File, index: &Index) -> Result<Option<Vec<u8>>, String> {
     let path = alloc::format!("apps/{}.entry", index.header.name);
     let Some(entry) = index.files.iter().find(|entry| entry.path == path) else { return Ok(None) };

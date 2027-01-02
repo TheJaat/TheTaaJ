@@ -1154,3 +1154,11 @@ smb 1 Mount 1 server:text8 port:u16 share:text8 name:text8 user:text8 domain:tex
 smb 1 Unmount 2 name:text8 &answer
 smb 1 Mounts 3 &answer
 smb 1 Answer reply status:u8 text:text
+software 1 Version 0 version:u16 &answer
+software 1 Refresh 1 &answer
+software 1 Install 2 index:text8 details:text8 names:text &answer
+software 1 Remove 3 names:text &answer
+software 1 Update 4 index:text8 details:text8 from:text16 names:text &answer
+software 1 Confirm 5 set:text8 &answer
+software 1 Rollback 6 set:text8 &answer
+software 1 Answer reply status:u8 done:u64 total:u64 text:text
