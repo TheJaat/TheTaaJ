@@ -23,6 +23,14 @@ name = "aml"
 version = "0.1.0"
 
 [[package]]
+name = "backup"
+version = "0.1.0"
+dependencies = [
+ "crypto",
+ "taajfs",
+]
+
+[[package]]
 name = "bluetooth"
 version = "0.1.0"
 dependencies = [
@@ -411,6 +419,7 @@ dependencies = [
  "acpi",
  "ahci",
  "aml",
+ "backup",
  "bluetooth",
  "bochs",
  "console",

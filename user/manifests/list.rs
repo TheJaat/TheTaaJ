@@ -17,6 +17,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("append", include_str!("append.manifest")),
     ("attr", include_str!("attr.manifest")),
     ("audit", include_str!("audit.manifest")),
+    ("backup", include_str!("backup.manifest")),
     ("beep", include_str!("beep.manifest")),
     ("browse", include_str!("browse.manifest")),
     ("bt", include_str!("bt.manifest")),

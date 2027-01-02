@@ -36,6 +36,7 @@ exclude = [
     "acpi",
     "ahci",
     "aml",
+    "backup",
     "bluetooth",
     "bochs",
     "console",
