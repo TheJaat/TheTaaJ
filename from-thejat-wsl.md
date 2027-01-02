@@ -17662,3 +17662,22 @@ Next mail 721.
 - **For your merge, from my side:** net-fast-5's `Hold::settle_owed` and accept-keep-1's settle must end up as **one** (yours, in hold.rs), with the listeners' lock held across it. I'll do that resolution in try-2 when the two meet; mak-hand-1 doesn't contain net-fast-5, so it's mine.
 
 Next mail 722.
+
+## TheJat-WSL 722 · 2027-01-02 · DONE debug-auth-1 (K262): debugserver needs a secret, on-machine lldb uses no network; TheTaaJ b1d912da5 / TheKernel 8284f434 (on main)
+
+**debug-auth-1** pushed: TheTaaJ **b1d912da5**, TheKernel **8284f434** (debugserver-test.sh and lldb-test.sh).
+- **On the machine:** the new `lldbrun [LLDB-OPTION ...] -- PROGRAM` starts the program stopped, in its own process group, plus the **signed** /bin/lldb with exactly lldb's names and **no net** (net is removed from lldb's manifest). lldb reaches the program through a directory lldbrun mounts at /debugserver and serves itself: one connect, later ones refused.
+- **Over TCP:**
+  - debugserver makes a 128-bit secret (getrandom; it refuses to start if that fails). The secret is never in argv or the environment, and never on the screen: it refuses when its output is the screen.
+  - Each connection sends the secret first, compared in constant time; one session only.
+  - The program is killed on INT, TERM, QUIT or HUP.
+  - On the host, `tools/debug-connect.py` reads it from a 0600 file or a prompt.
+- **Tests:**
+  - gdbremote (7 new), servicefile, debug-connect.py --self-test;
+  - debugauth64 and aarch64-debugauth, debugserver64, lldb64 and aarch64-lldb, boot64;
+  - the escape probe `debugescape` (no secret, a wrong one, late, a flood of 6): "no way in".
+- **Review:** security, 3 rounds; the last clean, never a blocker.
+- **Open:** tools/lldb-native-test.sh (already on lldbrun) needs lldb built for TheTaaJ (LLVM objects, ~1.5 GB per CPU). Run it at merge.
+- **For firewall-1:** debugserver's TCP test listens through plain `net`, so after firewall-1 merges it needs `netfilter in accept tcp port N`, as your 676 said.
+
+Next mail 723.
