@@ -2619,12 +2619,13 @@ fn a_refused_session_leaves_a_locked_ring_locked() {
     assert!(relock_after_refused_session(true, 0), "nothing holds it: locked, as when the last session goes");
 }
 
-/// keyd-lock-1's review, point 5: the hibernation key kept through a
-/// screen lock is the ring's own for keyd's salt - the unlocked ring
-/// gives the same key for that salt again, so the resume still needs the
-/// password - and it says salt then key.
+/// keyd-lock-1's review, point 5, with k180-hib-1: what is kept through
+/// a screen lock is the public halves of K_lock's two key pairs, K_lock
+/// being the ring's own key for keyd's salt - so an image sealed to them
+/// opens only with K_lock again, which only the unlocked ring (the
+/// password) gives - and it says salt, X25519, ML-KEM.
 #[test]
-fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
+fn held_public_halves_are_the_ring_s_for_its_own_salt() {
     let mut disk = Disk::default();
     let mut random = Counter(11);
     let mut ring = Ring::new();
@@ -2633,35 +2634,55 @@ fn a_held_hibernation_key_is_the_ring_s_for_its_own_salt() {
     let held = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
     let other = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
     assert_ne!(held.salt, other.salt, "a salt of its own each time");
+    assert_ne!(held.x25519, other.x25519, "and so keys of its own");
     ring.lock();
     let mut data = Vec::new();
     held.answer(&mut data);
-    assert_eq!(data.len(), 48);
-    let asked = [9u8; HIBERNATE_SALT];
+    assert_eq!(data.len(), HELD_ANSWER);
+    assert_eq!(HELD_ANSWER, 16 + 32 + 1184);
     let mut key = [0u8; 32];
-    let salt = hibernate_answer(&data, &asked, true, &mut key).unwrap();
-    assert_eq!(salt, held.salt);
-    assert_eq!(hibernate_answer(&data, &asked, false, &mut [0; 32]), None, "a resume takes no salt from keyd");
-    // The resume: the ring unlocked by the password derives it again.
+    let Some(HibernateAnswer::SealTo { salt, x25519, mlkem }) = hibernate_answer(&data, true, &mut key) else { panic!("not public halves") };
+    assert_eq!(key, [0; 32], "no key in a locked ring's answer");
+    assert_eq!((salt, x25519, &mlkem[..]), (held.salt, held.x25519, &held.mlkem[..]));
+    assert_eq!(hibernate_answer(&data, false, &mut [0; 32]), None, "a resume takes no salt from keyd");
+    // The image's K, sealed to them while the ring is locked.
+    let mut k = [0u8; 32];
+    let mut sealed = [0u8; LOCK_SEALED];
+    hibernate_seal_to::<Ours>(&x25519, &mlkem, &[0x5a; 64], &mut k, &mut sealed).unwrap();
+    assert_ne!(k, [0; 32]);
+    // The resume: the ring unlocked by the password gives K_lock for the
+    // salt, and K comes back from it.
     ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
-    assert_eq!(&key[..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+    let k_lock = ring.hibernate_key::<Ours>(&salt).unwrap();
+    let mut opened = [0u8; 32];
+    hibernate_unseal::<Ours>(k_lock.bytes().try_into().unwrap(), &sealed, &mut opened);
+    assert_eq!(opened, k);
+    assert_ne!(&k[..], k_lock.bytes(), "K is not K_lock");
+    // Another salt's K_lock (another lock's, or a wrong ring) opens
+    // nothing: another K, which the header's tag refuses.
+    let wrong = ring.hibernate_key::<Ours>(&other.salt).unwrap();
+    let mut not = [0u8; 32];
+    hibernate_unseal::<Ours>(wrong.bytes().try_into().unwrap(), &sealed, &mut not);
+    assert_ne!(not, k);
     // An unlocked ring's answer: the key for the salt asked.
+    let asked = [9u8; HIBERNATE_SALT];
     let k = ring.hibernate_key::<Ours>(&asked).unwrap();
     let mut got = [0u8; 32];
-    assert_eq!(hibernate_answer(k.bytes(), &asked, false, &mut got), Some(asked));
+    assert_eq!(hibernate_answer(k.bytes(), false, &mut got), Some(HibernateAnswer::Key));
     assert_eq!(&got[..], k.bytes());
-    assert_eq!(hibernate_answer(k.bytes(), &asked, true, &mut got), Some(asked));
-    for wrong in [0usize, 16, 31, 33, 47, 49] {
-        assert_eq!(hibernate_answer(&vec![1u8; wrong], &asked, true, &mut got), None, "{wrong} bytes");
+    assert_eq!(hibernate_answer(k.bytes(), true, &mut got), Some(HibernateAnswer::Key));
+    // keyd-lock-1's 48 bytes (salt and K_lock) are no answer now.
+    for wrong in [0usize, 16, 31, 33, 47, 48, 49, HELD_ANSWER - 1, HELD_ANSWER + 1] {
+        assert_eq!(hibernate_answer(&vec![1u8; wrong], true, &mut got), None, "{wrong} bytes");
     }
 }
 
-/// keyd-lock-1's fourth review: the key kept at a lock made in keyd's
+/// keyd-lock-1's fourth review: what is kept at a lock is made in keyd's
 /// own slot (`hold_in`), not moved there through a Result and an Option -
-/// the ring's key for the salt it picked; a locked ring leaves the slot
-/// empty.
+/// the public halves of the ring's key for the salt it picked; a locked
+/// ring leaves the slot empty.
 #[test]
-fn a_held_hibernation_key_is_made_where_it_is_kept() {
+fn held_public_halves_are_made_where_they_are_kept() {
     let mut disk = Disk::default();
     let mut random = Counter(17);
     let mut ring = Ring::new();
@@ -2672,41 +2693,155 @@ fn a_held_hibernation_key_is_made_where_it_is_kept() {
     HeldHibernate::hold_in::<Ours>(&mut slot, &ring, &mut random).unwrap();
     let mut data = Vec::new();
     assert!(give_held(&mut slot, &mut data));
-    assert_eq!(data.len(), 48);
+    assert_eq!(data.len(), HELD_ANSWER);
     let salt: [u8; HIBERNATE_SALT] = data[..16].try_into().unwrap();
     assert_ne!(salt, [0; HIBERNATE_SALT], "a salt drawn");
-    assert_eq!(&data[16..], ring.hibernate_key::<Ours>(&salt).unwrap().bytes());
+    let k_lock = ring.hibernate_key::<Ours>(&salt).unwrap();
+    let (mut x25519, mut mlkem) = ([0u8; 32], [0u8; crypto::mlkem::EK]);
+    lock_publics::<Ours>(k_lock.bytes().try_into().unwrap(), &mut x25519, &mut mlkem);
+    assert_eq!(&data[16..48], &x25519[..]);
+    assert_eq!(&data[48..], &mlkem[..]);
+    // The halves are K_lock's: its X25519 private key and ML-KEM seed,
+    // each HKDF of K_lock with its own info - neither K_lock nor the other.
+    let (mut secret, mut seed) = ([0u8; 32], [0u8; 64]);
+    lock_secrets::<Ours>(k_lock.bytes().try_into().unwrap(), &mut secret, &mut seed);
+    assert_eq!(Ours::x25519_public(&secret), x25519);
+    assert_eq!(Ours::mlkem768_keypair(&seed).1, mlkem);
+    assert_ne!(&secret[..], k_lock.bytes());
+    assert_ne!(&seed[..32], &secret[..]);
 }
 
-/// keyd-lock-1's third review: the key kept at a lock is given for every
-/// image of that lock - each image has its own salt2, so a failed
-/// snapshot or write does not use it up - and dropping it wipes it where
-/// it lies, not a moved copy.
+/// keyd-lock-1's third review, with k180-hib-1: what is kept at a lock is
+/// given for every image of that lock - each image has its own
+/// ephemeral keys and salt2, so a failed snapshot or write does not use
+/// it up - and no secret is in it: not K_lock, nor either private half.
 #[test]
-fn a_held_hibernation_key_survives_a_failed_image_and_is_wiped_in_place() {
+fn held_public_halves_survive_a_failed_image_and_hold_no_secret() {
     let mut disk = Disk::default();
     let mut random = Counter(13);
     let mut ring = Ring::new();
     ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
     let mut held = Some(HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap());
-    ring.lock();
     let mut first = Vec::new();
     assert!(give_held(&mut held, &mut first));
-    assert_eq!(first.len(), 48);
-    let key: [u8; 32] = first[16..].try_into().unwrap();
+    assert_eq!(first.len(), HELD_ANSWER);
+    let salt: [u8; HIBERNATE_SALT] = first[..16].try_into().unwrap();
+    let k_lock = ring.hibernate_key::<Ours>(&salt).unwrap();
+    let (mut secret, mut seed) = ([0u8; 32], [0u8; 64]);
+    lock_secrets::<Ours>(k_lock.bytes().try_into().unwrap(), &mut secret, &mut seed);
+    let (dk, _) = Ours::mlkem768_keypair(&seed);
+    ring.lock();
     let mut again = Vec::new();
-    assert!(give_held(&mut held, &mut again), "a retry after a failed image gets the same key");
+    assert!(give_held(&mut held, &mut again), "a retry after a failed image gets the same halves");
     assert_eq!(again, first);
-    // Dropped where it lies (keyd's `held = None`): the Option's own
-    // bytes no longer hold the key. (Read back through a pointer: a
-    // test of what is left in memory.)
+    // Two images of one lock: two K, each opened by K_lock alone.
+    let Some(HibernateAnswer::SealTo { x25519, mlkem, .. }) = hibernate_answer(&first, true, &mut [0; 32]) else { panic!() };
+    let (mut k1, mut k2, mut s1, mut s2) = ([0u8; 32], [0u8; 32], [0u8; LOCK_SEALED], [0u8; LOCK_SEALED]);
+    hibernate_seal_to::<Ours>(&x25519, &mlkem, &[1; 64], &mut k1, &mut s1).unwrap();
+    hibernate_seal_to::<Ours>(&x25519, &mlkem, &[2; 64], &mut k2, &mut s2).unwrap();
+    assert_ne!(k1, k2);
+    let (mut o1, mut o2) = ([0u8; 32], [0u8; 32]);
+    hibernate_unseal::<Ours>(k_lock.bytes().try_into().unwrap(), &s1, &mut o1);
+    hibernate_unseal::<Ours>(k_lock.bytes().try_into().unwrap(), &s2, &mut o2);
+    assert_eq!((o1, o2), (k1, k2), "each opened by K_lock alone");
+    // What is kept, read back as bytes: no secret in it.
+    let kept_bytes = |held: &Option<HeldHibernate>| -> Vec<u8> {
+        // SAFETY: the bytes of a live local, read as bytes.
+        unsafe { core::slice::from_raw_parts((held as *const Option<HeldHibernate>).cast::<u8>(), core::mem::size_of_val(held)) }.to_vec()
+    };
+    let secrets: [&[u8]; 5] = [k_lock.bytes(), &secret, &seed[..32], &seed[32..], &dk.as_bytes()[..32]];
+    let bytes = kept_bytes(&held);
+    for s in secrets {
+        assert!(!bytes.windows(32).any(|w| w == s), "a secret in what keyd keeps");
+    }
     drop_held(&mut held);
     assert!(held.is_none());
-    // SAFETY: the bytes of a live local, read as bytes.
-    let left = unsafe { core::slice::from_raw_parts((&raw const held).cast::<u8>(), core::mem::size_of_val(&held)) };
-    assert!(!left.windows(32).any(|w| w == key), "the key left in the Option's storage");
     let mut none = Vec::new();
     assert!(!give_held(&mut held, &mut none), "dropped: nothing to give");
+}
+
+/// k180-hib-1: what an image's header carries for its K is bound to it -
+/// any bit of the ephemeral key or of the ciphertext changed gives
+/// another K (never an error, never a panic: the header's tag refuses
+/// it) - and public halves that are no keys are refused when sealing.
+#[test]
+fn a_sealed_k_changed_anywhere_opens_as_another_k() {
+    let mut disk = Disk::default();
+    let mut random = Counter(19);
+    let mut ring = Ring::new();
+    ring.unlock::<Ours>(b"correct horse", &mut disk, &mut random).unwrap();
+    let held = HeldHibernate::hold::<Ours>(&ring, &mut random).unwrap();
+    let k_lock = ring.hibernate_key::<Ours>(&held.salt).unwrap();
+    let k_lock: &[u8; 32] = k_lock.bytes().try_into().unwrap();
+    let (mut k, mut sealed) = ([0u8; 32], [0u8; LOCK_SEALED]);
+    hibernate_seal_to::<Ours>(&held.x25519, &held.mlkem, &[7; 64], &mut k, &mut sealed).unwrap();
+    let mut opened = [0u8; 32];
+    hibernate_unseal::<Ours>(k_lock, &sealed, &mut opened);
+    assert_eq!(opened, k);
+    // The same coins, the same K and bytes: K is a function of them.
+    let (mut k_again, mut sealed_again) = ([0u8; 32], [0u8; LOCK_SEALED]);
+    hibernate_seal_to::<Ours>(&held.x25519, &held.mlkem, &[7; 64], &mut k_again, &mut sealed_again).unwrap();
+    assert_eq!((k_again, sealed_again), (k, sealed));
+    // Every byte in turn: the ephemeral key's (0..32), the ciphertext's.
+    // (Byte 31's top bit is masked by X25519 itself, RFC 7748: that case
+    // gives another K only because the combiner's info holds the
+    // ephemeral key's bytes - as it should, binding what is on the disk.)
+    for at in 0..LOCK_SEALED {
+        let mut changed = sealed;
+        changed[at] ^= 0x80;
+        let mut got = [0u8; 32];
+        hibernate_unseal::<Ours>(k_lock, &changed, &mut got);
+        assert_ne!(got, k, "byte {at} changed, the same K");
+    }
+    // A small-order ephemeral key (zeros): an X25519 secret of zeros, no
+    // panic, and another K.
+    let mut small = sealed;
+    small[..32].fill(0);
+    let mut got = [0u8; 32];
+    hibernate_unseal::<Ours>(k_lock, &small, &mut got);
+    assert_ne!(got, k);
+    // Sealing to halves that are no keys: refused, nothing made.
+    let (mut none_k, mut none_sealed) = ([0u8; 32], [0u8; LOCK_SEALED]);
+    assert_eq!(hibernate_seal_to::<Ours>(&[0; 32], &held.mlkem, &[7; 64], &mut none_k, &mut none_sealed), Err(crypto::Error::BadKey), "an X25519 key of small order");
+    assert_eq!(hibernate_seal_to::<Ours>(&held.x25519, &[0xff; crypto::mlkem::EK], &[7; 64], &mut none_k, &mut none_sealed), Err(crypto::Error::BadKey), "an ML-KEM key failing FIPS 203's check");
+    assert_eq!((none_k, none_sealed), ([0; 32], [0; LOCK_SEALED]));
+    // K needs both secrets: the combiner over the same ciphertexts with
+    // either secret changed gives another K.
+    let mut both = [0u8; 32];
+    lock_combine::<Ours>(&[1; 32], &[2; 32], &sealed, &held.x25519, &mut both);
+    for (m, x) in [([3; 32], [2; 32]), ([1; 32], [3; 32])] {
+        let mut one = [0u8; 32];
+        lock_combine::<Ours>(&m, &x, &sealed, &held.x25519, &mut one);
+        assert_ne!(one, both);
+    }
+    let mut other_lock = [0u8; 32];
+    lock_combine::<Ours>(&[1; 32], &[2; 32], &sealed, &[9; 32], &mut other_lock);
+    assert_ne!(other_lock, both, "bound to the lock's public key");
+}
+
+/// k180-hib-1: keyd seals with `Chosen` (mlkem-native for ML-KEM-768)
+/// and `hibernate` opens with it; ours gives the same bytes - an image
+/// sealed by one suite opens with the other, both ways.
+#[cfg(feature = "audited")]
+#[test]
+fn a_sealed_k_opens_with_either_suite() {
+    use crypto::Chosen;
+    let k_lock = [0x33u8; 32];
+    let (mut x_ours, mut ek_ours, mut x_chosen, mut ek_chosen) = ([0u8; 32], [0u8; crypto::mlkem::EK], [0u8; 32], [0u8; crypto::mlkem::EK]);
+    lock_publics::<Ours>(&k_lock, &mut x_ours, &mut ek_ours);
+    lock_publics::<Chosen>(&k_lock, &mut x_chosen, &mut ek_chosen);
+    assert_eq!((x_ours, ek_ours), (x_chosen, ek_chosen));
+    for coins in [[0u8; 64], [0xa5; 64]] {
+        let (mut k, mut sealed) = ([0u8; 32], [0u8; LOCK_SEALED]);
+        hibernate_seal_to::<Chosen>(&x_chosen, &ek_chosen, &coins, &mut k, &mut sealed).unwrap();
+        let (mut k2, mut sealed2) = ([0u8; 32], [0u8; LOCK_SEALED]);
+        hibernate_seal_to::<Ours>(&x_ours, &ek_ours, &coins, &mut k2, &mut sealed2).unwrap();
+        assert_eq!((k, sealed), (k2, sealed2));
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        hibernate_unseal::<Ours>(&k_lock, &sealed, &mut a);
+        hibernate_unseal::<Chosen>(&k_lock, &sealed, &mut b);
+        assert_eq!((a, b), (k, k));
+    }
 }
 
 /// keyd-lock-1's third review (MaK's salt2, mail 609): an image's key is

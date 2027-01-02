@@ -409,8 +409,9 @@ struct UserRing {
     failures: u32,
     not_before: u64,
     /// While their screen lock keeps the ring locked (keyd-lock-1's
-    /// review, point 5): an image key for a salt of keyd's, and nothing
-    /// else of the ring - what HibernateUser answers then.
+    /// review, point 5): a salt of keyd's and the public halves of the two
+    /// key pairs made from the ring's key for it (k180-hib-1) - no secret
+    /// of the ring - what HibernateUser answers then.
     held: Option<keyring::HeldHibernate>,
 }
 
@@ -783,8 +784,9 @@ impl Keyd {
         let Some(user) = self.users.iter_mut().find(|user| user.number == number) else { return };
         let was = user.ring.is_unlocked();
         // A hibernate while locked still seals the image under their own
-        // ring, never the system's (review point 5): its key for a salt of
-        // keyd's kept, made before the master key goes.
+        // ring, never the system's (review point 5): the public halves of
+        // the key pairs made from its key for a salt of keyd's kept
+        // (k180-hib-1: no secret kept), made before the master key goes.
         // Made in its slot, never moved through a Result (fourth review).
         if was {
             let _ = keyring::HeldHibernate::hold_in::<Chosen>(&mut user.held, &user.ring, &mut TaajRandom);
@@ -805,7 +807,7 @@ impl Keyd {
             of != scope
         });
         if was {
-            println!("[keyd] user {number}'s ring locked, their session kept: {closed} channels to its keys closed, {answered} waits answered locked{}", if held { "; a hibernation key kept" } else { "" });
+            println!("[keyd] user {number}'s ring locked, their session kept: {closed} channels to its keys closed, {answered} waits answered locked{}", if held { "; a hibernation public key kept" } else { "" });
         }
     }
 
@@ -849,10 +851,12 @@ impl Keyd {
                     None => Err(Error::Locked),
                 };
                 // Locked with their screen (keyd-lock-1's review, point 5):
-                // the key kept at the lock, with its salt - 48 bytes. Given
-                // for every image of the lock (third review): each image
-                // seals with HKDF(K, its own salt2), so a retry after a
-                // failed snapshot or write gets it again, and no two images
+                // the public halves kept at the lock, with its salt
+                // (k180-hib-1, keyring::HELD_ANSWER bytes). Given for every
+                // image of the lock (third review): each image seals its
+                // own K to them with fresh random bytes, and its key is
+                // HKDF(K, its own salt2), so a retry after a failed
+                // snapshot or write gets them again, and no two images
                 // share a key.
                 let held = self.users.iter_mut().find(|entry| entry.number == user).map(|entry| &mut entry.held);
                 match (key, held) {
@@ -863,10 +867,10 @@ impl Keyd {
                     (Err(Error::Locked), Some(held)) if held.is_some() => {
                         reply.push(OK);
                         keyring::give_held(held, reply);
-                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation key kept at the lock given, with its salt");
+                        println!("[keyd] user {user}'s ring is locked with their screen: the hibernation public keys kept at the lock given, with their salt");
                     }
                     (Err(Error::Locked), Some(_)) => {
-                        println!("[keyd] user {user}'s ring is locked, with no hibernation key kept: LOCKED");
+                        println!("[keyd] user {user}'s ring is locked, with no hibernation public key kept: LOCKED");
                         reply.push(LOCKED);
                     }
                     (Err(error), _) => reply.push(status(error)),

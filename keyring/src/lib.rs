@@ -2323,59 +2323,195 @@ pub fn relock_after_refused_session(was_unlocked: bool, channels: u32) -> bool {
     !was_unlocked || channels == 0
 }
 
-/// A user's hibernation key kept while their ring is locked with their
-/// screen (keyd-lock-1's review, point 5): at the lock keyd picks a salt
-/// of its own and keeps the image key `Ring::hibernate_key` gives for it
-/// - that key alone, never the master key - so that a hibernate while
-/// the screen is locked still writes an image sealed under the user's own
-/// ring, and its resume still needs their password (the ring unlocked
-/// derives the same key from the salt in the image's header). Wiped when
-/// dropped (Secret's drop).
+/// What keyd keeps for a hibernation while a user's ring is locked with
+/// their screen (keyd-lock-1's review, point 5; public since
+/// k180-hib-1): at the lock keyd picks a salt of its own, derives K_lock
+/// - the key `Ring::hibernate_key` gives for that salt - and from it two
+/// key pairs (`lock_secrets`): an X25519 one and an ML-KEM-768 one. It
+/// keeps the salt and the two public halves only; K_lock and both
+/// private halves are wiped before the ring is locked. A hibernate while
+/// the screen is locked seals its image to the public halves
+/// (`hibernate_seal_to`), and only the ring unlocked by the user's
+/// password derives K_lock again, and with it the private halves
+/// (`hibernate_unseal`) - so nothing in a locked machine's memory opens
+/// an image written during the lock. Until k180-hib-1 K_lock itself was
+/// kept here: a memory read of keyd while locked gave the key to every
+/// image of that lock (keyd-lock-1's Not done).
+///
+/// Both halves, not X25519 alone: the public keys are in keyd's memory,
+/// and so in every image of the lock (sealed); someone who learns them
+/// and keeps the disk could, with a quantum computer, solve X25519 from
+/// them and the image's ephemeral key. ML-KEM-768 (mlkem-native through
+/// `Chosen`, the user's decision of 2026-12-29) has no such shortcut, and
+/// X25519 stays for the day ML-KEM is found wanting: the image's K needs
+/// both shared secrets (`lock_combine`).
 pub struct HeldHibernate {
     salt: [u8; HIBERNATE_SALT],
-    key: Secret,
+    x25519: [u8; 32],
+    mlkem: [u8; crypto::mlkem::EK],
 }
+
+/// HibernateUser's answer's data while the ring is locked with its
+/// screen: the salt, the X25519 public key, the ML-KEM-768 encapsulation
+/// key (1232 bytes).
+pub const HELD_ANSWER: usize = HIBERNATE_SALT + 32 + crypto::mlkem::EK;
+/// What an image sealed to the lock's public halves carries in its
+/// header (`hibernate_seal_to`): the ephemeral X25519 public key, then
+/// ML-KEM-768's ciphertext (1120 bytes; devices::hibernate::LOCK).
+pub const LOCK_SEALED: usize = 32 + crypto::mlkem::CT;
+/// HKDF's info for the lock's X25519 private key, from K_lock.
+const LOCK_X25519_INFO: &[u8] = b"taaj hibernate lock x25519 v1";
+/// HKDF's info for the lock's ML-KEM-768 seed (d, then z), from K_lock.
+const LOCK_MLKEM_INFO: &[u8] = b"taaj hibernate lock ml-kem-768 v1";
+/// HKDF's info's first bytes for the image's K from the two shared
+/// secrets: then the ML-KEM ciphertext, the ephemeral X25519 public key
+/// and the lock's X25519 public key (`lock_combine`).
+const LOCK_COMBINE_INFO: &[u8] = b"taaj hibernate lock combine v1";
 
 impl HeldHibernate {
     /// Made in `slot` from the unlocked `ring`, just before it is locked:
-    /// the salt and key filled where they are kept, never moved through a
-    /// Result or an Option (keyd-lock-1's fourth review). On an error the
-    /// slot is None.
+    /// the salt and the public halves filled where they are kept, never
+    /// moved through a Result or an Option (keyd-lock-1's fourth review).
+    /// K_lock is made in a Secret here and wiped as it goes (Secret's
+    /// drop), the private halves in `lock_publics`. On an error the slot
+    /// is None.
     pub fn hold_in<S: Suite>(slot: &mut Option<HeldHibernate>, ring: &Ring, random: &mut dyn Random) -> Result<(), Error> {
         *slot = None;
-        let HeldHibernate { salt, key } = slot.insert(HeldHibernate { salt: [0; HIBERNATE_SALT], key: Secret { bytes: [0; SECRET_MAX], length: 32 } });
-        let made = random.fill(salt).and_then(|()| ring.hibernate_key_into::<S>(salt, key));
+        let HeldHibernate { salt, x25519, mlkem } = slot.insert(HeldHibernate { salt: [0; HIBERNATE_SALT], x25519: [0; 32], mlkem: [0; crypto::mlkem::EK] });
+        let mut k_lock = Secret { bytes: [0; SECRET_MAX], length: 32 };
+        let made = random.fill(salt).and_then(|()| ring.hibernate_key_into::<S>(salt, &mut k_lock)).map(|()| lock_publics::<S>(k_lock.first(), x25519, mlkem));
         if made.is_err() {
             *slot = None;
         }
         made
     }
 
-    /// Made from the unlocked `ring` (tests: moves the key).
+    /// Made from the unlocked `ring` (tests: moves what is kept).
     #[cfg(test)]
     pub fn hold<S: Suite>(ring: &Ring, random: &mut dyn Random) -> Result<HeldHibernate, Error> {
-        let mut salt = [0u8; HIBERNATE_SALT];
-        random.fill(&mut salt)?;
-        let key = ring.hibernate_key::<S>(&salt)?;
-        Ok(HeldHibernate { salt, key })
+        let mut slot = None;
+        Self::hold_in::<S>(&mut slot, ring, random)?;
+        Ok(slot.expect("made"))
     }
 
     /// HibernateUser's answer's data while the ring is locked: the salt,
-    /// then the key - 48 bytes, where an unlocked ring's is the key alone
-    /// for the salt asked.
+    /// then the public halves - `HELD_ANSWER` bytes, where an unlocked
+    /// ring's is the key alone for the salt asked.
     pub fn answer(&self, reply: &mut Vec<u8>) {
         reply.extend_from_slice(&self.salt);
-        reply.extend_from_slice(self.key.bytes());
+        reply.extend_from_slice(&self.x25519);
+        reply.extend_from_slice(&self.mlkem);
     }
 }
 
+/// The lock's private halves from K_lock, put in `x25519` and `seed`
+/// (ML-KEM-768's d then z): HKDF-SHA256 with no salt and an info of
+/// their own each, so neither is K_lock nor the other.
+fn lock_secrets<S: Suite>(k_lock: &[u8; 32], x25519: &mut [u8; 32], seed: &mut [u8; 64]) {
+    // Neither can fail: 32 and 64 bytes are within 255 hashes.
+    let _ = S::hkdf_sha256(&[], k_lock, LOCK_X25519_INFO, x25519);
+    let _ = S::hkdf_sha256(&[], k_lock, LOCK_MLKEM_INFO, seed);
+}
+
+/// The lock's public halves from K_lock, put in `x25519` and `mlkem`;
+/// the private halves made and wiped here.
+fn lock_publics<S: Suite>(k_lock: &[u8; 32], x25519: &mut [u8; 32], mlkem: &mut [u8; crypto::mlkem::EK]) {
+    let mut secret = [0u8; 32];
+    let mut seed = [0u8; 64];
+    lock_secrets::<S>(k_lock, &mut secret, &mut seed);
+    *x25519 = S::x25519_public(&secret);
+    // The decapsulation key is dropped (and wiped, its Drop) at once.
+    let (_, ek) = S::mlkem768_keypair(&seed);
+    *mlkem = ek;
+    crypto::ct::wipe(&mut secret);
+    crypto::ct::wipe(&mut seed);
+}
+
+/// K from the two shared secrets, into `k` (an X-Wing-like combiner,
+/// on HKDF-SHA256 as the rest of the image's keys): the ML-KEM secret
+/// then the X25519 one as the key material, and as the info a label of
+/// its own, ML-KEM's ciphertext, the ephemeral X25519 public key and the
+/// lock's - so K needs both secrets, and is bound to this image's
+/// ciphertexts and to the lock it was sealed to.
+fn lock_combine<S: Suite>(ss_mlkem: &[u8; 32], ss_x25519: &[u8; 32], sealed: &[u8; LOCK_SEALED], x25519_public: &[u8; 32], k: &mut [u8; 32]) {
+    let mut ikm = [0u8; 64];
+    ikm[..32].copy_from_slice(ss_mlkem);
+    ikm[32..].copy_from_slice(ss_x25519);
+    let mut info = Vec::with_capacity(LOCK_COMBINE_INFO.len() + LOCK_SEALED + 32);
+    info.extend_from_slice(LOCK_COMBINE_INFO);
+    info.extend_from_slice(&sealed[32..]);
+    info.extend_from_slice(&sealed[..32]);
+    info.extend_from_slice(x25519_public);
+    // 32 bytes: within 255 hashes.
+    let _ = S::hkdf_sha256(&[], &ikm, &info, k);
+    crypto::ct::wipe(&mut ikm);
+}
+
+/// An image's K sealed to a lock's public halves (k180-hib-1), by
+/// `hibernate` while the user's ring is locked with their screen: from
+/// 64 random bytes (an ephemeral X25519 key, then ML-KEM's coins), K put
+/// in `k` and what its header carries in `sealed`. crypto's BadKey for public
+/// halves that are no keys - an ML-KEM key failing FIPS 203's check, or
+/// an X25519 key of small order (a shared secret of zeros). Every
+/// named secret here is wiped where it lies before it returns, on every
+/// path; the `Suite` hands the shared secrets back by value, which can
+/// leave copies on the stack (the journal's Not done). `random` is the
+/// caller's to wipe.
+pub fn hibernate_seal_to<S: Suite>(x25519: &[u8; 32], mlkem: &[u8; crypto::mlkem::EK], random: &[u8; 64], k: &mut [u8; 32], sealed: &mut [u8; LOCK_SEALED]) -> Result<(), crypto::Error> {
+    let ephemeral: &[u8; 32] = random[..32].try_into().expect("32 bytes");
+    let coins: &[u8; 32] = random[32..].try_into().expect("32 bytes");
+    let (mut ss_mlkem, ciphertext) = S::mlkem768_encapsulate(mlkem, coins)?;
+    let mut ss_x25519 = match S::x25519_shared(ephemeral, x25519) {
+        Ok(shared) => shared,
+        Err(error) => {
+            crypto::ct::wipe(&mut ss_mlkem);
+            return Err(error);
+        }
+    };
+    sealed[..32].copy_from_slice(&S::x25519_public(ephemeral));
+    sealed[32..].copy_from_slice(&ciphertext);
+    lock_combine::<S>(&ss_mlkem, &ss_x25519, sealed, x25519, k);
+    crypto::ct::wipe(&mut ss_mlkem);
+    crypto::ct::wipe(&mut ss_x25519);
+    Ok(())
+}
+
+/// An image's K opened from what its header carries (`sealed`) with
+/// K_lock - keyd's key for the image's salt, given once the user's
+/// password has unlocked their ring - into `k`. The private halves are
+/// made here from K_lock and wiped. Never an error: a ciphertext that was
+/// changed gives another ML-KEM secret (its implicit rejection), an
+/// ephemeral X25519 key that was changed another X25519 secret (zeros
+/// for one of small order, which `hibernate_seal_to` never writes) - and
+/// so another K, which the image's header's tag then refuses, as it
+/// refuses any other wrong key.
+pub fn hibernate_unseal<S: Suite>(k_lock: &[u8; 32], sealed: &[u8; LOCK_SEALED], k: &mut [u8; 32]) {
+    let mut secret = [0u8; 32];
+    let mut seed = [0u8; 64];
+    lock_secrets::<S>(k_lock, &mut secret, &mut seed);
+    // The key pair kept whole and used through a reference: the
+    // decapsulation key is dropped (and wiped, its Drop) where it lies, at
+    // the block's end - binding it alone (`let (dk, _)`) or `drop(dk)`
+    // would move it first, and could leave the moved-from copy.
+    let mut ss_mlkem = {
+        let pair = S::mlkem768_keypair(&seed);
+        S::mlkem768_decapsulate(&pair.0, sealed[32..].try_into().expect("the ciphertext's bytes"))
+    };
+    crypto::ct::wipe(&mut seed);
+    let public = S::x25519_public(&secret);
+    let mut ss_x25519 = S::x25519(&secret, sealed[..32].try_into().expect("32 bytes"));
+    crypto::ct::wipe(&mut secret);
+    lock_combine::<S>(&ss_mlkem, &ss_x25519, sealed, &public, k);
+    crypto::ct::wipe(&mut ss_mlkem);
+    crypto::ct::wipe(&mut ss_x25519);
+}
+
 /// HibernateUser's answer while the ring is locked with its screen: the
-/// kept key's salt, then the key, put in `reply`. Given for every image
-/// of that lock (keyd-lock-1's third review): each image has its own
-/// salt2 (`hibernate_image_key`), so a failed snapshot or write does not
-/// use the key up, and a retry is sealed under another image key. Not
-/// moved out: what is kept stays where it lies until `drop_held` wipes
-/// it there. False: nothing kept.
+/// kept salt, then the public halves (k180-hib-1), put in `reply`. Given
+/// for every image of that lock (keyd-lock-1's third review): each image
+/// seals its own K to them with fresh random bytes and has its own salt2
+/// (`hibernate_image_key`), so a failed snapshot or write does not use
+/// them up. False: nothing kept.
 pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool {
     match held.as_ref() {
         Some(kept) => {
@@ -2386,10 +2522,10 @@ pub fn give_held(held: &mut Option<HeldHibernate>, reply: &mut Vec<u8>) -> bool 
     }
 }
 
-/// The kept key let go of (an unlock, the last session's end), wiped
-/// where it lies (keyd-lock-1's third review, bug 2): `take` would move
-/// it out first - a copy, leaving the bytes in `held`'s own storage. Set
-/// to None in place, it is dropped there, and Secret's drop wipes them.
+/// What was kept let go of (an unlock, the last session's end). Public
+/// halves only since k180-hib-1, so nothing needs wiping; set to None in
+/// place all the same (keyd-lock-1's third review, bug 2, when it held
+/// K_lock), so a secret added to it later is not left in a moved copy.
 pub fn drop_held(held: &mut Option<HeldHibernate>) {
     *held = None;
 }
@@ -2408,21 +2544,36 @@ pub fn hibernate_image_key<S: Suite>(k: &[u8], salt2: &[u8; HIBERNATE_SALT], inf
     S::hkdf_sha256(salt2, k, info, out).map_err(|_| Error::Length)
 }
 
-/// HibernateUser's answer's data, read by `hibernate`: the salt the key
-/// is for, and the key. 32 bytes: the key for the salt `asked`; 48 (a
-/// ring locked with its screen, `HeldHibernate`): keyd's salt, then the
-/// key - taken only when an image is being written (`writing`): a resume
-/// must open the image with the salt in its header. The key is put in
-/// `key` (its caller's, wiped there - not handed back by value, which
-/// would leave copies); the salt is returned. None for anything else.
-pub fn hibernate_answer(data: &[u8], asked: &[u8; HIBERNATE_SALT], writing: bool, key: &mut [u8; 32]) -> Option<[u8; HIBERNATE_SALT]> {
-    let (salt, bytes) = match data.len() {
-        32 => (*asked, data),
-        48 if writing => (data[..HIBERNATE_SALT].try_into().ok()?, &data[HIBERNATE_SALT..]),
-        _ => return None,
-    };
-    key.copy_from_slice(bytes);
-    Some(salt)
+/// What keyd's answer to HibernateUser (or Hibernate) gave.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HibernateAnswer {
+    /// The key for the salt asked, put in the caller's `key`.
+    Key,
+    /// The ring is locked with its screen (k180-hib-1): the lock's salt
+    /// and its public halves, to seal the image to (`hibernate_seal_to`).
+    SealTo { salt: [u8; HIBERNATE_SALT], x25519: [u8; 32], mlkem: alloc::boxed::Box<[u8; crypto::mlkem::EK]> },
+}
+
+/// HibernateUser's answer's data, read by `hibernate`. 32 bytes: the key
+/// for the salt `asked`, put in `key` (its caller's, wiped there - not
+/// handed back by value, which would leave copies). `HELD_ANSWER` (a
+/// ring locked with its screen, `HeldHibernate`): keyd's salt and the
+/// lock's public halves - taken only when an image is being written
+/// (`writing`): a resume must open the image with the salt in its
+/// header. None for anything else.
+pub fn hibernate_answer(data: &[u8], writing: bool, key: &mut [u8; 32]) -> Option<HibernateAnswer> {
+    match data.len() {
+        32 => {
+            key.copy_from_slice(data);
+            Some(HibernateAnswer::Key)
+        }
+        HELD_ANSWER if writing => {
+            let (salt, rest) = data.split_at(HIBERNATE_SALT);
+            let (x25519, mlkem) = rest.split_at(32);
+            Some(HibernateAnswer::SealTo { salt: salt.try_into().ok()?, x25519: x25519.try_into().ok()?, mlkem: alloc::boxed::Box::new(mlkem.try_into().ok()?) })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
