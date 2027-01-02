@@ -38,6 +38,8 @@ use crate::Ipv4;
 /// first (then renamed over it).
 pub const FILE: &str = "/etc/network";
 pub const FILE_GOOD: &str = "/etc/network.good";
+/// Each writer's copy is FILE_NEW and its process id (`FILE_NEW.PID`),
+/// renamed over FILE_GOOD and then FILE.
 pub const FILE_NEW: &str = "/etc/network.new";
 
 /// The longest file taken: far more than LINES_MOST lines of the longest

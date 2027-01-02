@@ -2077,10 +2077,20 @@ pub fn keep_interface(net: &Net, files: &crate::files::Files, on: u8) -> Result<
         return Ok(done);
     }
     let text = kept.text();
+    // A name of this writer's own for the copy being written (the code
+    // review, should-fix 5): two programs keeping at once never rename
+    // each other's half-written copy. (The read-back below narrows the
+    // race between two such writers, it does not close it: the design's
+    // "Not in this step".)
+    let new = alloc::format!("{FILE_NEW}.{}", crate::process_id());
     let write = |name: &str| -> Result<(), NotKept> {
         let failed = |error: crate::files::FileError| NotKept::Files(alloc::string::String::from(error.describe()));
-        files.write(FILE_NEW, text.as_bytes()).map_err(failed)?;
-        files.rename(FILE_NEW, name).map_err(failed)
+        files.write(&new, text.as_bytes()).map_err(failed)?;
+        files.rename(&new, name).map_err(|error| {
+            // (Not left behind in /etc: the second code review.)
+            let _ = files.remove(&new);
+            failed(error)
+        })
     };
     // The good one first: while the file is being replaced, whichever the
     // service finds is one a writer wrote whole.

@@ -1453,8 +1453,16 @@ impl Service {
             KeptFile::Read(kept) => Some((kept, alloc::string::String::from(FILE))),
             KeptFile::Absent => Some((net::kept::Kept::default(), alloc::format!("no {FILE}"))),
             KeptFile::Damaged(line, why) => {
+                let good = self.kept_file(FILE_GOOD, patience);
+                // The file service stopped answering between the two: not
+                // read - tried again, as a file never answered (the first
+                // code review's first should-fix); the damage said then,
+                // once (its second review).
+                if let KeptFile::Unreachable = good {
+                    return None;
+                }
                 println!("[net] {FILE}, line {line}: {why}: damaged");
-                Some(match self.kept_file(FILE_GOOD, patience) {
+                Some(match good {
                     KeptFile::Read(kept) => (kept, alloc::format!("the last good copy, {FILE_GOOD}")),
                     _ => (net::kept::Kept::default(), alloc::format!("nothing: {FILE_GOOD} does not read either, so every card is DHCP's")),
                 })
@@ -1515,7 +1523,9 @@ impl Service {
         if self.kept_try(WALL_WAIT, now) {
             self.kept_late();
         }
-        false
+        // Read by this very try (and applied), or given up on: the change
+        // is taken - nothing the file says can come over it now.
+        self.keep.ready()
     }
 
     /// The file read late (the file service answered after the start):
@@ -1523,9 +1533,38 @@ impl Service {
     /// - set by hand now, over its lease.
     fn kept_late(&mut self) {
         for on in 0..self.stack.interfaces().len() {
-            if !self.from_hold.get(on).copied().unwrap_or(true) && !self.addressing.manual(on) && self.addressing.describe(on, 0).trial_left == 0 {
+            let mac = self.stack.interfaces()[on].mac;
+            // (An empty hot slot's interface has no card.)
+            if mac == [0; 6] || self.addressing.describe(on, 0).trial_left > 0 {
+                continue;
+            }
+            if self.from_hold.get(on).copied().unwrap_or(false) {
+                // Taken back from the hold by hand while the file was
+                // unread: its kept routes, which the start could not add
+                // (the code review's third should-fix).
+                if self.addressing.manual(on) {
+                    let routes = self.kept_routes_for(on, mac);
+                    if !routes.is_empty() {
+                        let set = self.add_kept_routes(on, &routes);
+                        println!("[net] interface {on}: {set} kept route{}, {} read late", if set == 1 { "" } else { "s" }, net::kept::FILE);
+                    }
+                }
+            } else if !self.addressing.manual(on) {
                 self.apply_kept(on);
             }
+        }
+    }
+
+    /// The routes card `mac`'s line keeps, for interface `on` as it is now
+    /// set by hand: if the line is usable and names the same network
+    /// (address and prefix - a router or name server changed since,
+    /// `route default`, leaves the routes as good: the code review's
+    /// second should-fix).
+    fn kept_routes_for(&self, on: usize, mac: [u8; 6]) -> alloc::vec::Vec<net::kept::Route> {
+        let Some(&config) = self.stack.interfaces().get(on) else { return alloc::vec::Vec::new() };
+        match net::kept::usable_entry(&self.kept, mac) {
+            Some(Ok(entry)) if entry.manual.address == config.address && entry.manual.prefix == config.prefix => entry.routes.clone(),
+            _ => alloc::vec::Vec::new(),
         }
     }
 
@@ -1653,12 +1692,9 @@ impl Service {
                 if !self.set_for_good(on, manual) {
                     return false;
                 }
-                // Its kept routes too, if the file says the same setting
-                // (the routes set live are not in the hold, K209).
-                let routes = match net::kept::usable_entry(&self.kept, mac) {
-                    Some(Ok(entry)) if entry.manual == manual => entry.routes.clone(),
-                    _ => alloc::vec::Vec::new(),
-                };
+                // Its kept routes too, if the file keeps the same network
+                // for it (the routes set live are not in the hold, K209).
+                let routes = self.kept_routes_for(on, mac);
                 let routes = self.add_kept_routes(on, &routes);
                 println!("[net] interface {on} ({card}): by hand as before the restart: {}/{}, router {}, name server {}, {routes} kept route{}", manual.address, manual.prefix, manual.router, manual.name_server, if routes == 1 { "" } else { "s" });
                 true
@@ -2480,10 +2516,9 @@ impl Service {
         // hand, `hot_dhcp` asks nothing. (The Wi-Fi station's address is
         // never kept: its line, if one was written by hand, is only said
         // to be skipped - the file not read again for it.)
-        if !self.wifi(on) {
-            self.kept_again(now);
-        }
-        if !self.addressing.manual(on) {
+        // (A late read in `kept_again` has applied it already.)
+        let late = !self.wifi(on) && self.kept_again(now);
+        if !late && !self.addressing.manual(on) {
             self.apply_kept(on);
         }
         if link_up {
@@ -2493,20 +2528,26 @@ impl Service {
 
     /// `/etc/network` read again for a card that comes (net-keep-1): if
     /// it was read before, now - briefly; if it is still waited for, a
-    /// try now (and, read, applied to the others too); given up, not.
-    fn kept_again(&mut self, now: u64) {
+    /// try now (and, read, applied to every interface: true); given up,
+    /// not.
+    fn kept_again(&mut self, now: u64) -> bool {
         match self.keep {
-            net::kept::Reading::Read => match self.kept_load(WALL_WAIT) {
-                Some((kept, _)) => self.kept = kept,
-                None => println!("[net] {}: the file service is not answering: the copy read last is used", net::kept::FILE),
-            },
+            net::kept::Reading::Read => {
+                match self.kept_load(WALL_WAIT) {
+                    Some((kept, _)) => self.kept = kept,
+                    None => println!("[net] {}: the file service is not answering: the copy read last is used", net::kept::FILE),
+                }
+                false
+            }
             net::kept::Reading::Waiting { .. } => {
                 self.keep.now(now * MS_PER_TICK);
-                if self.kept_try(WALL_WAIT, now) {
+                let read = self.kept_try(WALL_WAIT, now);
+                if read {
                     self.kept_late();
                 }
+                read
             }
-            net::kept::Reading::GivenUp => {}
+            net::kept::Reading::GivenUp => false,
         }
     }
 

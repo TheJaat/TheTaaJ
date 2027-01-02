@@ -177,8 +177,7 @@ fn way(words: &[&str]) -> Option<(Ipv4, u8)> {
 /// kept only with an address by hand. Ends the program's way: 0, or 1.
 fn keep(program: &str, net: &Net, on: u8, routes: bool) -> i64 {
     use net::kept::{mac_text, FILE, FILE_GOOD};
-    if routes && net.addressing().ok().and_then(|all| all.get(usize::from(on)).map(|one| one.mode)) != Some(protocol::ADDRESSING_MANUAL) {
-        eprintln!("{program}: not kept: routes are kept only with an address set by hand (route address {on} ... trial 0 --keep)");
+    if !keepable(program, net, on, routes) {
         return 1;
     }
     let Some(files) = taaj::services().and_then(|services| services.lookup("files").ok()) else {
@@ -209,6 +208,33 @@ fn keep(program: &str, net: &Net, on: u8, routes: bool) -> i64 {
     }
 }
 
+/// Whether interface `on`'s setting may be kept - asked before a change
+/// with --keep is made, so that one that cannot be kept is not made
+/// either (the code review, should-fix 4): not the Wi-Fi station's; a
+/// route's only on an interface set by hand. Said if not.
+fn keepable(program: &str, net: &Net, on: u8, routes: bool) -> bool {
+    let all = match net.addressing() {
+        Ok(all) => all,
+        Err(error) => {
+            eprintln!("{program}: not kept: {}", error.describe());
+            return false;
+        }
+    };
+    let Some(&how) = all.get(usize::from(on)) else {
+        eprintln!("{program}: not kept: no interface {on}");
+        return false;
+    };
+    if how.card == protocol::CARD_WIFI {
+        eprintln!("{program}: not kept: a Wi-Fi interface's address is not kept: one address would be taken on every network it joins");
+        return false;
+    }
+    if routes && how.mode != protocol::ADDRESSING_MANUAL {
+        eprintln!("{program}: not kept: routes are kept only with an address set by hand (route address {on} ... trial 0 --keep)");
+        return false;
+    }
+    true
+}
+
 /// `words`: what came after "route". Ends the program's way: 0, 1 if the
 /// service refused, 2 if not understood.
 pub fn change(program: &str, net: &Net, words: &[&str]) -> i64 {
@@ -224,6 +250,9 @@ pub fn change(program: &str, net: &Net, words: &[&str]) -> i64 {
     // An interface's address (settings-net-1): its own refusals' words.
     if let ["address", on, rest @ ..] = words {
         let Ok(on) = on.parse::<u8>() else { return usage() };
+        if keeping && !keepable(program, net, on, false) {
+            return 1;
+        }
         let (done, said) = match rest {
             ["keep"] => (net.confirm_address(on, true), alloc::format!("interface {on}'s new address kept")),
             ["undo"] if keeping => {
@@ -284,6 +313,18 @@ pub fn change(program: &str, net: &Net, words: &[&str]) -> i64 {
         ["add", _, rest @ ..] => way(rest).map(|(_, on)| on),
         _ => None,
     };
+    // Kept or not made (the code review, should-fix 4).
+    if keeping {
+        match kept_on {
+            Some(on) if !keepable(program, net, on, true) => return 1,
+            Some(_) => {}
+            None if matches!(words, ["del", ..]) => {
+                eprintln!("{program}: not kept: no route set to it was found (route address N save keeps what the service has)");
+                return 1;
+            }
+            None => return usage(),
+        }
+    }
     let (done, said) = match words {
         ["add", to, rest @ ..] => {
             let (Some((to, prefix)), Some((via, on))) = (network(to), way(rest)) else { return usage() };
