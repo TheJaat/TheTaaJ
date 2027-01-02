@@ -103,6 +103,7 @@ const MANIFESTS: &[(&str, &str)] = &[
     ("notify", include_str!("notify.manifest")),
     ("pagerrestart", include_str!("pagerrestart.manifest")),
     ("paint", include_str!("paint.manifest")),
+    ("pdfview", include_str!("pdfview.manifest")),
     ("ping", include_str!("ping.manifest")),
     ("pkg", include_str!("pkg.manifest")),
     ("pkgcheck", include_str!("pkgcheck.manifest")),

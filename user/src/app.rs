@@ -115,6 +115,8 @@ pub struct App {
     /// A form's drop-down list and tooltips, in popups of the display's
     /// (widgets-1).
     popups: Popups,
+    /// The program draws at the monitor's scale (`scales`, pdf-1).
+    scaling: bool,
 }
 
 /// What `App` keeps of a form's popups (widgets-1): the open drop-down's
@@ -169,7 +171,21 @@ impl App {
     pub fn open(title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open(title, width, height)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default(), scaling: false }.settled())
+    }
+
+    /// The application draws at the monitor's scale (pdf-1; toolkit 1.x,
+    /// opt-in): from now on a new scale is said back to the display at
+    /// once (`Window::scaled`), the window's pixels are made again at the
+    /// size the display then gives (`Window::resize`), and each comes as
+    /// `AppEvent::Theme` - everything drawn again. `bounds` and the
+    /// surface are then in the monitor's pixels, `window.scale()` times
+    /// the window's own: the application draws its content that much
+    /// bigger (pdfview renders its page at it, so text is sharp).
+    /// Programs that never call it are drawn at scale 1, as before.
+    pub fn scales(&mut self) {
+        self.scaling = true;
+        self.window.scales();
     }
 
     /// Asks the user for a file to open (K279), under `title`: the
@@ -224,7 +240,7 @@ impl App {
     pub fn open_on(server: crate::Handle, title: &[u8], width: u32, height: u32) -> Result<App, WindowError> {
         let window = Window::open_on(server, title, width, height, crate::window::OPEN_WAIT)?;
         let format = window.format();
-        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default() }.settled())
+        Ok(App { window, theme: Theme::new(format), looks: Looks::default(), format, glyphs: None, keys: Keys::new(), shift: false, control: false, reader: false, read_last: None, pending: Vec::new(), subpixel: gui::subpixel::Subpixel::Grey, drops: None, accent: gui::accent::DEFAULT, reduce_motion: false, popups: Popups::default(), scaling: false }.settled())
     }
 
     /// The theme for what the program was told: its looks and the
@@ -641,6 +657,21 @@ impl App {
             }
             // A frame's answer (window-frames-1): the window's pacer has it
             // already; the toolkit's applications draw on events, not frames.
+            Event::Scale(scale) if self.scaling => {
+                let was = self.window.scale();
+                self.window.scaled(scale);
+                // The same scale: drawn again as it is; another: the
+                // Resize to the size at it follows, drawn then.
+                if scale == was {
+                    return Some(AppEvent::Theme);
+                }
+            }
+            Event::Resize { width, height } if self.scaling => match self.window.resize(width, height) {
+                Ok(()) => return Some(AppEvent::Theme),
+                Err(error) => {
+                    let _ = crate::debug_write(alloc::format!("[app] not drawn at {width}x{height}: {}\n", error.describe()).as_bytes());
+                }
+            },
             Event::Opened { .. } | Event::Refused(_) | Event::Resize { .. } | Event::Launch(_) | Event::Speak(_) | Event::SpeakAfter(_) | Event::InputMethod(_) | Event::Shown { .. } | Event::Buffered(_) | Event::Scale(_) | Event::Fullscreen(_) | Event::PopupDone(_) | Event::Placed { .. } => {}
         }
         None

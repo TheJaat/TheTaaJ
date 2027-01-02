@@ -206,8 +206,8 @@ pub fn walk(root: &str, reach: Reach, mut list: impl FnMut(&str, &mut dyn FnMut(
 
 /// The program that opens what was found: a directory in the file
 /// manager, a picture in `view`, a sound in `player`, a film in `video`
-/// (desktop-basics-1), a page in `browse`, anything else in `edit`
-/// (text).
+/// (desktop-basics-1), a page in `browse`, a PDF in `pdfview` (pdf-1),
+/// anything else in `edit` (text).
 pub fn opener(path: &str, is_dir: bool) -> &'static str {
     if is_dir {
         return "fileman";
@@ -222,6 +222,7 @@ pub fn opener(path: &str, is_dir: bool) -> &'static str {
         "wav" => "player",
         "avi" => "video",
         "html" | "htm" => "browse",
+        "pdf" => "pdfview",
         _ => "edit",
     }
 }
@@ -380,6 +381,7 @@ mod tests {
         assert_eq!(opener("/Samples/Videos/Bounce.AVI", false), "video");
         assert_eq!(opener("/avi", false), "edit", "a name, not a kind");
         assert_eq!(opener("/www/index.html", false), "browse");
+        assert_eq!(opener("/docs/Manual.PDF", false), "pdfview");
         assert_eq!(opener("/notes.txt", false), "edit");
         assert_eq!(opener("/.png", false), "edit", "a name that is only an extension is not a picture");
         assert_eq!(opener("/Makefile", false), "edit");

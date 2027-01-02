@@ -466,7 +466,8 @@ pub fn tab_label(number: usize, title: Option<&str>, split: bool, unseen: bool, 
 /// terminal; a desk icon's, a menu entry's or Files' open, which the
 /// shell opens the same way): `launcher::opener`'s choice - a directory
 /// in the file manager, a picture in `view`, a sound in `player`, a film
-/// in `video`, a page in `browse`, anything else in `edit`. One table
+/// in `video`, a page in `browse`, a PDF in `pdfview` (pdf-1), anything
+/// else in `edit`. One table
 /// for every opener: the terminal's own (only pictures and the rest)
 /// opened every film Files asked the desk for in `edit`
 /// (stack-batch-2).
@@ -2212,7 +2213,7 @@ mod tests {
         // edit-3. The files: /src/a.rs, /pics/x.png, /pics (a directory),
         // and one whose own name ends in ":3".
         let kind = |path: &str| match path {
-            "/src/a.rs" | "/pics/x.png" | "/odd:3" | "/x;rm -rf $(echo y)" => Ok(false),
+            "/src/a.rs" | "/pics/x.png" | "/docs/a.pdf" | "/odd:3" | "/x;rm -rf $(echo y)" => Ok(false),
             "/pics" => Ok(true),
             _ => Err("not found"),
         };
@@ -2222,6 +2223,7 @@ mod tests {
         assert_eq!(open_link("/src/a.rs:12", kind), Ok(("edit", args(&["+12", "/src/a.rs"]))));
         assert_eq!(open_link("/odd:3", kind), Ok(("edit", args(&["/odd:3"]))), "a file so named is itself");
         assert_eq!(open_link("/pics/x.png:4", kind), Ok(("view", args(&["/pics/x.png"]))));
+        assert_eq!(open_link("/docs/a.pdf", kind), Ok(("pdfview", args(&["/docs/a.pdf"]))));
         assert_eq!(open_link("/pics:4", kind), Ok(("fileman", args(&["/pics"]))));
         assert_eq!(open_link("/nowhere:4", kind), Err(NotOpened::Missing("not found")));
         // A film, a sound or a page with a place after it: opened by its

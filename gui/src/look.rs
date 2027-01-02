@@ -645,7 +645,7 @@ impl Icon {
             "calc" => Icon::Calculator,
             "settings" => Icon::Settings,
             "netsurf" | "browse" => Icon::Browser,
-            "wordgrinder" | "docread" => Icon::Document,
+            "wordgrinder" | "docread" | "pdfview" => Icon::Document,
             "view" => Icon::Pictures,
             "sc" => Icon::Spreadsheet,
             "vplay" | "video" => Icon::Video,

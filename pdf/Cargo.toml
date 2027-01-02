@@ -1,0 +1,16 @@
+[package]
+name = "pdf"
+version = "0.1.0"
+edition = "2021"
+description = "PDF files read and drawn (pdf-1, K298): untrusted bytes to page pixels and text, with no machine in it - the renderer pdfrender runs with no grants; the protocol between it and pdfview, and pdfview's logic, tested on the host and fuzzed (fuzz/)"
+publish = false
+
+[dependencies]
+# Flate and DCT: our inflate and JPEG decoders (K122).
+image = { path = "../image" }
+# TrueType outlines (K117), and the built-in stand-in fonts.
+ttf = { path = "../ttf" }
+
+[profile.test]
+# The checks the fuzz targets have: an overflow is a bug here too.
+overflow-checks = true

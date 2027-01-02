@@ -74,6 +74,20 @@ seed() { # seed TARGET DIR
         ext=$1; [ "$ext" = jpeg ] && ext=jpg
         cp "$ROOT"/image/testdata/*."$ext" "$2"/ 2>/dev/null
         ;;
+    pdf)
+        # pdf-1's own test PDFs (tools/make-test-pdf.py): a table and a
+        # stream cross-reference, an object stream, Flate, a picture,
+        # text, a broken file and deep nesting (not the inflation bomb:
+        # each run of it takes a second).
+        python3 -I "$ROOT/tools/make-test-pdf.py" "$2" && rm -f "$2/bomb.pdf"
+        ;;
+    pdf_parts)
+        # A CMap (1), a Flate stream for the filters (2), an answer and a
+        # text record (3).
+        printf '\001begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar 1 begincidrange <20> <7E> 1 endcidrange' > "$2/seed-cmap"
+        printf '\002\170\001\001\005\000\372\377hello\006\054\002\025' > "$2/seed-flate"
+        printf '\003PDF1\003\000\000\000\001\000\000\000\000\000\000\000\000\000\000\000\000\000\031D\000\000\106D\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0A\0\0\0\1\0\2\0\3\0\4\0' > "$2/seed-answer"
+        ;;
     pattern)
         # Patterns of every kind the editor takes (edit-8), each with a
         # line after a zero byte - and the pathological ones.

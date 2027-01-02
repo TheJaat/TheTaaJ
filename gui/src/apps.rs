@@ -139,6 +139,7 @@ pub const OPTIONAL: &[(&str, &str)] = &[
     ("glspin.entry", include_str!("../apps/optional/glspin.entry")),
     ("wordgrinder.entry", include_str!("../apps/optional/wordgrinder.entry")),
     ("docread.entry", include_str!("../apps/optional/docread.entry")),
+    ("pdfview.entry", include_str!("../apps/optional/pdfview.entry")),
     ("sc.entry", include_str!("../apps/optional/sc.entry")),
     ("mail.entry", include_str!("../apps/optional/mail.entry")),
     ("samples.entry", include_str!("../apps/optional/samples.entry")),

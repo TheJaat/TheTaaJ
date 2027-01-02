@@ -43,6 +43,9 @@ html = { path = "../html" }
 # K235: browse's HTTP client (keep-alive, POST, redirects) and its cookie jar.
 http = { path = "../http" }
 cookies = { path = "../cookies" }
+# PDF files read and drawn (pdf-1, K298): pdfrender draws them, in a
+# process given nothing; pdfview shows them.
+pdf = { path = "../pdf" }
 # K260: git-remote-http, the smart HTTP protocol's framing.
 gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
