@@ -44,7 +44,10 @@ use crate::{println, Handle};
 ///   routes and filter; which Wi-Fi network the machine joins. Settings'
 ///   Network page is read-only without them (K108: users see the system
 ///   read-only); listed here so the assertions keep it so.
-pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin", "net.admin", "wlan"];
+/// - `mdns.publish` (mdns-1): announces a service of this machine's on
+///   the link, under a name of the caller's choosing - one that may be
+///   another machine's printer's. `mdns` (asking) is everyone's.
+pub const ADMIN_ONLY: &[&str] = &["settings.admin", "keyring.host", "efi", "keyring.kernels", "install.disk", "install.disk.2", "install.disk.3", "mnt.release", "drivers.admin", "net.admin", "wlan", "mdns.publish"];
 
 /// Whether `name` is one of `names` - a const fn, for the assertions
 /// that USER_NAMES and REMOTE_NAMES hold none of ADMIN_ONLY.

@@ -43,6 +43,7 @@
 #define NET_OP_FIREWALL_STATUS 42
 #define NET_OP_FIREWALL_FLOWS 43
 #define NET_OP_KEEP_READY 44
+#define NET_OP_MDNS_BIND 30
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -479,6 +480,15 @@ static inline size_t net_keep_ready_encode(unsigned char *out, size_t room)
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, 44))
+        return 0;
+    return at;
+}
+
+/* On "net.mdns" only (mdns-1, docs/design/mdns.md): the Multicast DNS socket - UDP port 5353 on every interface, the groups 224.0.0.251 and ff02::fb taken while it is bound; `socket` is from now on its channel, its messages MdnsDatagram both ways. One at a time. Answered Status: OK, IN_USE, NO_ROOM, NOT_ALLOWED (on another channel). Numbers 24 to 29, 32 to 34 and 35 to 44 are other branches' (net-fast-4/5, settings-net-1; firewall-1's 40 to 43 and net-keep-1's 44, 35 to 39 left for branches in flight): a further request takes 45 or above (mak-hand-1). Handles: answer, socket. Its length, or 0 if it does not fit. */
+static inline size_t net_mdns_bind_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 30))
         return 0;
     return at;
 }
@@ -946,6 +956,27 @@ static inline size_t net_stream_room_encode(unsigned char *out, size_t room, uin
 {
     size_t at = 0;
     if (!taaj_put_u8(out, room, &at, what))
+        return 0;
+    return at;
+}
+
+/* On the mDNS socket's channel (MdnsBind), both ways: one datagram. To the program: the interface it came in on, `flags` 1 if it came to the group (0: to this machine alone), the TTL or hop limit it came with, and who sent it (an IPv4 address as ::ffff:a.b.c.d). From the program: the interface to send out of, and where to - the group (224.0.0.251 as ::ffff:224.0.0.251, or ff02::fb) or one machine; `flags` and `hops` 0: it goes with TTL 255 (RFC 6762 11). At most 9000 bytes of data. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_mdns_datagram_encode(unsigned char *out, size_t room, uint8_t interface, uint8_t flags, uint8_t hops, uint64_t address_first, uint64_t address_last, uint16_t port, const void *data, size_t data_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, interface))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, flags))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, hops))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_first))
+        return 0;
+    if (!taaj_put_u64(out, room, &at, address_last))
+        return 0;
+    if (!taaj_put_u16(out, room, &at, port))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, data, data_length))
         return 0;
     return at;
 }

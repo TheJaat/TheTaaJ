@@ -185,6 +185,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipp"
+version = "0.1.0"
+
+[[package]]
 name = "kernel64"
 version = "0.1.0"
 dependencies = [
@@ -214,6 +218,10 @@ dependencies = [
 
 [[package]]
 name = "mail"
+version = "0.1.0"
+
+[[package]]
+name = "mdns"
 version = "0.1.0"
 
 [[package]]
@@ -406,9 +414,11 @@ dependencies = [
  "imedict",
  "input",
  "install",
+ "ipp",
  "keyring",
  "lineedit",
  "mail",
+ "mdns",
  "midi",
  "mp3",
  "net",

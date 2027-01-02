@@ -48,6 +48,10 @@ gitwire = { path = "../gitwire" }
 mail = { path = "../mail" }
 # Contacts as vCards (contacts-1): the address book, and mail's recipients by name.
 vcard = { path = "../vcard" }
+# Multicast DNS and DNS-SD (mdns-1): mdnsd's querier and responder, and
+# its programs' lists; IPP and PWG Raster for `print`.
+mdns = { path = "../mdns" }
+ipp = { path = "../ipp" }
 # FLAC files, for `play` (K238).
 flac = { path = "../flac" }
 # MIDI files for play (K242, midi-1).

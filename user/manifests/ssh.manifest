@@ -3,6 +3,8 @@
 # Its heap is never swapped (K292, the M5 review):
 swap no it holds the user's private key and the connection's session keys: a key in swap outlives the boot's key in a hibernate image
 uses net
+# NAME.local names of the link, through mdnsd (mdns-1): asking only.
+uses mdns
 uses files
 # A user's key kept in their own ring (ssh-ecdsa-1: -i keyring:NAME),
 # which signs in keyd. Never keyring.admin: a user's key is their own.

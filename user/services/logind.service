@@ -15,6 +15,9 @@ grant names send
 # names it, but a session gets only what logind has, and the registry left
 # it out without a word (sshusers64, m4-all-1's night test).
 uses files tmp init imaged net dev settings packages
+# "mdns" (mdns-1): `.local` names and the services on the link, for the
+# remote sessions (REMOTE_NAMES) - asking only, not mdns.publish.
+uses mdns
 # A user's session's names are made by the registry's GIVE (users-2), as
 # the console's log-in makes them.
 uses registry.give

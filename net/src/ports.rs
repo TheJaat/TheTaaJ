@@ -11,7 +11,12 @@
 //!     another port below 1024, not a UDP port below it, and nothing
 //!     else of net.admin's (the packet filter, routes, the clock, a
 //!     restart): a broken sshd can listen where it already listens;
+//!   - "net.mdns" (mdns-1): what "net" may, and the Multicast DNS
+//!     socket (MDNS_BIND) - for the machine's mdnsd alone (`mdnsd.service`);
 //!   - "net.admin": everything.
+//!
+//! Port 5353 (MDNS_PORT) is bound by nobody, net.admin included: it is
+//! the mDNS socket's, which MDNS_BIND makes.
 //!
 //! Here, not in the service, so the rule is host-tested.
 
@@ -29,23 +34,65 @@ pub enum Asker {
     Net,
     /// "net.ssh": "net", and listening on SSH_PORT.
     Ssh,
+    /// "net.mdns" (mdns-1): the mDNS socket and the interfaces, and
+    /// nothing else of "net"'s (`may_ask`) - mdnsd parses what anyone on
+    /// the link sends, and a broken one must not open connections.
+    Mdns,
     /// "net.admin".
     Admin,
 }
 
+/// Whether the Multicast DNS socket may be made (mdns-1).
+pub fn may_bind_mdns(asker: Asker) -> bool {
+    asker == Asker::Mdns
+}
+
+/// Whether `asker` may make request `op` at all: "net.mdns" only the
+/// ones in `mdns_ops` (net.rs: MdnsBind, Interfaces, Info6); every other
+/// channel every request (each then checks its own rules).
+pub fn may_ask(asker: Asker, op: u8, mdns_ops: &[u8]) -> bool {
+    asker != Asker::Mdns || mdns_ops.contains(&op)
+}
+
 /// Whether a UDP socket may be bound to `asked` (0: any free one).
 pub fn may_bind(asked: u16, asker: Asker) -> bool {
+    asked != crate::MDNS_PORT && may_use(asked, asker)
+}
+
+/// The rule of K56: net.admin's any port, everyone's 0 and 1024 up.
+fn may_use(asked: u16, asker: Asker) -> bool {
     asker == Asker::Admin || asked == 0 || asked >= PORTS_FOR_ALL
 }
 
 /// Whether a TCP listener may be made on `asked` (0: any free one).
 pub fn may_listen(asked: u16, asker: Asker) -> bool {
-    may_bind(asked, asker) || (asker == Asker::Ssh && asked == SSH_PORT)
+    may_use(asked, asker) || (asker == Asker::Ssh && asked == SSH_PORT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_5353_is_the_mdns_sockets_alone() {
+        for asker in [Asker::Net, Asker::Ssh, Asker::Mdns, Asker::Admin] {
+            assert!(!may_bind(crate::MDNS_PORT, asker), "{asker:?}");
+            assert!(may_listen(crate::MDNS_PORT, asker), "TCP's 5353 is not mDNS's: {asker:?}");
+            assert_eq!(may_bind_mdns(asker), asker == Asker::Mdns);
+        }
+        assert!(!may_bind(80, Asker::Mdns) && may_bind(0, Asker::Mdns));
+    }
+
+    #[test]
+    fn net_mdns_asks_only_its_own_requests() {
+        let ops = [30, 7, 9];
+        for op in 0..=255u8 {
+            assert_eq!(may_ask(Asker::Mdns, op, &ops), ops.contains(&op), "{op}");
+            for asker in [Asker::Net, Asker::Ssh, Asker::Admin] {
+                assert!(may_ask(asker, op, &ops));
+            }
+        }
+    }
 
     #[test]
     fn net_ssh_adds_listening_on_22_and_nothing_else() {

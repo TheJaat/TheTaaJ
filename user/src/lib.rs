@@ -26,6 +26,7 @@ pub mod hold;
 pub mod images;
 pub mod fonts;
 pub mod keys;
+pub mod mdns;
 pub mod net;
 pub mod nic;
 pub mod nic_service;

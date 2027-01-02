@@ -239,6 +239,19 @@ pub fn hosts(name: &str) -> alloc::vec::Vec<Ip> {
     }
 }
 
+/// How long a `.local` name is waited for (mdns-1): RFC 6762 5.1's
+/// one-shot querier asks at once and again at 1 and 3 s; 4 s gives the
+/// third question's answer a second to come (review 1, finding 24: at 3 s
+/// the wait ended as the third went out).
+const MDNS_WAIT_MS: u16 = 4000;
+
+/// Whether `name` is Multicast DNS's: it ends in `.local` (any case, a
+/// final dot or not) - RFC 6762 3.
+pub fn is_local(name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    name.len() > 6 && name.is_char_boundary(name.len() - 6) && name[name.len() - 6..].eq_ignore_ascii_case(".local")
+}
+
 impl Net {
     pub fn new(requests: Handle) -> Net {
         Net { requests, connector: AtomicU64::new(CONNECTOR_UNKNOWN) }
@@ -745,6 +758,21 @@ impl Net {
         self.bind_as(net::UDP_BIND6, port)
     }
 
+    /// The Multicast DNS socket (mdns-1, abi::net::MDNS_BIND): its
+    /// channel, whose messages are MdnsDatagram both ways. On "net.mdns"
+    /// only - mdnsd's.
+    pub fn mdns_bind(&self) -> Result<Handle, NetError> {
+        let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
+        let mut reply = [0u8; REPLY_MAX];
+        match self.call(&[net::MDNS_BIND], Some(theirs), 0, &mut reply) {
+            Ok(_) => Ok(ours),
+            Err(error) => {
+                let _ = crate::close(ours);
+                Err(error)
+            }
+        }
+    }
+
     fn bind_as(&self, op: u8, port: u16) -> Result<UdpSocket, NetError> {
         let (ours, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
         let mut request = [op, 0, 0];
@@ -813,6 +841,24 @@ impl Net {
         let known: alloc::vec::Vec<Ip> = self.known(name).into_iter().filter(wanted).collect();
         if !known.is_empty() {
             return Ok(known);
+        }
+        // A `.local` name is Multicast DNS's (mdns-1, RFC 6762 3): asked
+        // of mdnsd, and never of the unicast name server - which would
+        // tell it what this machine looks for on its own link (22.1).
+        if is_local(name) {
+            let Some(mdns) = crate::mdns::Mdns::find() else { return Err(Lookup::NoAnswer) };
+            let asked = match family {
+                Family::V4 => crate::mdns::FAMILY_V4,
+                Family::V6 => crate::mdns::FAMILY_V6,
+                Family::Both => crate::mdns::FAMILY_BOTH,
+            };
+            return match mdns.resolve(name.trim_end_matches('.'), asked, MDNS_WAIT_MS) {
+                Ok(found) if found.is_empty() => Err(Lookup::NoAddress),
+                Ok(found) => Ok(found.into_iter().filter(wanted).collect()),
+                Err(crate::mdns::MdnsError::Refused(mdns::client::NO_SUCH)) => Err(Lookup::NoSuchName),
+                Err(crate::mdns::MdnsError::Refused(_)) => Err(Lookup::Failed),
+                Err(crate::mdns::MdnsError::Unreachable(_)) => Err(Lookup::NoAnswer),
+            };
         }
         let server = self.name_server(server);
         let kinds: &[u16] = match family {

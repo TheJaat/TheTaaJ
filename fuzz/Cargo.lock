@@ -122,7 +122,9 @@ dependencies = [
  "hid",
  "image",
  "input",
+ "ipp",
  "kernel64",
+ "mdns",
  "midi",
  "mp3",
  "net",
@@ -182,6 +184,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipp"
+version = "0.1.0"
+
+[[package]]
 name = "kernel64"
 version = "0.1.0"
 dependencies = [
@@ -192,6 +198,10 @@ dependencies = [
  "rtl8168",
  "virtio",
 ]
+
+[[package]]
+name = "mdns"
+version = "0.1.0"
 
 [[package]]
 name = "midi"

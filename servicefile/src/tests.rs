@@ -792,7 +792,7 @@ fn private_settings_are_logged_without_their_values() {
 fn guarded_settings_are_changed_on_settings_admin_only() {
     use crate::settings::{guarded, may_set, Channel, GUARDED_PREFIXES, GUARDED_REFUSAL};
     // ssh.admins (U2) and anything else of the SSH server's.
-    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap.", "power.suspend-wait", "user.", "audio.machine-volume"]);
+    assert_eq!(GUARDED_PREFIXES, &["ssh.", "desktop.window-limit", "swap.", "power.suspend-wait", "user.", "audio.machine-volume", "mdns."]);
     // And the window limit (k125-lock-1), swapd's budget per program
     // (K290, swap-limits-1), how long a suspend waits for the lock and
     // the key ring (keyd-lock-1), and each user's own and the machine's
@@ -810,6 +810,9 @@ fn guarded_settings_are_changed_on_settings_admin_only() {
         "user.0.volume",
         "audio.machine-volume",
         "audio.machine-volume-user",
+        // Announcing on the link, and the name said (mdns-1).
+        "mdns.announce",
+        "mdns.name",
     ] {
         assert!(guarded(name), "{name}");
         assert_eq!(may_set(Channel::Change, name), Err(GUARDED_REFUSAL), "{name} on settings.change");

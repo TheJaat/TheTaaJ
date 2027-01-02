@@ -1,0 +1,5 @@
+# dns-sd (mdns-1): the services and .local names on the link, through
+# mdnsd ("mdns"); announcing a service (-R) needs "mdns.publish", an
+# administrator's - the shell gives it only where the session has it.
+uses mdns
+uses mdns.publish

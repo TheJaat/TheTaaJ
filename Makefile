@@ -908,7 +908,8 @@ EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog
 # (gpu3d, after files.slots: k229-virgl-1's, added here by k229-blend-1).
 # (drivers drivers.admin, after jit: ddk-1's, added here by ddk-2.)
 # (wireguard, after wlan: wireguard-1's `wg`.)
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan wireguard power.watch imaged jit drivers drivers.admin carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+# (mdns mdns.publish, after imaged: mdns-1's `dns-sd` and `print`.)
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan wireguard power.watch imaged mdns mdns.publish jit drivers drivers.admin carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1274,6 +1275,10 @@ APP_PROGRAMS += contacts
 APP_PROGRAMS += greet
 # The toolkit's elements in one window (widgets-1): gui-test drives it.
 APP_PROGRAMS += widgets
+# The services and .local names on the link (mdns-1), and driverless
+# printing (IPP Everywhere): on the run disks and mdns64-test's, not on
+# every test disk (print carries TLS, HTTP and the picture decoders).
+APP_PROGRAMS += dns-sd print
 # A window drawn at its monitor's scale, that takes dropped files
 # (desktop-k232-1): monitors64-test drives it; the app guide's example.
 APP_PROGRAMS += sharp
@@ -3997,6 +4002,9 @@ kernel64-test: $(CRYPTO_C_DIR)/host/libtaaj_audited.a $(IPADIC_WORDS)
 	cd protocols && cargo test
 	cd ring && cargo test --release
 	cd net && cargo test
+	@# Multicast DNS and DNS-SD, and IPP with PWG Raster (mdns-1).
+	cd mdns && cargo test
+	cd ipp && cargo test
 	cd http && cargo test --features c
 	cd cookies && cargo test
 	cd gitwire && cargo test
@@ -10455,6 +10463,21 @@ ifeq ($(HAVE_A64),yes)
 else
 	@echo "NOTE: aarch64-displayescape-test skipped - it needs qemu-system-aarch64"
 endif
+
+# Multicast DNS, DNS-SD and driverless printing against Linux's own
+# (mdns-1, tools/mdns-test.sh): on a tap in a network namespace of this
+# user's own, Avahi and CUPS's ippeveprinter - TheTaaJ resolves and
+# browses Linux, prints a PDF, a JPEG and a PNG made PWG Raster (the
+# bytes checked here), ignores hostile packets, and Avahi resolves and
+# browses TheTaaJ once announcing is on. AVAHI_ROOT: the Ubuntu packages
+# unpacked (the script says which); it fails without them. Not in
+# test64; run it under the boots' lock.
+MDNS64_LOG = $(BUILD_DIR)/mdns64.log
+.PHONY: mdns64-test
+mdns64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(MDNS64_LOG).disk,$(BOOT_TEST_DISK_BLOCKS),dns-sd print)
+	@TFSTOOL=$(CURDIR)/$(TFSTOOL_RS) bash tools/mdns-test.sh $(ISO64_IMG) $(MDNS64_LOG).disk $(MDNS64_LOG)
+	@echo "mdns64-test passed"
 
 # The network-escape fuzzer (K248's network step, escape-net-1):
 # programs handed only a connection with its rings, a listener and a

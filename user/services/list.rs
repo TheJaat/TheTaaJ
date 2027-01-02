@@ -35,6 +35,7 @@ const SERVICE_FILES: &[(&str, &str)] = &[
     ("keyd", include_str!("keyd.service")),
     ("logd", include_str!("logd.service")),
     ("logind", include_str!("logind.service")),
+    ("mdnsd", include_str!("mdnsd.service")),
     ("memd", include_str!("memd.service")),
     ("mnt", include_str!("mnt.service")),
     ("net", include_str!("net.service")),

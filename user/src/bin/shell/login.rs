@@ -1452,8 +1452,9 @@ const SETTINGS_PATIENCE: u64 = 2 * abi::TICKS_PER_SECOND;
 // design): init hands it to the signed, dynamic /bin/rustc alone.
 // "drivers" (ddk-1): a package's client opens a packaged driver by name
 // and does nothing else (its administration, drivers.admin, is
-// ADMIN_ONLY).
-const USER_NAMES: &[&str] = &["init", "imaged", "net", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code", "drivers"];
+// ADMIN_ONLY). "mdns" (mdns-1): asking what is on the link, everyone's
+// (publishing, mdns.publish, is ADMIN_ONLY).
+const USER_NAMES: &[&str] = &["init", "imaged", "net", "mdns", "audio", "power.watch", "settings", "settings.change", "mnt.look", "windows", "screen.text", "dev", "packages", "jit", "carried.build-code", "drivers"];
 // No name only an administrator's session has (settings-guard-1:
 // settings.admin, which changes ssh.admins): checked as it is built.
 const _: () = assert!(taaj::session::none_admin_only(USER_NAMES));

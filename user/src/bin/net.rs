@@ -529,6 +529,14 @@ const KEY_BELL: u64 = 9;
 /// A shard's thread's connector (net-fast-4): connections asked of it
 /// straight.
 const KEY_CONNECTS: u64 = 10;
+/// "net.mdns"'s requests (mdns-1): MDNS_BIND, INTERFACES and INFO6
+/// only (`ports::may_ask`) - for the machine's mdnsd alone. Its
+/// socket's channel, when bound, is KEY_MDNS_SOCKET. (Not 7 and 8:
+/// the fourth card's frames and the Wi-Fi station's INFO have them -
+/// a clash the compiler only half saw, journal NNN-mdns-1's bug 4. Not
+/// 10: net-fast-4's KEY_CONNECTS, on a shard's port.)
+const KEY_MDNS: u64 = 12;
+const KEY_MDNS_SOCKET: u64 = 13;
 const KEY_SOCKET: u64 = 1 << 16;
 const KEY_LISTENER: u64 = 2 << 16;
 const KEY_STREAM: u64 = 3 << 16;
@@ -905,6 +913,9 @@ struct Service {
     /// server's.
     dhcp: [Option<dhcp::Client>; CARDS_MAX],
     sockets: [Option<Socket>; SOCKETS],
+    /// The Multicast DNS socket's channel (mdns-1, MDNS_BIND): port 5353
+    /// on every interface, the groups taken while it is bound.
+    mdns: Option<Handle>,
     /// What the threads share (K203 step 3): the cards, the listeners,
     /// the shards' doorbells. The connections' streams are their
     /// shard's thread's (`ShardThread`).
@@ -1187,6 +1198,27 @@ const KEY_WLAN_INFO: u64 = 8;
 /// And the WireGuard tunnel's (wireguard-1).
 const KEY_WG_INFO: u64 = 10;
 
+// Every fixed key of the control thread's port differs (mdns-1's bug 4:
+// KEY_MDNS was given 7, the fourth card's frames' key, and only the
+// match on 8 drew a warning). A new key of that port is added to this
+// list. KEY_BELL is a shard's port's, listed so that no control key
+// takes it; a shard's other keys (net-fast-4's KEY_CONNECTS) need not be.
+// (KEY_WG_INFO, wireguard-1's, added when mak-hand-1 put the two
+// branches together: 10 is KEY_CONNECTS's too, but on the shards' ports.)
+const _: () = {
+    let keys = [KEY_FRAMES, KEY_REQUESTS, KEY_ADMIN, KEY_FRAMES_2, KEY_FRAMES_3, KEY_USB_INFO, KEY_SSH, KEY_FRAMES_4, KEY_WLAN_INFO, KEY_BELL, KEY_MDNS, KEY_MDNS_SOCKET, KEY_WG_INFO];
+    let mut i = 0;
+    while i < keys.len() {
+        let mut j = i + 1;
+        while j < keys.len() {
+            assert!(keys[i] != keys[j], "two of net's port keys are the same");
+            j += 1;
+        }
+        assert!(keys[i] < KEY_SOCKET, "a fixed key in the slots' ranges");
+        i += 1;
+    }
+};
+
 /// The cards that come and go: their names, what the log calls them,
 /// and the key their INFO's answer comes with. The USB adapter first
 /// (net-usb-1); the Wi-Fi station (k218-sim-1) is one too - its card is
@@ -1322,8 +1354,12 @@ impl Service {
         if self.groups_told != Some(generation) {
             self.groups_told = Some(generation);
             for (on, nic) in card.lock().iter_mut().enumerate() {
-                if nic.groups(&self.stack.groups6(on)).is_err() {
-                    println!("[net] the card's driver takes no groups: IPv6 cannot find its neighbours");
+                // IPv6's, and the mDNS group's over IPv4 while it is taken
+                // (mdns-1): `set_mdns` moves the generation on too.
+                let mut groups = self.stack.groups6(on);
+                groups.extend(self.stack.groups4(on));
+                if nic.groups(&groups).is_err() {
+                    println!("[net] the card's driver takes no groups: IPv6 cannot find its neighbours, nor Multicast DNS its group");
                 }
             }
         }
@@ -1802,6 +1838,15 @@ impl Service {
         }
     }
 
+    /// The mDNS socket closed (its program gone): the groups let go.
+    fn close_mdns(&mut self) {
+        if let Some(channel) = self.mdns.take() {
+            let _ = taaj::close(channel);
+            self.stack.set_mdns(false);
+            println!("[net] Multicast DNS: the groups let go");
+        }
+    }
+
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
             forget(self.shared.hold.as_ref(), "udp", socket.port);
@@ -2217,7 +2262,33 @@ impl Service {
                     answer(reply, &message);
                 }
             }
-            Received::Udp { from, from_port, to_port, payload, packet } => {
+            // Multicast DNS (mdns-1): port 5353 is the mDNS socket's alone,
+            // and what comes to its group is for nothing else. Sent to
+            // everyone (255.255.255.255 or a network's broadcast) it is
+            // dropped: mDNS never sends so, and answering it would let one
+            // machine make every other shout.
+            Received::Udp { from, from_port, to, to_port, hops, on, payload, .. } if to_port == net::MDNS_PORT || to == Ip::V4(Ipv4::MDNS) || to == Ip::V6(Ipv6::MDNS) => {
+                let group = to == Ip::V4(Ipv4::MDNS) || to == Ip::V6(Ipv6::MDNS);
+                let Some(channel) = self.mdns.filter(|_| to_port == net::MDNS_PORT && (group || self.stack.is_mine_ip(to))) else {
+                    self.not_taken += 1;
+                    return;
+                };
+                let mut message = [0u8; abi::MESSAGE_MAX as usize];
+                let datagram = protocol::MdnsDatagram { interface: on as u8, group, hops, address: from.to_ipv6().0, port: from_port, data: payload };
+                let Some(length) = protocol::mdns_datagram_encode(&mut message, &datagram) else {
+                    self.not_taken += 1;
+                    return;
+                };
+                match taaj::send(channel, &message[..length], &[]) {
+                    Ok(()) => {}
+                    Err(Error::QueueFull) => self.not_taken += 1,
+                    Err(_) => {
+                        self.not_taken += 1;
+                        self.close_mdns();
+                    }
+                }
+            }
+            Received::Udp { from, from_port, to_port, payload, packet, .. } => {
                 // (An IPv4 socket has no way to say an IPv6 address: to
                 // it, that datagram is for a port nobody has.)
                 let takes = |socket: &Socket| socket.port == to_port && (socket.six || matches!(from, Ip::V4(_)));
@@ -2954,6 +3025,9 @@ impl Service {
         let listeners = self.shared.listeners.lock();
         let listeners = listeners.iter().enumerate().filter_map(|(n, listener)| Some((listener.as_ref()?.channel, Watched::Listener(n))));
         wanted.extend(sockets.chain(listeners).map(|(handle, what)| (what.key(), handle)));
+        if let Some(mdns) = self.mdns {
+            wanted.push((KEY_MDNS_SOCKET, mdns));
+        }
     }
 }
 
@@ -3645,6 +3719,71 @@ impl ShardThread {
 
 impl Service {
 
+    /// MDNS_BIND (mdns-1): the mDNS socket, "net.mdns"'s only, one at a
+    /// time; the groups taken on every interface from now on. Not kept in
+    /// the hold (K59): after a restart mdnsd finds its channel closed and
+    /// asks again.
+    fn bind_mdns(&mut self, reply: Handle, channel: Handle, asker: Asker) {
+        let status = if !net::ports::may_bind_mdns(asker) {
+            protocol::NOT_ALLOWED
+        } else if self.mdns.is_some() {
+            // (One whose program has gone is closed when its channel
+            // says so - `mdns_message` - and then another may be made:
+            // mdnsd, started again, asks until it is.)
+            protocol::IN_USE
+        } else {
+            protocol::OK
+        };
+        if status != protocol::OK {
+            let _ = taaj::close(channel);
+            return answer(reply, &[status]);
+        }
+        self.mdns = Some(channel);
+        self.stack.set_mdns(true);
+        println!("[net] Multicast DNS: the groups 224.0.0.251 and ff02::fb taken");
+        answer(reply, &[protocol::OK]);
+    }
+
+    /// A message on the mDNS socket's channel: an MdnsDatagram to send
+    /// out of the interface it names, with TTL 255 - to the group it
+    /// names, or to one machine on port 5353's behalf; anything else
+    /// dropped. Or its program's going.
+    fn mdns_message(&mut self, card: &Cards, now: u64) {
+        let Some(channel) = self.mdns else { return };
+        for _ in 0..MESSAGES_AT_ONCE {
+            if !waiting(channel) {
+                return;
+            }
+            let mut message = [0u8; abi::MESSAGE_MAX as usize];
+            let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+            match taaj::receive(channel, &mut message, &mut handles) {
+                Ok((length, count)) => {
+                    for &handle in &handles[..count] {
+                        let _ = taaj::close(handle);
+                    }
+                    let Some(datagram) = protocol::mdns_datagram_decode(&message[..length]) else { continue };
+                    let address = Ip::from_ipv6(Ipv6(datagram.address));
+                    // Its flag and its address agree (review 1, finding 10).
+                    if datagram.group != (address == Ip::V4(Ipv4::MDNS) || address == Ip::V6(Ipv6::MDNS)) {
+                        continue;
+                    }
+                    let to = match address {
+                        // The group it names, or one machine - no other
+                        // group, and not everyone.
+                        Ip::V4(to) if to == Ipv4::MDNS => Ip::V4(to),
+                        Ip::V6(to) if to == Ipv6::MDNS => Ip::V6(to),
+                        Ip::V4(to) if to.is_multicast() || to == Ipv4::BROADCAST || to == Ipv4::NONE => continue,
+                        Ip::V6(to) if to.is_multicast() || to.is_unspecified() => continue,
+                        to => to,
+                    };
+                    let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
+                    self.stack.send_udp_as(usize::from(datagram.interface), 255, net::MDNS_PORT, to, datagram.port, datagram.data, now * MS_PER_TICK, &mut wire);
+                }
+                Err(_) => return self.close_mdns(),
+            }
+        }
+    }
+
     fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, asker: Asker, six: bool) {
         let admin = asker == Asker::Admin;
         let taken = |sockets: &[Option<Socket>; SOCKETS], port: u16| sockets.iter().flatten().any(|socket| socket.port == port);
@@ -3704,6 +3843,17 @@ impl Service {
     /// One message on a request channel: "net"'s, "net.ssh"'s (sshd-k7:
     /// "net"'s, and a listener on port 22), or "net.admin"'s (K56).
     fn request(&mut self, request: &[u8], handles: &[Handle], card: &Cards, now: u64, asker: Asker) {
+        // "net.mdns" (mdns-1): its socket and the interfaces, nothing
+        // else - no TCP, no other port, no ping, no name server.
+        if !net::ports::may_ask(asker, request.first().copied().unwrap_or(0), &[protocol::MDNS_BIND, protocol::INTERFACES, protocol::INFO6]) {
+            if let Some(&reply) = handles.first() {
+                answer(reply, &[protocol::NOT_ALLOWED]);
+            }
+            for &extra in handles.iter().skip(1) {
+                let _ = taaj::close(extra);
+            }
+            return;
+        }
         let admin = asker == Asker::Admin;
         match (request, handles) {
             // Frames dropped on purpose (K35's test of a lossy network).
@@ -4128,6 +4278,7 @@ impl Service {
                     answer(reply, &[protocol::NOT_ALLOWED]);
                 }
             }
+            ([protocol::MDNS_BIND], &[reply, channel]) => self.bind_mdns(reply, channel, asker),
             (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, asker, false),
             (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, asker, true),
             (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, asker, false),
@@ -4212,7 +4363,13 @@ impl Service {
                 } else {
                     protocol::datagram_decode(&message[..length]).map(|(to, port, data)| (Ip::V4(Ipv4(to)), port, data))
                 };
-                if let Some((to, port, data)) = decoded {
+                // No group (mdns-1): an ordinary socket speaking for the
+                // machine in the mDNS group, or any other, is not let.
+                let group = |to: &Ip| match to {
+                    Ip::V4(to) => to.is_multicast(),
+                    Ip::V6(to) => to.is_multicast(),
+                };
+                if let Some((to, port, data)) = decoded.filter(|(to, _, _)| !group(to)) {
                     let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
                     // What became of it is counted by the stack; the
                     // program is not told, as on any network.
@@ -4274,6 +4431,9 @@ fn main() -> i64 {
     // "net.ssh"'s (sshd-k7), if init gave them: the 7th grant of
     // net.service, after the crash record and the hold.
     let mut ssh_requests = taaj::startup_handle(6);
+    // "net.mdns"'s (mdns-1), if init gave them: the 8th grant, after
+    // net.ssh's.
+    let mut mdns_requests = taaj::startup_handle(7);
     // The cards (K57): the first, and a second if there is one - or none
     // yet: a machine whose network is a USB adapter alone (net-usb-1)
     // waits for one, its first interface kept for it.
@@ -4352,6 +4512,7 @@ fn main() -> i64 {
         dns: Ipv4::NONE,
         dhcp: [None, None, None, None],
         sockets: [None; SOCKETS],
+        mdns: None,
         shared: Arc::clone(&shared),
         next_tcp_port: FIRST_FREE_PORT,
         connectors: alloc::vec::Vec::new(),
@@ -4665,6 +4826,9 @@ fn main() -> i64 {
         if let Some(ssh) = ssh_requests {
             wanted.push((KEY_SSH, ssh));
         }
+        if let Some(mdns) = mdns_requests {
+            wanted.push((KEY_MDNS, mdns));
+        }
         service.watched(&mut wanted);
         bindings.update(&wanted);
         let mut keys = [0u64; 1];
@@ -4810,6 +4974,19 @@ fn main() -> i64 {
                     }
                 }
             }
+            KEY_MDNS => {
+                let Some(mdns) = mdns_requests else { continue };
+                let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
+                match taaj::receive(mdns, &mut message, &mut handles) {
+                    Ok((length, handed)) => service.request_that_lives(&message[..length], &handles[..handed], card, now, Asker::Mdns),
+                    Err(Error::PeerClosed) => mdns_requests = None,
+                    Err(error) => {
+                        println!("[net] cannot receive: {error:?}");
+                        return 4;
+                    }
+                }
+            }
+            KEY_MDNS_SOCKET => service.mdns_message(card, now),
             key => match Watched::of(key) {
                 Some(Watched::Socket(n)) => service.socket(n, card, now),
                 Some(Watched::Listener(n)) => service.listener(n, card, now),

@@ -1,0 +1,8 @@
+[package]
+name = "mdns"
+version = "0.1.0"
+edition = "2021"
+description = "Multicast DNS and DNS-SD (RFC 6762, RFC 6763): messages read strictly and written, a cache, a querier and a responder, as bytes and milliseconds - no sockets, no clock"
+publish = false
+
+[dependencies]

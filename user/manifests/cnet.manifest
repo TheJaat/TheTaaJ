@@ -1,2 +1,4 @@
 # cnet: it uses the network.
 uses net
+# NAME.local names of the link, through mdnsd (mdns-1): asking only.
+uses mdns

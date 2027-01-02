@@ -3339,6 +3339,13 @@ fn main() -> i64 {
     // And "net.ssh"'s (sshd-k7, K185 step 7): "net"'s, and a listener on
     // port 22 - the machine's sshd's, so it needs no net.admin.
     let Ok((net_ssh_in, net_ssh_out)) = keeper.pair("net.ssh.in") else { return 2 };
+    // And "net.mdns"'s (mdns-1): the Multicast DNS socket (port 5353 and
+    // the groups) and the interfaces, nothing else - mdnsd's alone.
+    let Ok((net_mdns_in, net_mdns_out)) = keeper.pair("net.mdns.in") else { return 2 };
+    // mdnsd's (mdns-1): "mdns", the questions every session may ask, and
+    // "mdns.publish", services announced - an administrator's.
+    let Ok((mdns_in, mdns_out)) = keeper.pair("mdns.in") else { return 2 };
+    let Ok((mdns_publish_in, mdns_publish_out)) = keeper.pair("mdns.publish.in") else { return 2 };
     // power's: the only channel that can ask it anything - init's end
     // stays here, and nobody is given a copy - and its description.
     let Ok((power_asked, power_ask)) = keeper.pair("power.asked") else { return 2 };
@@ -3484,7 +3491,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 200] = [
+    let named: [(&str, Handle); 206] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3588,6 +3595,12 @@ fn main() -> i64 {
         ("net.admin.out", net_admin_out),
         ("net.ssh.in", net_ssh_in),
         ("net.ssh.out", net_ssh_out),
+        ("net.mdns.in", net_mdns_in),
+        ("net.mdns.out", net_mdns_out),
+        ("mdns.in", mdns_in),
+        ("mdns.out", mdns_out),
+        ("mdns.publish.in", mdns_publish_in),
+        ("mdns.publish.out", mdns_publish_out),
         ("hid.devices.rx", hid_devices_rx),
         ("i2chid.devices.rx", i2chid_devices_rx),
         ("drivers.devices.rx", drivers_devices_rx),
@@ -3848,6 +3861,19 @@ fn main() -> i64 {
         let _unused = keeper.close_end("net.in", (net_in, net_out), 0);
         let _unused = keeper.close_end("net.admin.in", (net_admin_in, net_admin_out), 0);
         let _unused = keeper.close_end("net.ssh.in", (net_ssh_in, net_ssh_out), 0);
+        let _unused = keeper.close_end("net.mdns.in", (net_mdns_in, net_mdns_out), 0);
+    }
+    // mdnsd's request channels alike (mdns-1): closed where it will not
+    // run (recovery, no network), so a `.local` name fails at once.
+    let mdnsd_runs = conf.order(holds).contains(&"mdnsd")
+        && SERVICE_FILES
+            .iter()
+            .find(|(file, _)| *file == "mdnsd")
+            .and_then(|&(_, text)| servicefile::service("mdnsd", text).ok())
+            .is_some_and(|file| file.runs(holds));
+    if !mdnsd_runs {
+        let _unused = keeper.close_end("mdns.in", (mdns_in, mdns_out), 0);
+        let _unused = keeper.close_end("mdns.publish.in", (mdns_publish_in, mdns_publish_out), 0);
     }
     let mut services: alloc::vec::Vec<Service> = alloc::vec::Vec::new();
     // Each file's services, in init.conf's order: a file of places once

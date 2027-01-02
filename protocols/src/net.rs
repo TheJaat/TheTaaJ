@@ -44,6 +44,7 @@ pub const OP_FIREWALL_GET: u8 = 41;
 pub const OP_FIREWALL_STATUS: u8 = 42;
 pub const OP_FIREWALL_FLOWS: u8 = 43;
 pub const OP_KEEP_READY: u8 = 44;
+pub const OP_MDNS_BIND: u8 = 30;
 
 /// The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older.
 ///
@@ -1228,6 +1229,33 @@ impl KeepReady {
     }
 }
 
+/// On "net.mdns" only (mdns-1, docs/design/mdns.md): the Multicast DNS socket - UDP port 5353 on every interface, the groups 224.0.0.251 and ff02::fb taken while it is bound; `socket` is from now on its channel, its messages MdnsDatagram both ways. One at a time. Answered Status: OK, IN_USE, NO_ROOM, NOT_ALLOWED (on another channel). Numbers 24 to 29, 32 to 34 and 35 to 44 are other branches' (net-fast-4/5, settings-net-1; firewall-1's 40 to 43 and net-keep-1's 44, 35 to 39 left for branches in flight): a further request takes 45 or above (mak-hand-1).
+///
+/// Its handles, in order: answer, socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsBind;
+
+impl MdnsBind {
+    pub const OP: u8 = 30;
+    pub const HANDLES: usize = 2;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, Self::OP)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &[u8]) -> Option<Self> {
+        let mut at = 0;
+        if get_u8(message, &mut at)? != Self::OP {
+            return None;
+        }
+        (at == message.len()).then_some(MdnsBind)
+    }
+}
+
 /// What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Status {
@@ -2310,6 +2338,48 @@ impl StreamRoom {
     }
 }
 
+/// On the mDNS socket's channel (MdnsBind), both ways: one datagram. To the program: the interface it came in on, `flags` 1 if it came to the group (0: to this machine alone), the TTL or hop limit it came with, and who sent it (an IPv4 address as ::ffff:a.b.c.d). From the program: the interface to send out of, and where to - the group (224.0.0.251 as ::ffff:224.0.0.251, or ff02::fb) or one machine; `flags` and `hops` 0: it goes with TTL 255 (RFC 6762 11). At most 9000 bytes of data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsDatagram<'a> {
+    pub interface: u8,
+    pub flags: u8,
+    pub hops: u8,
+    pub address_first: u64,
+    pub address_last: u64,
+    pub port: u16,
+    pub data: &'a [u8],
+}
+
+impl<'a> MdnsDatagram<'a> {
+    pub const HANDLES: usize = 0;
+
+    /// Written into `out`: its length, or None if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        let mut at = 0;
+        put_u8(out, &mut at, self.interface)?;
+        put_u8(out, &mut at, self.flags)?;
+        put_u8(out, &mut at, self.hops)?;
+        put_u64(out, &mut at, self.address_first)?;
+        put_u64(out, &mut at, self.address_last)?;
+        put_u16(out, &mut at, self.port)?;
+        put_bytes(out, &mut at, self.data)?;
+        Some(at)
+    }
+
+    /// Read from `message`: None if it is not one.
+    pub fn decode(message: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        let interface = get_u8(message, &mut at)?;
+        let flags = get_u8(message, &mut at)?;
+        let hops = get_u8(message, &mut at)?;
+        let address_first = get_u64(message, &mut at)?;
+        let address_last = get_u64(message, &mut at)?;
+        let port = get_u16(message, &mut at)?;
+        let data = get_bytes(message, &mut at)?;
+        (at == message.len()).then_some(MdnsDatagram { interface, flags, hops, address_first, address_last, port, data })
+    }
+}
+
 /// Any request of the protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
@@ -2350,6 +2420,7 @@ pub enum Request<'a> {
     FirewallStatus(FirewallStatus),
     FirewallFlows(FirewallFlows),
     KeepReady(KeepReady),
+    MdnsBind(MdnsBind),
 }
 
 impl<'a> Request<'a> {
@@ -2393,6 +2464,7 @@ impl<'a> Request<'a> {
             FirewallStatus::OP => FirewallStatus::decode(message).map(Request::FirewallStatus),
             FirewallFlows::OP => FirewallFlows::decode(message).map(Request::FirewallFlows),
             KeepReady::OP => KeepReady::decode(message).map(Request::KeepReady),
+            MdnsBind::OP => MdnsBind::decode(message).map(Request::MdnsBind),
             _ => None,
         }
     }
@@ -2587,6 +2659,11 @@ mod written_tests {
         assert_eq!(KeepReady::decode(&out[..n]), Some(sent));
         assert_eq!(Request::decode(&out[..n]), Some(Request::KeepReady(sent)));
         assert_eq!(KeepReady::decode(&out[..n + 1]), None);
+        let sent = MdnsBind;
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(MdnsBind::decode(&out[..n]), Some(sent));
+        assert_eq!(Request::decode(&out[..n]), Some(Request::MdnsBind(sent)));
+        assert_eq!(MdnsBind::decode(&out[..n + 1]), None);
         let sent = Status { status: 7 };
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(Status::decode(&out[..n]), Some(sent));
@@ -2714,5 +2791,8 @@ mod written_tests {
         let n = sent.encode(&mut out).unwrap();
         assert_eq!(StreamRoom::decode(&out[..n]), Some(sent));
         assert_eq!(StreamRoom::decode(&out[..n + 1]), None);
+        let sent = MdnsDatagram { interface: 7, flags: 7, hops: 7, address_first: 0x1234_5678_9abc_def0, address_last: 0x1234_5678_9abc_def0, port: 0x1234, data: b"x" };
+        let n = sent.encode(&mut out).unwrap();
+        assert_eq!(MdnsDatagram::decode(&out[..n]), Some(sent));
     }
 }

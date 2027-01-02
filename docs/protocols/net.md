@@ -429,6 +429,16 @@ Whether /etc/network, the interfaces kept across a boot (net-keep-1, docs/design
 
 Handles, in order: answer.
 
+## MdnsBind (request 30)
+
+On "net.mdns" only (mdns-1, docs/design/mdns.md): the Multicast DNS socket - UDP port 5353 on every interface, the groups 224.0.0.251 and ff02::fb taken while it is bound; `socket` is from now on its channel, its messages MdnsDatagram both ways. One at a time. Answered Status: OK, IN_USE, NO_ROOM, NOT_ALLOWED (on another channel). Numbers 24 to 29, 32 to 34 and 35 to 44 are other branches' (net-fast-4/5, settings-net-1; firewall-1's 40 to 43 and net-keep-1's 44, 35 to 39 left for branches in flight): a further request takes 45 or above (mak-hand-1).
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | (what it is) | u8 = 30 |
+
+Handles, in order: answer, socket.
+
 ## Status (a reply)
 
 What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE).
@@ -798,4 +808,18 @@ On a connection's channel, both ways (K210): room in the ring the receiver write
 | Byte | Field | Type |
 |---|---|---|
 | 0 | what | u8 |
+
+## MdnsDatagram (a reply)
+
+On the mDNS socket's channel (MdnsBind), both ways: one datagram. To the program: the interface it came in on, `flags` 1 if it came to the group (0: to this machine alone), the TTL or hop limit it came with, and who sent it (an IPv4 address as ::ffff:a.b.c.d). From the program: the interface to send out of, and where to - the group (224.0.0.251 as ::ffff:224.0.0.251, or ff02::fb) or one machine; `flags` and `hops` 0: it goes with TTL 255 (RFC 6762 11). At most 9000 bytes of data.
+
+| Byte | Field | Type |
+|---|---|---|
+| 0 | interface | u8 |
+| 1 | flags | u8 |
+| 2 | hops | u8 |
+| 3 | address_first | u64 |
+| 11 | address_last | u64 |
+| 19 | port | u16 |
+| 21 | data | bytes |
 

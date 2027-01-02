@@ -222,6 +222,15 @@ pub mod ipv4 {
         write_flags(packet, protocol, source, destination, identification, payload, flags);
     }
 
+    /// The header at the start of `packet` with TTL `ttl`, its checksum
+    /// made again (mdns-1: Multicast DNS sends with 255, RFC 6762 11).
+    pub fn set_ttl(packet: &mut [u8], ttl: u8) {
+        packet[8] = ttl;
+        packet[10..12].copy_from_slice(&[0, 0]);
+        let sum = checksum::of(&packet[..HEADER]);
+        packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+
     fn write_flags(packet: &mut [u8], protocol: u8, source: Ipv4, destination: Ipv4, identification: u16, payload: usize, flags_and_offset: u16) {
         packet[0] = 0x45; // version 4, a header of 5 words
         packet[1] = 0;

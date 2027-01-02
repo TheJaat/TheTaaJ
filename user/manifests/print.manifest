@@ -1,0 +1,7 @@
+# print (mdns-1): printers found on the link through mdnsd ("mdns"),
+# spoken to over the network (IPP on HTTP, IPPS over TLS); the files,
+# only read: the document printed, /etc/tls's certificates and
+# /etc/hosts.
+uses mdns
+uses net
+uses files from files.look
