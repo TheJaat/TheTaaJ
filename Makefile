@@ -5769,6 +5769,19 @@ settingsnet64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/settings-net-test.sh $(ISO64_DIR) $(SETTINGSNET64_LOG).disk $(SETTINGSNET64_LOG)
 	@echo "settingsnet64-test passed"
 
+# Interfaces kept across a boot (net-keep-1, docs/design/net-keep.md):
+# `route ... --keep` writes /etc/network; five boots on one disk - kept
+# by hand, back after the network service's restart and after a boot
+# (pinged, a name resolved, DHCP never asked), the file damaged (DHCP's),
+# back to DHCP kept, and a USB adapter set from a line the host wrote
+# (kernel64/scripts/netkeep-test.sh, its network netkeep-wire.py).
+NETKEEP64_LOG = $(BUILD_DIR)/netkeep64.log
+.PHONY: netkeep64-test
+netkeep64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(NETKEEP64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/netkeep-test.sh $(ISO64_DIR) $(NETKEEP64_LOG).disk $(NETKEEP64_LOG)
+	@echo "netkeep64-test passed"
+
 # Bluetooth LE keyboards end to end without a radio (bt-sim-1): the
 # kernel's `btsim` word starts btsim, a simulated radio with two LE
 # keyboards, in usbbt's place. `bt pair` with the passkey the keyboard
@@ -11635,6 +11648,7 @@ TEST64_PARTS = \
 	net-usb64-test \
 	bt-sim64-test \
 	settingsnet64-test \
+	netkeep64-test \
 	manydev64-test \
 	inithang64-test \
 	stick64-test \
