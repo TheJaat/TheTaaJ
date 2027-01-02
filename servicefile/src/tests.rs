@@ -345,10 +345,15 @@ fn the_files_init_is_built_with_are_right() {
         let wanted = match name.as_str() {
             "fs" => Some(7),
             "mnt" => Some(7),
-            "packages" => Some(4),
+            // 5 since publishers-1: audit.out, always granted, is 4.
+            "packages" => Some(5),
             _ => None,
         };
-        assert_eq!(at, wanted, "{name} is granted clean-pages at {at:?}: only fs (7), mnt (7) and packages (4)");
+        assert_eq!(at, wanted, "{name} is granted clean-pages at {at:?}: only fs (7), mnt (7) and packages (5)");
+        if name == "packages" {
+            assert_eq!(read.grants[4].handle, "audit.out", "packages' handle 4 is not audit.out, which it reads there");
+            assert_eq!(read.grants[4].only, None, "packages' audit.out is granted on a condition: clean-pages would move");
+        }
         if let Some(at) = at {
             // Its last grant, after none that may be left out: no other
             // startup handle moves with it, nor it with them.

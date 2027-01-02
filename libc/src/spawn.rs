@@ -1620,7 +1620,7 @@ fn start(
                         // Checked, read here (never the file service's
                         // image: images.rs's "Not kept here"), and made at
                         // the priority asked before the read - known.
-                        if let (taaj::signed::Packaged::Signed(_), Some(false), Some(digest)) = (&packaged, read, digest) {
+                        if let (taaj::signed::Packaged::Signed(_) | taaj::signed::Packaged::Published(..), Some(false), Some(digest)) = (&packaged, read, digest) {
                             if taaj::images::priority() == priority {
                                 let room = taaj::memory_limit(0).saturating_sub(taaj::memory_used());
                                 IMAGES.lock().signed_keep(&from_root, digest, size, priority, memory, room);
@@ -1632,6 +1632,9 @@ fn start(
                 let grants = match packaged {
                     taaj::signed::Packaged::NotPackage => None,
                     taaj::signed::Packaged::Signed(uses) => Some(uses),
+                    // A publisher's (publishers-1): cut by this process's
+                    // session, as the shell cuts it.
+                    taaj::signed::Packaged::Published(uses, _) => Some(taaj::signed::published_names(files, &uses, false)),
                     // Said once `with` has let go (`complain` writes
                     // through the same state).
                     taaj::signed::Packaged::Unsigned(why) => {

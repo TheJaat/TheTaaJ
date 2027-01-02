@@ -2,7 +2,7 @@
 
 *Version 1. Written by `tools/idl` from `idl/audit.idl`.*
 
-The audit log (K113): what init and the registry do with their power, kept by auditd. Records come on "audit.in", which only they hold; reading takes "audit".
+The audit log (K113): what init, the registry and the packages service do with their power, kept by auditd. Records come on "audit.in", which only they hold; reading takes "audit".
 
 Numbers are little-endian. A `text8` or `bytes8` is a length in one byte, then that many bytes; a `text16` a length in two bytes, then that many; a `text` or `bytes` is the rest of the message; `words` the rest too, texts each ending in a zero byte.
 

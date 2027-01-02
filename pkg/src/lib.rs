@@ -38,6 +38,7 @@ pub mod developer;
 pub mod fetch;
 pub mod packaged;
 pub mod programs;
+pub mod publishers;
 pub mod repo;
 pub mod record;
 pub mod release;

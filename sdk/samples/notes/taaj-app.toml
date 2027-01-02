@@ -1,9 +1,11 @@
-# notes: the SDK's C sample - libtaajui's demo (taajui/c/notes.c in TheTaaJ's tree).
+# jotter: the SDK's C sample - libtaajui's demo (taajui/c/notes.c in TheTaaJ's tree).
+# Not named "notes": TheTaaJ has a package of that name (its own notes
+# entry), and an app is never named as one of the system's (publishers-1).
 [app]
-name = "notes"
+name = "jotter"
 version = "0.1.0"
 language = "c"
-summary = "notes: libtaajui's demo (taajui/c/notes.c)"
+summary = "jotter: libtaajui's demo (taajui/c/notes.c)"
 # What it may ask TheTaaJ for: a window.
 uses = ["windows"]
 # The least SDK and libtaajui (taaj/ui.h) it needs.
@@ -16,6 +18,6 @@ sources = ["src/notes.c"]
 cflags = []
 
 [menu]
-name = "Notes (C)"
+name = "Jotter (C)"
 icon = "app"
 category = "accessories"

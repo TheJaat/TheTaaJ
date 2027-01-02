@@ -21,3 +21,6 @@ c = []
 [dev-dependencies]
 # Real monitors' EDIDs read in the dpi rule's tests (desktop-k232-2).
 edid = { path = "../edid" }
+# A publisher's menu entry read as `apps::parse` reads it
+# (publishers-1): the test `entry_program_is_gui_s`.
+pkg = { path = "../pkg" }

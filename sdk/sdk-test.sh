@@ -20,7 +20,9 @@
 #      app and a C app, `build --cpu all` (x86_64 and AArch64), `package`,
 #      `sign` (a developer key made in SCRATCH for the test), and
 #      `run --headless` each: the log must show the shell starting
-#      /system/bin/NAME "signed by its package" and the app's own line;
+#      /system/bin/NAME "signed by its package, published by NAME" (the
+#      developer's key trusted as a publisher's, publishers-1, never in
+#      packages/trusted) and the app's own line;
 #   3. the developer key's private bytes are in no file of the SDK and in
 #      no log; no built app holds $HOME or SCRATCH's path (the remaps);
 #   4. refusals: `new ls` (a shell built-in), `uses = ["mnt"]` (a name no
@@ -116,8 +118,15 @@ EOF
 unshare --user --map-root-user --mount sh "$SCRATCH/inside.sh" "$SDK" "$HIDE" || fail "a step in the hidden tree failed (above)"
 
 for app in rapp capp; do
-    grep -q "\[shell\] $app: /system/bin/$app, signed by its package" "$SCRATCH/$app/target/taaj/run/serial.log" \
-        || fail "$app: the shell did not start it signed by its package"
+    # Signed by its package, and by its publisher's key alone
+    # (publishers-1): run trusts the developer's key as publisher $app,
+    # never in packages/trusted.
+    grep -q "\[shell\] $app: /system/bin/$app, signed by its package, published by $app; given " "$SCRATCH/$app/target/taaj/run/serial.log" \
+        || fail "$app: the shell did not start it signed by its package and published by $app"
+    grep -q "\[packages\] publisher trusted: $app " "$SCRATCH/$app/target/taaj/run/serial.log" \
+        || fail "$app: the packages service did not say its publisher is trusted"
+    "$SDK/bin/tfstool" ls "$SCRATCH/$app/target/taaj/run/disk.img" packages/trusted | grep -q 'dev-' \
+        && fail "$app: run put the developer's key in packages/trusted"
     grep -q "\[$app\] window" "$SCRATCH/$app/target/taaj/run/serial.log" || fail "$app: no window line from it"
     [ -s "$SCRATCH/$app/target/taaj/run/screen.ppm" ] || fail "$app: no screen dump"
 done

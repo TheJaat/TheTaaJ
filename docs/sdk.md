@@ -40,9 +40,10 @@ The SDK's own tools (`bin/pkgtool`, `bin/tfstool`) need a glibc at least as new 
 | `taaj-sdk new NAME [--c] [--dir DIR]` | a new app in `./NAME` |
 | `taaj-sdk build [--cpu x86_64\|aarch64\|all] [--debug]` | the program, in `target/taaj/CPU/NAME` |
 | `taaj-sdk package [--cpu ...]` | checks `taaj-app.toml` and stages the package in `target/taaj/CPU/package/` |
-| `taaj-sdk sign [--cpu ...] [--key SEED]` | the signed package, `target/taaj/CPU/NAME-VERSION.pkg` |
+| `taaj-sdk sign [--cpu ...] [--key SEED] [--publisher NAME]` | the signed package, `target/taaj/CPU/NAME-VERSION.pkg`, checked as publisher NAME's (the app's name by default) |
 | `taaj-sdk run [--headless] [--timeout S] [--net]` | TheTaaJ in QEMU with the app installed, started |
 | `taaj-sdk key` | your developer key: made if missing; where it is and its id |
+| `taaj-sdk publisher [--name NAME]` | your key as a publisher's: its fingerprint, and what an administrator types to trust it |
 | `taaj-sdk flags CPU` | the C compiler and linker flags, for your own build system |
 | `taaj-sdk doctor`, `taaj-sdk version` | the host's check; what this SDK is |
 
@@ -92,14 +93,27 @@ category = "accessories"
   - `taaj_sdk::rt` and the macros `program!`, `println!`, `eprintln!`: the runtime. `taaj_sdk::rt::debug_write(b"[hello] ...\n")` writes a line in TheTaaJ's log, where `run` shows it.
   
   `docs/app-guide.md` (in the SDK too) is the toolkit's guide; where it says `taaj::app::App` or `gui::widgets::Form`, write `taaj_sdk::app::App`, `taaj_sdk::widgets::Form`. `samples/greeter` is the guide's example, on the SDK. The crates under `rust/crates/` are the runtime's implementation: not stable, and may change in any SDK - don't name them.
-- **C**: `#include <taaj/ui.h>` (libtaajui: the same widgets, GTK's shape) and the C library's headers. Log with `syslog(LOG_INFO, ...)`: the line is `[NAME] ...` in TheTaaJ's log. `samples/notes` is libtaajui's demo. Static: the program carries libc and libtaajui (about 0.7 MB).
+- **C**: `#include <taaj/ui.h>` (libtaajui: the same widgets, GTK's shape) and the C library's headers. Log with `syslog(LOG_INFO, ...)`: the line is `[NAME] ...` in TheTaaJ's log. `samples/notes` (the app `jotter`: an app is never named as a system package, and TheTaaJ has `notes`) is libtaajui's demo. Static: the program carries libc and libtaajui (about 0.7 MB).
 
 ## Packages, keys and trust
 
 - `sign` signs with **your developer key**, a hybrid Ed25519 and ML-DSA-65 key made on first use in `~/.config/taaj-sdk/keys/dev.seed` (readable only by you). Never put it in a project or in git. `taaj-sdk key` says where it is; `--key` takes another.
-- **`run` never changes the SDK's image.** It copies `image/disk.img` into `target/taaj/run/`, and on that copy trusts your public key (`packages/trusted/dev-ID.pub`), puts your package there and puts it in use. TheTaaJ then checks the package's signature, and the shell checks the program's bytes against it, at every start.
+- **`run` never changes the SDK's image.** It copies `image/disk.img` into `target/taaj/run/`, and on that copy trusts your public key **as a publisher's** (below), named as your app, puts your package there and puts it in use. TheTaaJ then checks the package's signature and its publisher's rules, and the shell checks the program's bytes against it, at every start.
 - **An unsigned program, or one from a package no trusted key signed, gets no names**: no window, no files. The SDK has no way round that, and neither has TheTaaJ.
-- **On a real machine**, an administrator installs your package with `pkg add hello-0.1.0.pkg` after putting your public key in `/packages/trusted`. Know what that means: a key there is trusted as the system's packages' key is - it could sign the system's list of programs too. **Don't trust anyone's key on a machine you care about** until TheTaaJ has a narrower place for publishers' keys; use `run`'s copy for development.
+
+## Trusting your key
+
+TheTaaJ trusts an app developer's key as a **publisher's key** (docs/design/publishers.md): it signs your apps on that machine, and nothing else.
+
+- **What an administrator types.** `taaj-sdk publisher --name acme` prints your public key's file and its **fingerprint** (64 hex digits). Send the `.pub` file to whoever runs the machine, and give them the fingerprint another way (your site, in person). They type `pkg publisher add acme acme.pub`: TheTaaJ shows the file's fingerprint and adds nothing. Once they have compared it with yours: `pkg publisher add acme acme.pub --fingerprint ID` (and `--expires YYYY-MM-DD` if they want it to end), then `pkg add acme-notes-1.0.0.pkg`. `pkg publisher list` shows who is trusted, `pkg publisher remove acme` ends it. It needs an administrator's session or the machine's shell: ordinary users see `/packages` read-only.
+- **Your apps' names.** Every app a publisher signs is named after it: `acme`, or `acme-` and more (`acme-notes`). Never a name TheTaaJ has (a command, a program, a system package: `share/reserved` lists them), and never another publisher's. `taaj-sdk run` names you after the app, so any app name works there.
+- **What your package may hold**: `bin/NAME` and `apps/NAME.entry`, as `package` stages them, and data under `published/NAME/`. No libraries (`lib/`), nothing else in `/system`, no links, no set-id or writable modes.
+- **What it may ask for**: `uses` lines only, each in `share/grants` - never `fullscreen`, `swap`, `opens`, `carries`. Its menu entry's keys are `name`, `program` (its own), `icon`, `category`, `terminal`, and its name may not be one of the system's entries' - checked on the machine (`pkg add`, and /system's packages service), not by `taaj-sdk sign`, which does not know the machine's menu: pick a name of your own, not "Editor" or "Terminal".
+- **Where it gets them.** In a user's own session your app gets the names it asked for (that user's files, the network, windows). Started from an administrator's session or the machine's shell - whose `files` is the whole disk - it gets only those that reach no disk nor other users' files: `audio`, `net` - and `windows` from the machine's own shell, through a door of its own on which it may not be the input method. `run`'s shell is the machine's, so an app that reads `files` sees none there: try that part in a user's session.
+- **Updates**: the same key, never an older version (`pkg remove` it first). A system package of your app's name always replaces yours.
+- **Expiry and removal**: an expired, revoked or removed publisher's apps are no longer shown in `/system` nor given names, from the next start; their packages stay until `pkg remove`.
+- **Never** put a developer's key in `/packages/trusted`: a key there signs the system itself.
+- **Offline**, for an image: `pkgtool publisher add LIST NAME PUB [--expires DAY]` on a copy of its `packages/publishers` (`tfstool get` and `put`), as `run` does.
 
 ## Versions
 

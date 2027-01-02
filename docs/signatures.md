@@ -56,6 +56,10 @@ make TAAJ_RELEASE_KEY=... TAAJ_RELEASE_ROOT=... iso64 run-disk
 - **The test** (`make release64-test`) makes a root and an intermediate of its own in `build/release64.keys`, builds a test disk with them, boots it, revokes the intermediate and boots again; the keys are deleted when it passes. Nothing in the repository or a log holds a private key; the test checks the disk and its logs for both keys' bytes.
 - **Not done:** the root's offline machine or token and the two-person check of a reproducible build (k106-rest-1's design); a certificate's expiry; the revoked list carried by updates (the repository's signed index, J101/J112); a new root signed by the old; K107's kernel key as the intermediate's or one of its own (MaK-WSL's, boot-4); the boot banner saying "development key" (K107). The test scripts' own disks (MaK-WSL's) and `tools/diskbuild-plan.sh` still put `build.pub`, being development builds.
 
+## Publishers' keys
+
+A key an administrator trusts for third-party apps alone (publishers-1, `docs/design/publishers.md`): listed in `/packages/publishers` (`pkg publisher add NAME FILE --fingerprint ID`), hybrid only, with an expiry if wanted, refused if the root's `packages/revoked` names it. It signs packages of its own namespace (`NAME`, `NAME-...`) within a third-party app's rules, and nothing else: `/bin/signed`, a repository's index, a system update and a certificate are checked against the system's keys alone (`taaj::signed::trusted`, `release_trusted`, `packagefile::trusted`), and a package is checked against the system's keys first, the publishers' only if none signed it - never the two sets together. A publisher's key that shares an Ed25519 or ML-DSA half with a key the system trusts is refused.
+
 ## The signature block
 
 Appended to the bytes it signs. It is read from the end: its last 102 bytes say its version, and so how long it is.

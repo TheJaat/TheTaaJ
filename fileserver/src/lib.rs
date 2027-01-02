@@ -162,8 +162,17 @@ pub mod protocol {
     /// acts on it; `serve` only checks it.
     pub const STALL: u8 = LONG + 7;
     /// What this channel allows. Payload: one byte, 1 if it is
-    /// read-only, 0 if files can be changed through it.
+    /// read-only, 0 if files can be changed through it. With number
+    /// ACCESS_VIEW, asked of the channel itself (no name), a second
+    /// byte: 1 if the channel is a user's view (K108), then the view's
+    /// home ("home/NAME"); 0 if not. A service that answers one byte
+    /// does not tell: the asker takes it for no view.
     pub const ACCESS: u8 = LONG + 8;
+    /// ACCESS's number asking whose view a channel is (publishers-1):
+    /// the one answer a session cannot make up - the file service keeps
+    /// the view with the channel - where a listing of /home was only a
+    /// guess (a whole disk with one home listed one home too).
+    pub const ACCESS_VIEW: u64 = 1;
 
     /// Makes an empty directory. The directory it goes in must exist.
     pub const MKDIR: u8 = LONG + 9;

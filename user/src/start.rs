@@ -292,6 +292,8 @@ fn package_names(files: &Files, name: &str, path: &str, image: Handle, size: u64
     let uses = match crate::signed::package(files, path, image, size) {
         crate::signed::Packaged::NotPackage => return Ok(None),
         crate::signed::Packaged::Signed(uses) => uses,
+        // A publisher's (publishers-1): cut by the starter's session.
+        crate::signed::Packaged::Published(uses, _) => crate::signed::published_names(files, &uses, false),
         crate::signed::Packaged::Unsigned(why) => return Err(format!("{path} is not signed ({why})")),
     };
     if uses.is_empty() || !named {

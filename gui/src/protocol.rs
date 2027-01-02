@@ -266,12 +266,19 @@ pub const PERMIT_FULLSCREEN: u8 = 1;
 /// to open a file or folder (`Request::OpenPath`) - its manifest says
 /// `opens`.
 pub const PERMIT_OPENS: u8 = 2;
+/// PROGRAM's mark, not a permission (publishers-1): a publisher's app,
+/// a third party's. Its windows may not be the input method (K234,
+/// `Request::InputMethod`) - the one that is sees every key typed to the
+/// window with the focus and types into it, an administrator's terminal
+/// too. A display before it refuses the door whole (`program_door`
+/// knows no such bit): the app opens no window, never one unmarked.
+pub const PERMIT_THIRD_PARTY: u8 = 4;
 
 /// PROGRAM's permissions, if `bytes` is a PROGRAM message - none other
 /// than those known.
 pub fn program_door(bytes: &[u8]) -> Option<u8> {
     match bytes {
-        [PROGRAM, permits] if permits & !(PERMIT_FULLSCREEN | PERMIT_OPENS) == 0 => Some(*permits),
+        [PROGRAM, permits] if permits & !(PERMIT_FULLSCREEN | PERMIT_OPENS | PERMIT_THIRD_PARTY) == 0 => Some(*permits),
         _ => None,
     }
 }
@@ -1394,7 +1401,8 @@ mod tests {
         assert_eq!(program_door(&[PROGRAM, PERMIT_FULLSCREEN]), Some(PERMIT_FULLSCREEN));
         assert_eq!(program_door(&[PROGRAM, PERMIT_OPENS]), Some(PERMIT_OPENS));
         assert_eq!(program_door(&[PROGRAM, PERMIT_FULLSCREEN | PERMIT_OPENS]), Some(3));
-        assert_eq!(program_door(&[PROGRAM, 4]), None, "a permission nobody knows");
+        assert_eq!(program_door(&[PROGRAM, PERMIT_THIRD_PARTY]), Some(PERMIT_THIRD_PARTY));
+        assert_eq!(program_door(&[PROGRAM, 8]), None, "a permission nobody knows");
         assert_eq!(program_door(&[PROGRAM]), None);
         assert_eq!(program_door(&[PROGRAM, 0, 0]), None);
         assert_eq!(program_door(&[SESSION, 0]), None);

@@ -105,7 +105,7 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> String {
-    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB]")
+    String::from("usage: pkgtool [--user NAME --password-file FILE] key NAME [--classic] | pack OUT --key SEED --name NAME --version X.Y.Z [...] | programs DIRECTORY --key SEED --version X.Y.Z --bin BIN [--manifests DIR] NAME... | show PACKAGE --trust PUB... [--policy classic|hybrid] | install IMAGE --trust PUB... [--policy classic|hybrid] [--adopt] PACKAGE... | installed IMAGE | repo DIRECTORY --key SEED --name NAME [--sequence N] [--expires DAYS | --until SECONDS] [--trust PUB]... [--policy classic|hybrid] | sign-bin OUT --key SEED FILE... | certify OUT --key ROOT_SEED --line LINE SUBJECT_PUB | revoke OUT --key ROOT_SEED [PUB]... | trusted --root PUB... [--cert CERT]... [--revoked FILE] [--trust PUB]... [--policy classic|hybrid] [--expect PUB] | publisher add LIST NAME PUB [--expires YYYY-MM-DD] [--added-by WHO] | publisher remove LIST NAME | publisher list LIST | show PACKAGE --publisher NAME=PUB")
 }
 
 fn run(arguments: &[String]) -> Result<(), String> {
@@ -133,6 +133,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
         "certify" => certify(rest),
         "revoke" => revoke(rest),
         "trusted" => show_trusted(rest),
+        "publisher" => publisher(rest),
         "installed" => match rest {
             [image] => {
                 let mut volume = open_image(image)?;
@@ -382,9 +383,25 @@ fn policy(options: &Options) -> Result<Policy, String> {
 }
 
 fn show(arguments: &[String]) -> Result<(), String> {
-    let options = Options::parse(arguments, &["trust", "policy"])?;
+    let options = Options::parse(arguments, &["trust", "policy", "publisher"])?;
     let [path] = &options.words[..] else { return Err(usage()) };
     let bytes = fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+    // As a publisher's package (publishers-1): signed by that key alone,
+    // hybrid, and within a third-party app's rules that need no disk.
+    if let Some(given) = options.one("publisher")? {
+        let (name, public) = given.split_once('=').ok_or_else(|| format!("--publisher {given}: NAME=PUB"))?;
+        let key = read_public(public)?;
+        let package = pkg::open::<Audited>(&bytes, &[key], Policy::RequireHybrid).map_err(|error| format!("{path}: {error}"))?;
+        let header = &package.header;
+        pkg::publishers::confine(&header.name, name, package.files.iter().map(|entry| (entry.kind, entry.mode, entry.path))).map_err(|why| format!("{path}: {why}"))?;
+        pkg::publishers::manifest_ok(package.manifest).map_err(|why| format!("{path}: {why}"))?;
+        let entry_path = format!("apps/{}.entry", header.name);
+        if let Some(entry) = package.files.iter().find(|entry| entry.path == entry_path) {
+            pkg::publishers::entry_ok(&header.name, entry.bytes).map_err(|why| format!("{path}: {why}"))?;
+        }
+        println!("{} {}: a third-party app {name} may publish (the disk's own names are checked where it is added)", header.name, header.version);
+        return Ok(());
+    }
     let keys = trusted(&options)?;
     // Nothing in a package is read before its signature checks: without a
     // key, there is nothing to show.
@@ -591,6 +608,53 @@ fn show_trusted(arguments: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `publisher add|remove|list LIST ...` (publishers-1): a copy of a
+/// disk's packages/publishers, read and written as TheTaaJ's `pkg
+/// publisher` does - for an image made or changed offline, and the
+/// SDK's runner. LIST need not be there to add to.
+fn publisher(arguments: &[String]) -> Result<(), String> {
+    use pkg::publishers::{self, List, Publisher};
+    let (command, rest) = arguments.split_first().ok_or_else(usage)?;
+    let options = Options::parse(rest, &["expires", "added-by"])?;
+    let read = |path: &str| -> Result<List, String> {
+        match fs::read(path) {
+            Ok(bytes) => List::parse::<Audited>(&bytes).map_err(|bad| format!("{path}: {bad}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(List::default()),
+            Err(error) => Err(format!("{path}: {error}")),
+        }
+    };
+    match (command.as_str(), &options.words[..]) {
+        ("add", [path, name, public]) => {
+            let key = read_public(public)?;
+            if !key.is_hybrid() {
+                return Err(format!("{public}: a publisher's key is hybrid (pkgtool key NAME makes one)"));
+            }
+            let expires = options.one("expires")?.map(|day| publishers::parse_date(day).ok_or_else(|| format!("--expires {day}: not a day YYYY-MM-DD"))).transpose()?;
+            let added_by = options.one("added-by")?.unwrap_or(publishers::MACHINE);
+            let publisher = Publisher::new::<Audited>(name, key, expires, added_by).ok_or_else(|| format!("{name}: a publisher's name is a-z, 0-9 and '-', a letter first; --added-by a user, machine or taaj-sdk"))?;
+            let id = hex(&publisher.id);
+            let mut list = read(path)?;
+            list.add(publisher).map_err(|why| format!("{name}: {why}"))?;
+            fs::write(path, list.text()).map_err(|error| format!("{path}: {error}"))?;
+            println!("publisher {name} {id}");
+            Ok(())
+        }
+        ("remove", [path, name]) => {
+            let mut list = read(path)?;
+            list.remove(name).map_err(|why| format!("{name}: {why}"))?;
+            fs::write(path, list.text()).map_err(|error| format!("{path}: {error}"))
+        }
+        ("list", [path]) => {
+            for publisher in read(path)?.publishers {
+                let expires = publisher.expires.map_or(String::from("never"), publishers::date_text);
+                println!("{} {} expires {expires} added-by {}", publisher.name, hex(&publisher.id), publisher.added_by);
+            }
+            Ok(())
+        }
+        _ => Err(usage()),
+    }
 }
 
 /// What an image's record of a package says.

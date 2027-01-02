@@ -3141,8 +3141,9 @@ keyring64-test: iso64 cprogs64 tfstool-rs
 # changed, unlisted, outside-/bin or unsealed image not.
 SIGNCHECK64_LOG = $(BUILD_DIR)/signcheck64.log
 signcheck64-test: iso64 cprogs64 tfstool-rs
-	$(call make-test-disk,$(SIGNCHECK64_LOG).disk)
-	@TFSTOOL=$(TFSTOOL_RS) $(KERNEL64_DIR)/scripts/signcheck-test.sh x86_64 $(ISO64_IMG) $(SIGNCHECK64_LOG).disk $(SIGNCHECK64_LOG) \
+	@# pkg on it, and room for the publishers' packages (publishers-1).
+	$(call make-test-disk,$(SIGNCHECK64_LOG).disk,$(BOOT_PUT_DISK_BLOCKS),pkg)
+	@TFSTOOL=$(TFSTOOL_RS) PKGTOOL=$(PKGTOOL) $(KERNEL64_DIR)/scripts/signcheck-test.sh x86_64 $(ISO64_IMG) $(SIGNCHECK64_LOG).disk $(SIGNCHECK64_LOG) \
 	    $(SIGNING_KEY).pub $(USER_BIN)/ls
 	@echo "signcheck64-test passed"
 

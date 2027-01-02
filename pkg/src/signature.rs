@@ -269,6 +269,18 @@ pub fn block_length(tail: &[u8]) -> Result<usize, Refused> {
     }
 }
 
+/// The key id a signature block's last BLOCK bytes claim, unchecked
+/// (publishers-1): for telling whose a package says it is - a
+/// publisher's or the system's - where nothing is trusted by it. None if
+/// `tail` is no block's end.
+pub fn claimed_id(tail: &[u8]) -> Option<[u8; 32]> {
+    if tail.len() != BLOCK {
+        return None;
+    }
+    block_length(tail).ok()?;
+    tail[6..38].try_into().ok()
+}
+
 /// The length of the bytes signed, in `length` bytes whose last BLOCK
 /// are `tail`: where the signature block starts.
 pub fn signed_length(length: u64, tail: &[u8]) -> Result<u64, Refused> {
