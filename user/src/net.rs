@@ -303,7 +303,9 @@ impl Net {
     /// closed here if the request could not be sent. `wait` is how
     /// long the service may take by its own account, on top of the
     /// usual.
-    fn call(&self, request: &[u8], also: Option<Handle>, wait: u64, reply: &mut [u8; REPLY_MAX]) -> Result<usize, NetError> {
+    /// (`reply` of any size: most answers fit in REPLY_MAX on the stack;
+    /// the firewall's, up to 14 KiB, are read into the heap.)
+    fn call(&self, request: &[u8], also: Option<Handle>, wait: u64, reply: &mut [u8]) -> Result<usize, NetError> {
         let (answer, theirs) = crate::channel_create().map_err(NetError::Unreachable)?;
         let sent = match also {
             Some(also) => crate::send(self.requests, request, &[theirs, also]),
@@ -463,6 +465,72 @@ impl Net {
         }
         let mut reply = [0u8; REPLY_MAX];
         self.call(&request[..1 + rules.len() * net::FilterRule::SIZE], None, 0, &mut reply).map(|_| ())
+    }
+
+    /// The firewall's rules in force (K305): its policy byte (`Policy::
+    /// from_byte`), its rules, and each rule's count.
+    pub fn firewall(&self) -> Result<(u8, alloc::vec::Vec<::net::firewall::Rule>, alloc::vec::Vec<u64>), NetError> {
+        let bad = NetError::Refused(net::BAD_REQUEST);
+        let mut reply = alloc::vec![0u8; 3 + net::FIREWALL_RULES_MAX * (net::FIREWALL_RULE_SIZE + 8)];
+        let length = self.call(&[net::FIREWALL_GET], None, 0, &mut reply)?;
+        let body = &reply[1..1 + length];
+        let (head, rest) = body.split_first_chunk::<2>().ok_or(bad)?;
+        let [policy, count] = *head;
+        let count = usize::from(count);
+        if rest.len() != count * (net::FIREWALL_RULE_SIZE + 8) {
+            return Err(bad);
+        }
+        let (rules, hits) = rest.split_at(count * net::FIREWALL_RULE_SIZE);
+        let rules = rules.as_chunks::<{ net::FIREWALL_RULE_SIZE }>().0.iter().map(|bytes| ::net::firewall::Rule::from_bytes(bytes).ok_or(bad)).collect::<Result<_, _>>()?;
+        let hits = hits.as_chunks::<8>().0.iter().map(|bytes| u64::from_le_bytes(*bytes)).collect();
+        Ok((policy, rules, hits))
+    }
+
+    /// The firewall's rules and policy from now on (K305): only for a
+    /// program given "net.admin" (NOT_ALLOWED otherwise), at most
+    /// FIREWALL_RULES_MAX (NO_ROOM); BAD_REQUEST if one does not check.
+    pub fn set_firewall(&self, policy: u8, rules: &[::net::firewall::Rule]) -> Result<(), NetError> {
+        if rules.len() > net::FIREWALL_RULES_MAX {
+            return Err(NetError::Refused(net::NO_ROOM));
+        }
+        let mut request = alloc::vec![net::FIREWALL_SET, policy];
+        for rule in rules {
+            request.extend_from_slice(&rule.to_bytes());
+        }
+        let mut reply = [0u8; 8];
+        self.call(&request, None, 0, &mut reply).map(|_| ())
+    }
+
+    /// The firewall's counts (K305; `::net::firewall::Counts`).
+    pub fn firewall_status(&self) -> Result<::net::firewall::Counts, NetError> {
+        let mut reply = [0u8; 1 + net::FIREWALL_COUNTS * 8];
+        let length = self.call(&[net::FIREWALL_STATUS], None, 0, &mut reply)?;
+        if length != net::FIREWALL_COUNTS * 8 {
+            return Err(NetError::Refused(net::BAD_REQUEST));
+        }
+        let mut counts = [0u64; ::net::firewall::COUNTS];
+        for (count, bytes) in counts.iter_mut().zip(reply[1..].as_chunks::<8>().0) {
+            *count = u64::from_le_bytes(*bytes);
+        }
+        Ok(::net::firewall::Counts::from_array(counts))
+    }
+
+    /// The firewall's flows from place `from` of its table (K305), for a
+    /// program given "net.admin": the flows, and where to ask from next
+    /// (None: no more).
+    pub fn firewall_flows(&self, from: u32) -> Result<(alloc::vec::Vec<::net::firewall::FlowView>, Option<u32>), NetError> {
+        let bad = NetError::Refused(net::BAD_REQUEST);
+        let mut reply = alloc::vec![0u8; 5 + net::FIREWALL_FLOWS_AT_ONCE * net::FIREWALL_FLOW_SIZE];
+        let [a, b, c, d] = from.to_le_bytes();
+        let length = self.call(&[net::FIREWALL_FLOWS, a, b, c, d], None, 0, &mut reply)?;
+        let body = &reply[1..1 + length];
+        let (next, flows) = body.split_first_chunk::<4>().ok_or(bad)?;
+        if flows.len() % net::FIREWALL_FLOW_SIZE != 0 {
+            return Err(bad);
+        }
+        let flows = flows.as_chunks::<{ net::FIREWALL_FLOW_SIZE }>().0.iter().map(|bytes| ::net::firewall::FlowView::from_bytes(bytes).ok_or(bad)).collect::<Result<_, _>>()?;
+        let next = u32::from_le_bytes(*next);
+        Ok((flows, (next != 0).then_some(next)))
     }
 
     /// K59's test, for a program given "net.admin": the network service

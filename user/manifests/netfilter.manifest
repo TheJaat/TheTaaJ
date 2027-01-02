@@ -1,3 +1,6 @@
 # netfilter: the network with more allowed (K56: "net.admin" as its
-# "net"): ports below 1024, the packet filter, the clock.
+# "net"): ports below 1024, the firewall (K305), the clock. And the
+# files, to keep the rules in /etc/firewall (K305): writable only in an
+# administrator's session, where it may change them at all.
 uses net from net.admin
+uses files

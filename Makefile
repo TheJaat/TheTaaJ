@@ -6524,6 +6524,17 @@ ip64-test: iso64 cprogs64 tfstool-rs
 	@$(KERNEL64_DIR)/scripts/ip-test.sh x86_64 $(ISO64_IMG) $(IP64_LOG).disk $(IP64_LOG)
 	@echo "ip64-test passed"
 
+# The stateful firewall (K305, kernel64/scripts/firewall-test.sh): the
+# machine against a router made by hand (firewall-peer.py) - nothing
+# let in that nobody opened, rules that open, reject and keep out, a SYN
+# flood that leaves a connection working - then started again, its
+# rules read from /etc/firewall.
+FIREWALL64_LOG = $(BUILD_DIR)/firewall64.log
+firewall64-test: iso64 cprogs64 tfstool-rs
+	$(call make-test-disk,$(FIREWALL64_LOG).disk)
+	@$(KERNEL64_DIR)/scripts/firewall-test.sh x86_64 $(ISO64_IMG) $(FIREWALL64_LOG).disk $(FIREWALL64_LOG)
+	@echo "firewall64-test passed"
+
 aarch64-ip-test: kernel-aarch64 user-aarch64 cprogs-aarch64 tfstool-rs
 ifeq ($(HAVE_A64),yes)
 	@mkdir -p $(BUILD_DIR)/aarch64
@@ -11668,6 +11679,7 @@ TEST64_PARTS = \
 	aarch64-memmanager-test \
 	aarch64-e1000-test \
 	ip64-test \
+	firewall64-test \
 	aarch64-ip-test \
 	tcp64-test \
 	aarch64-tcp-test \

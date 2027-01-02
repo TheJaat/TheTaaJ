@@ -38,6 +38,10 @@
 #define NET_OP_ADDRESS_SET 32
 #define NET_OP_ADDRESS_CONFIRM 33
 #define NET_OP_ADDRESSING 34
+#define NET_OP_FIREWALL_SET 40
+#define NET_OP_FIREWALL_GET 41
+#define NET_OP_FIREWALL_STATUS 42
+#define NET_OP_FIREWALL_FLOWS 43
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t net_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -427,6 +431,48 @@ static inline size_t net_addressing_encode(unsigned char *out, size_t room)
     return at;
 }
 
+/* The stateful firewall (K305, docs/design/firewall.md). net.admin's: the rules and policy from now on - `policy` is the listener policy (0 closed, 1 admin, 2 all; bit 7: log the policy's drops), `rules` FIREWALL_RULE_SIZE (56) bytes each, FIREWALL_RULES_MAX (64) at most. Answered Status: OK, NOT_ALLOWED, NO_ROOM or BAD_REQUEST. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_set_encode(unsigned char *out, size_t room, uint8_t policy, const void *rules, size_t rules_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 40))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, policy))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* The firewall's rules in force: answered FirewallRules. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_get_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 41))
+        return 0;
+    return at;
+}
+
+/* The firewall's counts: answered FirewallCounts. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_status_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 42))
+        return 0;
+    return at;
+}
+
+/* net.admin's: the firewall's flows from place `from` of its table: answered FirewallFlowList, or Status NOT_ALLOWED. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_flows_encode(unsigned char *out, size_t room, uint32_t from)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 43))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, from))
+        return 0;
+    return at;
+}
+
 /* What a request that fails is answered, and FilterSet: just the status (0 OK, 1 BAD_REQUEST ... 10 NOT_ALLOWED, 11 NO_SUCH_ROUTE). Handles: none. Its length, or 0 if it does not fit. */
 static inline size_t net_status_encode(unsigned char *out, size_t room, uint8_t status)
 {
@@ -682,6 +728,45 @@ static inline size_t net_rules_encode(unsigned char *out, size_t room, uint8_t s
     if (!taaj_put_u8(out, room, &at, status))
         return 0;
     if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallGet is answered: OK, the policy, how many rules, the rules (56 bytes each), then each rule's count (u64 each). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_rules_encode(unsigned char *out, size_t room, uint8_t status, uint8_t policy, uint8_t count, const void *rules, size_t rules_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, policy))
+        return 0;
+    if (!taaj_put_u8(out, room, &at, count))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, rules, rules_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallStatus is answered: OK and FIREWALL_COUNTS (11) counts, u64 each. Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_counts_encode(unsigned char *out, size_t room, uint8_t status, const void *counts, size_t counts_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, counts, counts_length))
+        return 0;
+    return at;
+}
+
+/* What FirewallFlows is answered: OK, the place to ask from next (0: no more), and the flows (56 bytes each). Handles: none. Its length, or 0 if it does not fit. */
+static inline size_t net_firewall_flow_list_encode(unsigned char *out, size_t room, uint8_t status, uint32_t next, const void *flows, size_t flows_length)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, status))
+        return 0;
+    if (!taaj_put_u32(out, room, &at, next))
+        return 0;
+    if (!taaj_put_bytes(out, room, &at, flows, flows_length))
         return 0;
     return at;
 }

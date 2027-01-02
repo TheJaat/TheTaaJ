@@ -125,6 +125,13 @@ struct Socket {
     /// Its messages carry IPv6's addresses (K36: UDP_BIND6), and IPv4's
     /// as ::ffff:a.b.c.d; else IPv4's alone.
     six: bool,
+    /// Bound through "net.admin" or "net.ssh" (K305 review B3): the
+    /// listener policy `listeners admin` lets datagrams to it in.
+    admin: bool,
+    /// Bound by its number, not "any free port" (K305 review S12): only
+    /// such a port is opened to the firewall's listener policy - a
+    /// client's port takes answers through its flows.
+    numbered: bool,
 }
 
 /// A TCP port that is listened on.
@@ -140,6 +147,8 @@ struct Listener {
     /// Asked for with TCP_LISTEN_RINGED (net-fast-4): its connections
     /// handed over with their rings, and asked for several at once.
     ringed: bool,
+    /// Made through "net.admin" or "net.ssh" (K305 review B3).
+    admin: bool,
 }
 
 /// A TCP connection's other half: the channel to its program. (Which
@@ -912,6 +921,11 @@ struct Service {
     /// Interfaces whose address was made DHCP's again: DHCP to be asked,
     /// at the loop's next turn (where the cards' frames are).
     dhcp_due: [bool; CARDS_MAX],
+    /// `/etc/firewall` (K305): read, or when to try again.
+    wall: Wall,
+    /// The ports a plain "net" program listens on or binds that the
+    /// firewall's rules and policy keep closed, each said once.
+    said_closed: alloc::collections::BTreeSet<(u8, u16)>,
 }
 
 /// What an interface had before a trial of another address
@@ -942,23 +956,74 @@ fn addressing_status(refused: net::addressing::Refused) -> u8 {
     }
 }
 
+// The firewall's bytes as the protocol says them (K305): `net::firewall`
+// writes them, `abi::net` names their sizes.
+const _: () = assert!(protocol::FIREWALL_RULE_SIZE == net::firewall::RULE_SIZE);
+const _: () = assert!(protocol::FIREWALL_RULES_MAX == net::firewall::RULES_MAX);
+const _: () = assert!(protocol::FIREWALL_FLOW_SIZE == net::firewall::FLOW_SIZE);
+const _: () = assert!(protocol::FIREWALL_COUNTS == net::firewall::COUNTS);
+// (The largest answer, FIREWALL_FLOWS', within a message.)
+const _: () = assert!(5 + protocol::FIREWALL_FLOWS_AT_ONCE * protocol::FIREWALL_FLOW_SIZE <= abi::MESSAGE_MAX as usize);
+
+/// Where the firewall's rules stand (K305; docs/design/firewall.md,
+/// section 9).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wall {
+    /// `/etc/firewall` not read yet - the file service not there, or
+    /// not answering: the built-in rules with `listeners closed` (review
+    /// S9) are in force, and the file is looked for again at `next`.
+    Waiting { next: u64 },
+    /// Read, or found absent: never read again by this process. (The
+    /// rules are changed only from here on: `wall_ready`.)
+    Settled,
+}
+
+/// The firewall's rules file, and the last one the service took, kept by
+/// netfilter as the fallback for a damaged one (review S8).
+const WALL_FILE: &str = "/etc/firewall";
+const WALL_GOOD: &str = "/etc/firewall.good";
+/// How long the first read waits for the file service, at start (the
+/// design's 3 s), and each read again after that - the loop waits on
+/// it, so briefly - every WALL_AGAIN.
+const WALL_FIRST_WAIT: u64 = 3 * abi::TICKS_PER_SECOND;
+const WALL_WAIT: u64 = abi::TICKS_PER_SECOND / 10;
+const WALL_AGAIN: u64 = 10 * abi::TICKS_PER_SECOND;
+/// The longest rules file taken.
+const WALL_LONGEST: usize = 64 * 1024;
+
+/// What reading one rules file came to.
+enum WallFile {
+    Read(net::firewall::Config),
+    Absent,
+    /// A line the firewall would not take: its number and why.
+    Damaged(usize, &'static str),
+    /// The file service did not answer.
+    Unreachable,
+}
+
 /// Socket `socket` left in the hold (K59): under its port, whether it is
-/// IPv6's, and its channel.
+/// IPv6's, who bound it and how (K305: bit 0 through "net.admin" or
+/// "net.ssh", bit 1 by number), and its channel.
 fn keep_socket(hold: Option<&Hold>, socket: &Socket) {
     if let Some(hold) = hold {
-        hold.keep(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six)], &[socket.channel]);
+        let how = u8::from(socket.admin) | u8::from(socket.numbered) << 1;
+        hold.keep(&alloc::format!("udp.{}", socket.port), &[u8::from(socket.six), how], &[socket.channel]);
     }
 }
 
 /// Listener `listener` left in the hold (K59): under its port, whether
-/// it is IPv6's and how many connections its program will take, and its
-/// channel. Kept again whenever that number changes.
+/// it is IPv6's, how many connections its program will take, whether it
+/// is ringed (net-fast-4) and whether it was made through "net.admin" or
+/// "net.ssh" (K305), and its channel. Kept again whenever that number
+/// changes.
 fn keep_listener(hold: Option<&Hold>, listener: &Listener) {
     if let Some(hold) = hold {
         let [a, b, c, d] = listener.wanted.to_le_bytes();
-        // (A ringed one's sixth byte: net-fast-4.)
-        let kept = [u8::from(listener.six), a, b, c, d, 1];
-        hold.keep(&alloc::format!("listen.{}", listener.port), &kept[..if listener.ringed { 6 } else { 5 }], &[listener.channel]);
+        // Seven bytes since the merge of net-fast-4 and firewall-1
+        // (net-keep-1): IPv6's, the count wanted, ringed (net-fast-4's
+        // sixth), made through "net.admin" or "net.ssh" (firewall-1's).
+        let kept = [u8::from(listener.six), a, b, c, d, u8::from(listener.ringed), u8::from(listener.admin)];
+        hold.keep(&alloc::format!("listen.{}", listener.port), &kept, &[listener.channel]);
     }
 }
 
@@ -1165,9 +1230,144 @@ impl Service {
         }
     }
 
+    /// The firewall on (K305), before the first frame is taken: the
+    /// built-in rules with `listeners closed` until `/etc/firewall` is
+    /// read (review S9), then what it says.
+    fn wall_start(&mut self, now: u64) {
+        let mut waiting = net::firewall::Config::default_config();
+        waiting.policy.listeners = net::firewall::Listeners::Closed;
+        let _ = self.stack.set_firewall(waiting);
+        self.wall = Wall::Waiting { next: now };
+        self.wall_read(WALL_FIRST_WAIT, now);
+    }
+
+    /// `/etc/firewall` read, if it is time, waiting at most `patience`
+    /// for the file service.
+    fn wall_read(&mut self, patience: u64, now: u64) {
+        let Wall::Waiting { next } = self.wall else { return };
+        if now < next {
+            return;
+        }
+        let first = self.wall_file(WALL_FILE, patience);
+        let (config, said) = match first {
+            WallFile::Unreachable => {
+                if patience == WALL_FIRST_WAIT {
+                    println!("[net] firewall: the file service is not answering: the built-in rules, no listeners reachable from outside, until {WALL_FILE} is read");
+                }
+                self.wall = Wall::Waiting { next: now + WALL_AGAIN };
+                return;
+            }
+            WallFile::Read(config) => (config, alloc::format!("the rules of {WALL_FILE}")),
+            WallFile::Absent => (net::firewall::Config::default_config(), alloc::string::String::from("the built-in rules (no rules file)")),
+            // Damaged: the last good one netfilter kept, or closed (S8).
+            WallFile::Damaged(line, why) => {
+                println!("[net] firewall: {WALL_FILE}, line {line}: {why}");
+                match self.wall_file(WALL_GOOD, patience) {
+                    WallFile::Read(config) => (config, alloc::format!("the last good rules, {WALL_GOOD}")),
+                    _ => (net::firewall::Config::closed(), alloc::string::String::from("nothing let in but answers (fail closed)")),
+                }
+            }
+        };
+        let rules = config.rules.len();
+        match self.stack.set_firewall(config) {
+            Ok(()) => println!("[net] firewall: {said}, {rules} rule{}", if rules == 1 { "" } else { "s" }),
+            Err(why) => {
+                println!("[net] firewall: {why}: fail closed");
+                let _ = self.stack.set_firewall(net::firewall::Config::closed());
+            }
+        }
+        self.wall = Wall::Settled;
+        self.said_closed.clear();
+    }
+
+    /// Whether `/etc/firewall` had been read (or found absent) before
+    /// this request (K305); if not, it is tried once more now, briefly.
+    /// A change asked while it was waited for was made from the rules a
+    /// FirewallGet gave before it was read - the built-in ones - and
+    /// netfilter would then write those over the administrator's file
+    /// (the second and third code reviews): refused, TIMED_OUT, nothing
+    /// changed and nothing written, even when this very try reads the
+    /// file - the client reads the rules again and asks again. The Gets
+    /// try first too, so that what they answer is the file's.
+    fn wall_ready(&mut self) -> bool {
+        if let Wall::Waiting { .. } = self.wall {
+            self.wall = Wall::Waiting { next: 0 };
+            self.wall_read(WALL_WAIT, taaj::ticks());
+            return false;
+        }
+        true
+    }
+
+    /// One rules file read and parsed.
+    fn wall_file(&self, name: &str, patience: u64) -> WallFile {
+        let Ok(files) = Services::new(self.registry).lookup("files.look") else { return WallFile::Unreachable };
+        let mut text = alloc::vec::Vec::new();
+        let mut too_long = false;
+        let read = taaj::files::Files::with_patience(files, patience).read(name, |piece| {
+            // (More than 64 rules of the longest words cannot be taken
+            // anyway: the rest is not kept - and the file is damaged, not
+            // read up to a rule cut in the middle, `port 2` of `port 22`:
+            // the second code review.)
+            if text.len() + piece.len() <= WALL_LONGEST {
+                text.extend_from_slice(piece);
+            } else {
+                too_long = true;
+            }
+        });
+        let _ = taaj::close(files);
+        match read {
+            Ok(_) if too_long => WallFile::Damaged(1, "longer than 64 KiB"),
+            Ok(_) => match core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(net::firewall::text::parse_file) {
+                Ok(config) => WallFile::Read(config),
+                Err((line, why)) => WallFile::Damaged(line, why),
+            },
+            Err(taaj::files::FileError::Refused(taaj::files::Status::NotFound)) => WallFile::Absent,
+            Err(taaj::files::FileError::Refused(_)) => WallFile::Damaged(0, "it cannot be read"),
+            Err(taaj::files::FileError::Unreachable(_)) => WallFile::Unreachable,
+        }
+    }
+
+    /// A port opened by a plain "net" program (K305 review B3) that the
+    /// firewall keeps closed from outside: said once, with the words
+    /// that open it. A program through "net.admin" or "net.ssh" is let
+    /// in by the listener policy, and a rule that lets the port in says
+    /// nothing either.
+    fn said_plain(&mut self, protocol: u8, port: u16, admin: bool) {
+        use net::firewall::{Action, Direction, Listeners, Net};
+        let Some((config, _)) = self.stack.firewall() else { return };
+        let open = match config.policy.listeners {
+            Listeners::All => true,
+            Listeners::Admin => admin,
+            Listeners::Closed => false,
+        };
+        let ruled = config.rules.iter().any(|rule| {
+            rule.direction == Direction::In
+                && rule.action == Action::Accept
+                && (rule.protocol == 0 || rule.protocol == protocol)
+                && rule.from == Net::Any
+                && rule.port.is_none_or(|(low, high)| (low..=high).contains(&port))
+        });
+        if open || ruled || !self.said_closed.insert((protocol, port)) {
+            return;
+        }
+        let name = if protocol == net::firewall::TCP { "tcp" } else { "udp" };
+        println!("[net] firewall: {name} port {port} is opened through \"net\": nothing from outside reaches it until `netfilter in accept {name} port {port}`");
+    }
+
+    /// The firewall's log lines waiting, printed (K305: at most its
+    /// limit's, the rest counted).
+    fn wall_log(&self) {
+        for line in self.stack.take_firewall_log() {
+            println!("[net] firewall: {line}");
+        }
+    }
+
     fn close_socket(&mut self, n: usize) {
         if let Some(socket) = self.sockets[n].take() {
             forget(self.shared.hold.as_ref(), "udp", socket.port);
+            if socket.numbered {
+                self.stack.set_opened(net::firewall::UDP, socket.port, socket.admin, false);
+            }
             let _ = taaj::close(socket.channel);
         }
     }
@@ -1198,11 +1398,19 @@ impl Service {
         for (udp, name, (data, handles)) in held {
             let port = name.split_once('.').and_then(|(_, port)| port.parse::<u16>().ok()).filter(|&port| port != 0);
             let back = match (port, &data[..], &handles[..]) {
-                (Some(port), &[six @ (0 | 1)], &[channel]) if udp => {
+                // (A record without who bound it is a service's from
+                // before K305: as if through "net", by number - or
+                // "net.admin", below 1024.)
+                (Some(port), &[six @ (0 | 1), ref how @ ..], &[channel]) if udp && how.len() <= 1 => {
                     let free = !self.sockets.iter().flatten().any(|socket| socket.port == port);
+                    // (Below 1024 only through "net.admin" - K56.)
+                    let how = how.first().copied().unwrap_or(if port < 1024 { 3 } else { 2 });
                     match self.sockets.iter().position(Option::is_none).filter(|_| free) {
                         Some(slot) => {
-                            let socket = Socket { port, channel, six: six == 1 };
+                            let socket = Socket { port, channel, six: six == 1, admin: how & 1 != 0, numbered: how & 2 != 0 };
+                            if socket.numbered {
+                                self.stack.set_opened(net::firewall::UDP, port, socket.admin, true);
+                            }
                             self.sockets[slot] = Some(socket);
                             sockets += 1;
                             true
@@ -1210,12 +1418,21 @@ impl Service {
                         None => false,
                     }
                 }
-                (Some(port), &[six @ (0 | 1), a, b, c, d, ref ringed @ ..], &[channel]) if !udp && matches!(ringed, [] | [0 | 1]) => {
+                // Five bytes: a record from before net-fast-4; six: net-fast-4's
+                // (ringed, merged before firewall-1); seven: ringed and who
+                // made it (net-keep-1's merge of the two).
+                (Some(port), &[six @ (0 | 1), a, b, c, d, ref more @ ..], &[channel]) if !udp && more.len() <= 2 && more.iter().all(|&flag| flag <= 1) => {
                     let mut kept = self.shared.listeners.lock();
                     let slot = kept.iter().position(Option::is_none);
                     match slot.filter(|_| self.stack.tcp_port_free(port) && self.stack.tcp_listen(port)) {
                         Some(slot) => {
-                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1, ringed: ringed == [1] };
+                            // A record from before K305: a port below 1024
+                            // was listened on through "net.admin" or, 22,
+                            // "net.ssh" - reachable as before the restart.
+                            let ringed = more.first() == Some(&1);
+                            let admin = more.get(1).map_or(port < 1024, |&admin| admin == 1);
+                            self.stack.set_opened(net::firewall::TCP, port, admin, true);
+                            let listener = Listener { port, channel, wanted: u32::from_le_bytes([a, b, c, d]), six: six == 1, ringed, admin };
                             kept[slot] = Some(listener);
                             listeners += 1;
                             true
@@ -1316,14 +1533,22 @@ impl Service {
     /// `checked`: the card checked its checksums (K58).
     /// From interface `on`'s card (K57).
     fn frame(&mut self, on: usize, frame: &[u8], checked: bool, card: &Cards, now: u64) {
-        if let Some(count) = self.frames_in.get_mut(on) {
+        self.frame_as(on, on, frame, checked, false, card, now);
+    }
+
+    /// A frame received on interface `on`, counted as card `counted`'s
+    /// (a looped frame as the first's, as before K305); `own`: this
+    /// machine's to itself, never judged by the firewall.
+    #[allow(clippy::too_many_arguments)]
+    fn frame_as(&mut self, counted: usize, on: usize, frame: &[u8], checked: bool, own: bool, card: &Cards, now: u64) {
+        if let Some(count) = self.frames_in.get_mut(counted) {
             *count += 1;
         }
         if self.lose() {
             return;
         }
         let mut wire = Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX };
-        match self.stack.receive_on(on, frame, checked, now * MS_PER_TICK, &mut wire) {
+        match self.stack.receive_as(on, frame, checked, own, now * MS_PER_TICK, &mut wire) {
             // The time server's answer (K156): the clock set, and whoever
             // asked told.
             Received::Udp { from, from_port, to_port: NTP_FROM, payload, .. }
@@ -1427,6 +1652,8 @@ impl Service {
     /// The clock: questions asked again or given up, pings waited for
     /// long enough.
     fn tick(&mut self, card: &Cards, now: u64) {
+        self.wall_read(WALL_WAIT, now);
+        self.wall_log();
         let mut gone = [None; 4];
         let mut count = 0;
         self.stack.tick(now * MS_PER_TICK, &mut Card { cards: card, lost: &mut self.lost, stuck: &mut self.stuck, loss: (self.loss, &mut self.dice), bells: &self.shared.bells, own: usize::MAX }, &mut |hop| {
@@ -1461,7 +1688,11 @@ impl Service {
         // DHCP to ask at once.
         let trial = self.addressing.next_end().map(|ms| ms.div_ceil(MS_PER_TICK));
         let dhcp = self.dhcp_due.contains(&true).then_some(0);
-        stack.into_iter().chain(pings).chain(time).chain(trial).chain(dhcp).chain([self.link_look]).min().unwrap_or(u64::MAX)
+        let wall = match self.wall {
+            Wall::Waiting { next } => Some(next),
+            Wall::Settled => None,
+        };
+        stack.into_iter().chain(pings).chain(time).chain(trial).chain(dhcp).chain(wall).chain([self.link_look]).min().unwrap_or(u64::MAX)
     }
 
     /// Each card's link, looked at once a second (K32): said when it
@@ -1904,7 +2135,13 @@ impl Service {
         if !self.stack.tcp_listen(port) {
             return refuse(protocol::NO_ROOM);
         }
-        let listener = Listener { port, channel, wanted: 0, six, ringed };
+        // Who made it, for the firewall's listener policy (K305 review B3):
+        // "net.admin", or "net.ssh" on SSH's port only (S12) - it may
+        // listen on any port of 1024 or more, as "net" may.
+        let admin = asker == Asker::Admin || (asker == Asker::Ssh && port == 22);
+        self.stack.set_opened(net::firewall::TCP, port, admin, true);
+        self.said_plain(net::firewall::TCP, port, admin);
+        let listener = Listener { port, channel, wanted: 0, six, ringed, admin };
         let mut listeners = self.shared.listeners.lock();
         listeners[slot] = Some(listener);
         keep_listener(self.shared.hold.as_ref(), &listener);
@@ -1948,6 +2185,7 @@ impl Service {
             Err(_) => {
                 let _ = taaj::close(listener.channel);
                 let port = listener.port;
+                self.stack.set_opened(net::firewall::TCP, port, listener.admin, false);
                 forget(self.shared.hold.as_ref(), "listen", port);
                 listeners[n] = None;
                 drop(listeners);
@@ -2657,7 +2895,8 @@ impl ShardThread {
 
 impl Service {
 
-    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, admin: bool, six: bool) {
+    fn bind(&mut self, asked: u16, reply: Handle, channel: Handle, asker: Asker, six: bool) {
+        let admin = asker == Asker::Admin;
         let taken = |sockets: &[Option<Socket>; SOCKETS], port: u16| sockets.iter().flatten().any(|socket| socket.port == port);
         let refuse = |status: u8| {
             let _ = taaj::close(channel);
@@ -2684,7 +2923,13 @@ impl Service {
             self.next_port = port.checked_add(1).unwrap_or(FIRST_FREE_PORT);
             port
         };
-        let socket = Socket { port, channel, six };
+        // Who bound it, and whether by number (K305 review B3, S12):
+        // "net.ssh" binds as "net" does.
+        let socket = Socket { port, channel, six, admin, numbered: asked != 0 };
+        if socket.numbered {
+            self.stack.set_opened(net::firewall::UDP, port, socket.admin, true);
+            self.said_plain(net::firewall::UDP, port, socket.admin);
+        }
         self.sockets[slot] = Some(socket);
         keep_socket(self.shared.hold.as_ref(), &socket);
         let [low, high] = port.to_le_bytes();
@@ -2724,6 +2969,10 @@ impl Service {
                 }
             }
             ([protocol::FILTER_GET], &[reply]) => {
+                // (An administrator's only: a try waits up to 100 ms.)
+                if admin {
+                    let _ = self.wall_ready();
+                }
                 let mut message = [0u8; 1 + protocol::FILTER_RULES_MAX * protocol::FilterRule::SIZE];
                 let rules = self.stack.filter();
                 for (n, rule) in rules.iter().enumerate() {
@@ -2740,6 +2989,7 @@ impl Service {
                 let status = match decoded {
                     _ if !admin => protocol::NOT_ALLOWED,
                     None => protocol::BAD_REQUEST,
+                    _ if !self.wall_ready() => protocol::TIMED_OUT,
                     Some(rules) if self.stack.set_filter(&rules) => {
                         println!("[net] the filter has {} rules now", rules.len());
                         protocol::OK
@@ -2747,6 +2997,89 @@ impl Service {
                     Some(_) => protocol::NO_ROOM,
                 };
                 answer(reply, &[status]);
+            }
+            // The stateful firewall (K305). Changing it is net.admin's;
+            // its flows too (review S10: everyone's connections are not
+            // every program's to see).
+            (&[protocol::FIREWALL_SET, policy, ref rules @ ..], &[reply]) => {
+                let status = if !admin {
+                    protocol::NOT_ALLOWED
+                } else if rules.len() % protocol::FIREWALL_RULE_SIZE != 0 {
+                    protocol::BAD_REQUEST
+                } else if rules.len() / protocol::FIREWALL_RULE_SIZE > protocol::FIREWALL_RULES_MAX {
+                    protocol::NO_ROOM
+                } else if !self.wall_ready() {
+                    protocol::TIMED_OUT
+                } else {
+                    let decoded: Option<alloc::vec::Vec<_>> = rules.as_chunks::<{ protocol::FIREWALL_RULE_SIZE }>().0.iter().map(|bytes| net::firewall::Rule::from_bytes(bytes)).collect();
+                    match (net::firewall::Policy::from_byte(policy), decoded) {
+                        (Some(policy), Some(rules)) => {
+                            let count = rules.len();
+                            match self.stack.set_firewall(net::firewall::Config { policy, rules }) {
+                                Ok(()) => {
+                                    println!("[net] firewall: {count} rule{} now, listeners {}", if count == 1 { "" } else { "s" }, net::firewall::text::listeners_word(policy.listeners));
+                                    self.said_closed.clear();
+                                    protocol::OK
+                                }
+                                Err(_) => protocol::BAD_REQUEST,
+                            }
+                        }
+                        _ => protocol::BAD_REQUEST,
+                    }
+                };
+                answer(reply, &[status]);
+            }
+            ([protocol::FIREWALL_GET], &[reply]) => {
+                if admin {
+                    let _ = self.wall_ready();
+                }
+                let mut message = alloc::vec![protocol::OK];
+                match self.stack.firewall() {
+                    Some((config, hits)) => {
+                        // While /etc/firewall is not read yet, the policy in
+                        // force is the waiting `listeners closed` (S9); what
+                        // an administrator reads back and sets again is the
+                        // built-in one, not that.
+                        let mut policy = config.policy;
+                        if let Wall::Waiting { .. } = self.wall {
+                            policy.listeners = net::firewall::Config::default_config().policy.listeners;
+                        }
+                        message.push(policy.to_byte());
+                        message.push(config.rules.len() as u8);
+                        for rule in &config.rules {
+                            message.extend_from_slice(&rule.to_bytes());
+                        }
+                        for hit in hits {
+                            message.extend_from_slice(&hit.to_le_bytes());
+                        }
+                    }
+                    // (Off: never, once the service has started; as "all
+                    // let in", no rules.)
+                    None => message.extend_from_slice(&[net::firewall::Policy { listeners: net::firewall::Listeners::All, log: false }.to_byte(), 0]),
+                }
+                answer(reply, &message);
+            }
+            ([protocol::FIREWALL_STATUS], &[reply]) => {
+                let mut message = alloc::vec![protocol::OK];
+                for count in self.stack.firewall_counts().to_array() {
+                    message.extend_from_slice(&count.to_le_bytes());
+                }
+                answer(reply, &message);
+            }
+            (&[protocol::FIREWALL_FLOWS, a, b, c, d], &[reply]) => {
+                if !admin {
+                    answer(reply, &[protocol::NOT_ALLOWED]);
+                } else {
+                    let from = u32::from_le_bytes([a, b, c, d]) as usize;
+                    let (flows, next) = self.stack.firewall_flows(from, protocol::FIREWALL_FLOWS_AT_ONCE, taaj::ticks() * MS_PER_TICK);
+                    let next = next.and_then(|next| u32::try_from(next).ok()).unwrap_or(0);
+                    let mut message = alloc::vec![protocol::OK];
+                    message.extend_from_slice(&next.to_le_bytes());
+                    for flow in &flows {
+                        message.extend_from_slice(&flow.to_bytes());
+                    }
+                    answer(reply, &message);
+                }
             }
             ([protocol::INFO], &[reply]) => {
                 // And after the Info, the shards (K203 step 3): how many,
@@ -2996,8 +3329,8 @@ impl Service {
                     answer(reply, &[protocol::NOT_ALLOWED]);
                 }
             }
-            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, false),
-            (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, admin, true),
+            (&[protocol::UDP_BIND, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, asker, false),
+            (&[protocol::UDP_BIND6, low, high], &[reply, channel]) => self.bind(u16::from_le_bytes([low, high]), reply, channel, asker, true),
             (&[protocol::TCP_LISTEN, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, asker, false),
             (&[protocol::TCP_LISTEN6, low, high], &[reply, channel]) => self.listen(u16::from_le_bytes([low, high]), reply, channel, asker, true),
             // net-fast-4's: rings with each connection, several asked at once.
@@ -3246,9 +3579,14 @@ fn main() -> i64 {
         ending: false,
         addressing: net::addressing::Table::default(),
         dhcp_due: [false; CARDS_MAX],
+        wall: Wall::Settled,
+        said_closed: alloc::collections::BTreeSet::new(),
     };
 
     service.stack.seed(secret);
+    // The firewall (K305), before any frame is taken or DHCP asked - and,
+    // after a restart, before the sockets and listeners are taken back.
+    service.wall_start(taaj::ticks());
     // The sockets and listeners the last process had (K59).
     service.take_back();
     // What the card does, the stack leaves to it (K58).
@@ -3441,8 +3779,10 @@ fn main() -> i64 {
             // every second segment. A segment it wrote for itself comes
             // back as checked: its sum was never made (K203).
             service.stack.begin_batch();
-            while let Some((looped, checked)) = service.stack.take_looped_checked() {
-                service.frame(0, &looped, checked, card, now);
+            // (With where each came from, K305: a packet put together
+            // from a card's pieces is judged as that card's.)
+            while let Some(looped) = service.stack.take_looped_from() {
+                service.frame_as(0, looped.on, &looped.frame, looped.checked, looped.own, card, now);
                 any = true;
             }
             service.end_of_batch(card, now);

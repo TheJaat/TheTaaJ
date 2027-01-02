@@ -33,6 +33,8 @@ pub mod addressing;
 pub mod checksum;
 pub mod dhcp;
 pub mod dns;
+// K305 (firewall-1): the stateful firewall, judged inside the stack.
+pub mod firewall;
 pub mod gro;
 pub mod hosts;
 pub mod hotplug;

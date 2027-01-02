@@ -43,6 +43,9 @@ use crate::{Ip, Ipv4, Ipv6, Mac, EVERYONE};
 /// and out - the rest of the stack takes either kind of address.
 #[path = "stack6.rs"]
 mod six;
+/// The firewall inside the stack (K305).
+#[path = "stack_wall.rs"]
+mod wall;
 pub use six::{Address6, State6};
 
 /// The longest frame: 14 bytes of Ethernet, 1500 of packet.
@@ -173,18 +176,6 @@ pub struct Rule {
 
 /// How many rules the filter has room for.
 pub const RULES_MAX: usize = 16;
-
-impl Rule {
-    /// Whether a packet from `source`, of `protocol`, whose payload is
-    /// `payload`, is this rule's.
-    fn matches(&self, source: Ipv4, protocol: u8, payload: &[u8]) -> bool {
-        let from = self.prefix == 0 || self.from.same_network(source, self.prefix.min(32));
-        let of = self.protocol == 0 || self.protocol == protocol;
-        let to = self.port == 0
-            || (matches!(protocol, ipv4::PROTOCOL_TCP | ipv4::PROTOCOL_UDP) && payload.len() >= 4 && u16::from_be_bytes([payload[2], payload[3]]) == self.port);
-        from && of && to
-    }
-}
 
 /// Who this machine is on its network.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -573,6 +564,10 @@ struct Whole {
     length: Option<usize>,
     /// The first piece's IP header, for the whole packet's.
     header: [u8; ipv4::HEADER],
+    /// Its pieces are this machine's own, sent to itself (K305): the
+    /// whole is too, and never judged. Pieces from a card and pieces of
+    /// its own are never put together in one.
+    own: bool,
 }
 
 impl Whole {
@@ -600,6 +595,13 @@ struct Slot {
     /// Made from here (`tcp_connect`), not accepted: its port is the one
     /// a new connection could take again (`Shard::time_wait_apart`).
     from_here: bool,
+    /// Its firewall flow told that it is over (K305, `Firewall::ended`):
+    /// once, when the connection closed - not only when the slot is
+    /// freed, which waits for its program to let go (the sixth code
+    /// review: a RST the firewall could not take as exact, the peer's
+    /// data and its RST in one batch, left the flow established for as
+    /// long as the program kept the socket).
+    ended: bool,
 }
 
 /// What every connection reads and few things change (K203's split):
@@ -627,8 +629,9 @@ pub struct Tables {
     /// Each interface's router as its last lease (or `set_interface`)
     /// said, for when an admin's choice is let go.
     learned_gateways: [Ipv4; INTERFACES_MAX],
-    /// The packet filter's rules (K56).
-    rules: Vec<Rule>,
+    /// The firewall's rules and policy (K305; K56's rules among them):
+    /// None, off - until the service sets them (`set_firewall`).
+    firewall: Option<Arc<crate::firewall::RuleSet>>,
     /// What each interface's card does itself (K58; per card since
     /// net-usb-1: a USB adapter beside a virtio card does none of it).
     offloads: Vec<Offloads>,
@@ -903,7 +906,10 @@ enum Item {
     /// `looped`: sent by this machine to itself (counted against
     /// LOOPED_MAX, and not yet counted in); else from interface `on`'s
     /// card, counted in already. `checked`: its TCP or UDP sum known good.
-    Frame { on: usize, frame: Vec<u8>, checked: bool, looped: bool },
+    /// `own`: this machine's to itself (K305: never judged by the
+    /// firewall) - not a packet put together from a card's pieces, which
+    /// is `looped` and not `own`, with the card's interface.
+    Frame { on: usize, frame: Vec<u8>, checked: bool, looped: bool, own: bool },
     /// Nobody answered for this next hop: connections by way of it
     /// will never be made.
     GaveUp(Ip),
@@ -986,7 +992,15 @@ impl Loopback {
     /// whether its TCP checksum is known good: false, not put, if
     /// LOOPED_MAX are waiting.
     fn push(&self, queue: usize, frame: Vec<u8>, checked: bool) -> bool {
-        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true })
+        self.put(queue, Item::Frame { on: 0, frame, checked, looped: true, own: true })
+    }
+
+    /// A packet put together from pieces that came on interface `on`
+    /// (K34), onto the control path's queue: counted as looped, judged as
+    /// from that card (K305 review B1) - unless its pieces were this
+    /// machine's own (`own`), sent to itself.
+    fn push_whole(&self, queue: usize, frame: Vec<u8>, on: usize, own: bool) -> bool {
+        self.put(queue, Item::Frame { on, frame, checked: false, looped: true, own })
     }
 
     /// `item` onto queue `queue`: false if it is a card's frame and the
@@ -1109,6 +1123,22 @@ pub struct Common {
     /// What each shard served on another thread has counted, as it last
     /// said (`Stack::publish`).
     counted: [Mutex<Counters>; SHARDS_MAX],
+    /// The firewall's flows, counters and log (K305).
+    firewall: crate::firewall::Firewall,
+    /// Each TCP port listened on and UDP port bound, by protocol and
+    /// port: how many through "net.admin" or "net.ssh", and through
+    /// "net" (the listener policy, K305 review B3). A leaf lock.
+    opened: Mutex<BTreeMap<(u8, u16), [u16; 2]>>,
+}
+
+/// A frame from the loopback queue (`Stack::take_looped_from`).
+pub struct Looped {
+    pub on: usize,
+    pub frame: Vec<u8>,
+    /// Its TCP or UDP sum known good.
+    pub checked: bool,
+    /// This machine's own, to itself: never judged (K305).
+    pub own: bool,
 }
 
 /// What sending a frame needs besides the frame (K203): the tables to
@@ -1168,6 +1198,17 @@ pub struct Stack {
     wholes: Vec<Option<Whole>>,
     /// K228: frames are being received in a batch (`begin_batch`).
     batching: bool,
+    /// The firewall was set (`set_firewall`), not put on by K56's
+    /// `set_filter` alone: never turned off again.
+    walled: bool,
+    /// The frame being received is this machine's own, sent to itself
+    /// (K305: never judged), and the interface it came on.
+    receiving_own: bool,
+    /// The frame being received was handed over by the control path
+    /// (`Received::Passed`): what it judged there - ICMP's errors about a
+    /// connection served here - is not judged again (K305).
+    receiving_passed: bool,
+    receiving_on: usize,
 }
 
 /// The tables, being changed by the control path: published for the
@@ -1353,7 +1394,7 @@ impl Stack {
             interfaces: alloc::vec![config],
             routes: Vec::new(),
             admin_gateways: [None; INTERFACES_MAX],
-            rules: Vec::new(),
+            firewall: None,
             offloads: alloc::vec![Offloads::default()],
             six: alloc::vec![six::Six::default()],
         });
@@ -1370,6 +1411,8 @@ impl Stack {
             tables: Mutex::new(Arc::clone(&tables)),
             generation: AtomicU64::new(0),
             counted: core::array::from_fn(|_| Mutex::new(Counters::default())),
+            firewall: crate::firewall::Firewall::new(),
+            opened: Mutex::new(BTreeMap::new()),
         };
         Stack {
             tables,
@@ -1386,6 +1429,10 @@ impl Stack {
             keys: ShardKeys::new(&[0; SECRET]),
             wholes: (0..WHOLES).map(|_| None).collect(),
             batching: false,
+            walled: false,
+            receiving_own: false,
+            receiving_passed: false,
+            receiving_on: 0,
         }
     }
 
@@ -1425,6 +1472,10 @@ impl Stack {
             keys: self.keys.clone(),
             wholes: Vec::new(),
             batching: false,
+            walled: false,
+            receiving_own: false,
+            receiving_passed: false,
+            receiving_on: 0,
         })
     }
 
@@ -1703,6 +1754,7 @@ impl Stack {
     pub fn seed(&mut self, secret: [u8; SECRET]) {
         self.secret = secret;
         self.keys = ShardKeys::new(&secret);
+        self.common.firewall.seed(wall::key_of(&secret));
     }
 
     /// What the first card does itself, from now on (K58): what it
@@ -1731,20 +1783,62 @@ impl Stack {
         self.tables.card_sums(to, self.pinned)
     }
 
-    /// The packet filter's rules from now on, in place of the old
-    /// (K56). False, and nothing changed, if there are more than
-    /// RULES_MAX.
+    /// K56's rules from now on, in place of K56's old ones (FilterSet):
+    /// the firewall's leading run of rules of K56's shape is replaced,
+    /// the rest kept after them, in order (K305 review S11). False, and
+    /// nothing changed, if there are more than RULES_MAX, or the rules
+    /// would not fit. With the firewall off (a test's stack), it is put
+    /// on letting everything else in, as K56's filter did.
     pub fn set_filter(&mut self, rules: &[Rule]) -> bool {
         if rules.len() > RULES_MAX {
             return false;
         }
-        self.tables_mut().rules = rules.to_vec();
-        true
+        let old: Vec<crate::firewall::Rule> = rules.iter().map(|rule| crate::firewall::Rule::from_old(rule.from, rule.prefix, rule.protocol, rule.port)).collect();
+        let mut config = match self.firewall() {
+            Some((config, _)) => config,
+            None => Self::filter_only(Vec::new()),
+        };
+        let leading = config.rules.iter().take_while(|rule| rule.is_old()).count();
+        // More of them than FilterGet could show: a K56 program writing
+        // back what it read would take away rules it never saw.
+        if leading > RULES_MAX {
+            return false;
+        }
+        config.rules.splice(..leading, old);
+        // No rules left on a stack whose firewall was put on only for
+        // them (a test's): off again, as it was. Never a firewall the
+        // service set (`set_firewall`).
+        if !self.walled && config == Self::filter_only(Vec::new()) {
+            self.tables_mut().firewall = None;
+            return true;
+        }
+        config.check().is_ok() && {
+            self.tables_mut().firewall = Some(Arc::new(crate::firewall::RuleSet::new(config)));
+            true
+        }
     }
 
-    /// The packet filter's rules.
-    pub fn filter(&self) -> &[Rule] {
-        &self.tables.rules
+    /// What K56's rules alone amount to on a test's stack: `old`, then
+    /// everything let in.
+    fn filter_only(mut old: Vec<crate::firewall::Rule>) -> crate::firewall::Config {
+        old.push(crate::firewall::Rule::new(crate::firewall::Direction::In, crate::firewall::Action::Accept));
+        crate::firewall::Config { policy: crate::firewall::Policy { listeners: crate::firewall::Listeners::All, log: false }, rules: old }
+    }
+
+    /// K56's rules: the firewall's leading rules of K56's shape, at most
+    /// RULES_MAX (FilterGet).
+    pub fn filter(&self) -> Vec<Rule> {
+        let Some((config, _)) = self.firewall() else { return Vec::new() };
+        config
+            .rules
+            .iter()
+            .take_while(|rule| rule.is_old())
+            .take(RULES_MAX)
+            .map(|rule| {
+                let (from, prefix, protocol, port) = rule.old();
+                Rule { from, prefix, protocol, port }
+            })
+            .collect()
     }
 
     /// A new address, network and router for the first interface (K30:
@@ -2000,11 +2094,28 @@ impl Stack {
     /// pieces that came from a card (K34) is not: its sum is checked.
     /// (Only frames are on the queues of a stack that serves all its
     /// shards; anything else on them is a shard's stack's, `serve`.)
+    /// Not for a stack with its firewall on (K305): the frame's origin is
+    /// not given, and `receive_on` takes it as a card's - a packet this
+    /// machine sent itself would be judged, and dropped as a forgery.
+    /// The service takes them with `take_looped_from`.
     pub fn take_looped_checked(&mut self) -> Option<(Vec<u8>, bool)> {
         loop {
             let (_, item) = self.common.looped.pop(&|q| self.mine(q))?;
             if let Item::Frame { frame, checked, .. } = item {
                 return Some((frame, checked));
+            }
+        }
+    }
+
+    /// As `take_looped_checked`, with where the frame came from (K305):
+    /// the network service takes them so, and gives them back to
+    /// `receive_looped`, so that a packet put together from a card's
+    /// pieces is judged as the card's and this machine's own are not.
+    pub fn take_looped_from(&mut self) -> Option<Looped> {
+        loop {
+            let (_, item) = self.common.looped.pop(&|q| self.mine(q))?;
+            if let Item::Frame { on, frame, checked, own, .. } = item {
+                return Some(Looped { on, frame, checked, own });
             }
         }
     }
@@ -2029,8 +2140,8 @@ impl Stack {
             match item {
                 // (A card's frame was counted in by the control path,
                 // which took it.)
-                Item::Frame { on, frame, checked, looped } => {
-                    self.receive_counted(on, &frame, checked, looped, now, wire);
+                Item::Frame { on, frame, checked, looped, own } => {
+                    self.receive_counted(on, &frame, checked, looped, own, now, wire);
                     self.common.looped.give_back(q, frame);
                 }
                 Item::GaveUp(hop) => self.unreachable_by_way_of(hop),
@@ -2178,24 +2289,45 @@ impl Stack {
 
     /// As `receive_checked`, from interface `on`'s card (K57).
     pub fn receive_on<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
-        self.receive_counted(on, frame, checked, true, now, wire)
+        self.receive_counted(on, frame, checked, true, false, now, wire)
+    }
+
+    /// As `receive_on`, said whether the frame is this machine's own,
+    /// sent to itself: a frame from the loopback queue
+    /// (`take_looped_from`) is received as it came - this machine's own,
+    /// never judged by the firewall, or put together from a card's
+    /// pieces, judged as from that card (K305).
+    pub fn receive_as<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, own: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+        self.receive_counted(on, frame, checked, true, own, now, wire)
+    }
+
+    /// A frame from `take_looped_from`, received as it came.
+    pub fn receive_looped<'a>(&mut self, looped: &'a Looped, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+        self.receive_as(looped.on, &looped.frame, looped.checked, looped.own, now, wire)
     }
 
     /// As `receive_on`; counted in only if `count`.
-    fn receive_counted<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, count: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn receive_counted<'a>(&mut self, on: usize, frame: &'a [u8], checked: bool, count: bool, own: bool, now: u64, wire: &mut dyn Wire) -> Received<'a> {
         if count {
             self.counters.frames_in += 1;
         }
         let on = on.min(self.tables.interfaces.len() - 1);
+        self.receiving_own = own;
+        // (Only a frame handed over is received uncounted: `serve`.)
+        self.receiving_passed = !count;
+        self.receiving_on = on;
         let received = self.receive_inner(on, frame, checked, now, wire);
+        self.receiving_own = false;
         if let Received::Passed(s) = received {
             // For a shard another thread serves (K203 step 3): onto its
             // queue, whole - it is parsed again there, its sum checked
             // on that thread. Dropped if the queue is full, as a card
-            // drops what it has no room for.
+            // drops what it has no room for. With its origin (`own`, not
+            // `receiving_own`, reset above - the second code review).
             let mut copy = self.common.looped.buffer(s);
             copy.extend_from_slice(frame);
-            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false }, wire) {
+            if !self.pass(s, Item::Frame { on, frame: copy, checked, looped: false, own }, wire) {
                 self.counters.undelivered += 1;
             }
             return Received::Handled;
@@ -2270,14 +2402,23 @@ impl Stack {
         if header.source == Ipv4::BROADCAST || header.source.0[0] >= 224 {
             return Received::Dropped(Why::Malformed);
         }
+        // From a card, claiming this machine or loopback (K305 review B1)
+        // - but for an ICMP error from 127/8: QEMU's own network sends
+        // "port unreachable" from 127.0.0.1 when the host's port is
+        // closed (found by ip64-test). Such an error (the kinds
+        // `firewall::is_error` reads) is judged as any card's, let in only
+        // if it quotes a flow of this machine's (`judge_icmp`).
+        let icmp_error = header.protocol == ipv4::PROTOCOL_ICMP && !header.fragment && matches!(payload.first(), Some(3 | 11 | 12));
+        if self.spoofed(Ip::V4(header.source), Ip::V4(header.destination), icmp_error) {
+            return Received::Dropped(Why::Filtered);
+        }
         if header.fragment {
             return self.piece(&header, payload, &packet[..header.header_length], now);
         }
-        // The filter (K56): on whole packets only - a piece has no
-        // ports but the first, and comes back whole when put together.
-        if self.tables.rules.iter().any(|rule| rule.matches(header.source, header.protocol, payload)) {
-            return Received::Dropped(Why::Filtered);
-        }
+        // The firewall (K305) judges whole packets only - a piece has no
+        // ports but the first, and comes back whole when put together -
+        // and each where its sum has been checked, below (TCP on the
+        // thread that serves it).
         let packet = &packet[..header.header_length + payload.len()];
         // A segment for a connection another thread serves (K203 step
         // 3): handed on before its sum is checked - that is the shard's
@@ -2294,6 +2435,9 @@ impl Stack {
                     Err(Bad::Checksum) => return Received::Dropped(Why::BadChecksum),
                     Err(_) => return Received::Dropped(Why::Malformed),
                 };
+                if let Some(dropped) = self.judge_icmp(crate::firewall::ICMP, Ip::V4(header.source), Ip::V4(header.destination), payload, to_everyone, header.ttl, now) {
+                    return dropped;
+                }
                 match message.kind {
                     // A ping to everyone is not answered: a way to make
                     // a whole network shout at one address.
@@ -2321,6 +2465,9 @@ impl Stack {
                 Ok(_) if to_everyone => Received::Dropped(Why::NotForUs),
                 Ok(segment) => {
                     self.counters.segments_in += 1;
+                    if !self.judge_tcp(Ip::V4(header.source), Ip::V4(header.destination), &segment, now, wire) {
+                        return Received::Dropped(Why::Filtered);
+                    }
                     self.receive_tcp(Ip::V4(header.source), Ip::V4(header.destination), &segment, now, wire);
                     Received::Handled
                 }
@@ -2329,6 +2476,9 @@ impl Stack {
             },
             ipv4::PROTOCOL_UDP => match udp::parse_checked(header.source, header.destination, payload, checked) {
                 Ok(datagram) => {
+                    if let Some(dropped) = self.judge_udp(Ip::V4(header.source), Ip::V4(header.destination), datagram.source_port, datagram.destination_port, to_everyone, header.ttl, packet, now, wire) {
+                        return dropped;
+                    }
                     self.counters.datagrams_in += 1;
                     Received::Udp { from: Ip::V4(header.source), from_port: datagram.source_port, to_port: datagram.destination_port, payload: datagram.payload, packet }
                 }
@@ -2465,7 +2615,7 @@ impl Stack {
             return Received::Dropped(Why::Malformed);
         }
         let same = |whole: &Whole| {
-            whole.source == header.source && whole.destination == header.destination && whole.protocol == header.protocol && whole.identification == header.identification
+            whole.source == header.source && whole.destination == header.destination && whole.protocol == header.protocol && whole.identification == header.identification && whole.own == self.receiving_own
         };
         let n = match self.wholes.iter().position(|whole| whole.as_ref().is_some_and(same)) {
             Some(n) => n,
@@ -2490,6 +2640,7 @@ impl Stack {
                     have: alloc::vec![false; WHOLE_MAX.div_ceil(8)],
                     length: None,
                     header: [0; ipv4::HEADER],
+                    own: self.receiving_own,
                 });
                 n
             }
@@ -2527,7 +2678,7 @@ impl Stack {
         frame[IP_AT + 10..IP_AT + 12].copy_from_slice(&sum.to_be_bytes());
         frame[INNER_AT..].copy_from_slice(&whole.data[..length]);
         self.wholes[n] = None;
-        if !self.common.looped.push(self.control_queue(), frame, false) {
+        if !self.common.looped.push_whole(self.control_queue(), frame, self.receiving_on, self.receiving_own) {
             return Received::Dropped(Why::Fragment);
         }
         self.counters.reassembled += 1;
@@ -2597,6 +2748,10 @@ impl Stack {
         if self.control {
             self.tick6(now, wire);
             self.tick_neighbours(now, wire, gave_up);
+            // The firewall's flows past their time (K305), a stripe a tick.
+            if self.tables.firewall.is_some() {
+                self.common.firewall.sweep(now);
+            }
         }
         // Each shard's connections, by their own clocks.
         self.refresh();
@@ -2778,6 +2933,12 @@ impl Stack {
             self.common.promised[other].fetch_add(1, Ordering::AcqRel);
         }
         let first = self.first_number(local_port, remote, remote_port, now);
+        // The firewall first (K305 review S6): a connection it would not
+        // let out fails now, not after its SYN's every try.
+        // (Never this machine itself: nothing to release here.)
+        if !self.may_connect(local_port, remote, remote_port, first, now) {
+            return Err(Sent::NoRoute);
+        }
         let Some((shard, mut way)) = self.shard(s) else { return Err(Sent::NoRoom) };
         shard.connect(&mut way, place, first, local_port, remote, remote_port, now, wire);
         Ok(s * self.places + place)
@@ -3117,7 +3278,7 @@ impl Shard {
         if matches!(remote, Ip::V6(_)) {
             connection.set_mss_ours(MSS6);
         }
-        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true });
+        self.fill(way.common, place, Slot { connection, local_port, remote, remote_port, waiting: false, released: false, from_here: true, ended: false });
         self.flush(way, place, now, wire);
     }
 
@@ -3211,6 +3372,15 @@ impl Shard {
             // sends it again.
             way.dispatch(&mut self.frame, &mut self.counters, queue, remote, ipv4::PROTOCOL_TCP, length, now, wire);
         }
+        // Its flow ends with it (K305 review S2), once, as it closes.
+        if let Some(slot) = self.slots[place].as_mut() {
+            if slot.connection.state() == State::Closed && !slot.ended {
+                slot.ended = true;
+                if way.tables.firewall.is_some() {
+                    way.common.firewall.ended(way.tables.source_for(slot.remote, None), slot.local_port, slot.remote, slot.remote_port, now);
+                }
+            }
+        }
         if self.slots[place].as_ref().is_some_and(|slot| slot.connection.state() == State::Closed && (slot.released || slot.waiting)) {
             self.empty(way.common, place);
         } else {
@@ -3281,6 +3451,7 @@ impl Shard {
                         local_port: segment.destination_port,
                         remote: from,
                         remote_port: segment.source_port,
+                        ended: false,
                         waiting: true,
                         released: false,
                         from_here: false,
@@ -3297,6 +3468,12 @@ impl Shard {
         if self.answer_held(way, from, segment, now, wire) {
             return;
         }
+        self.refuse(way, from, segment, now, wire);
+    }
+
+    /// `segment` from `from` refused: a RST, as for no such connection -
+    /// also the firewall's reject (K305).
+    fn refuse(&mut self, way: &mut Way<'_>, from: Ip, segment: &tcp::Segment<'_>, now: u64, wire: &mut dyn Wire) {
         // Everything else is answered "no such connection": a RST made
         // so that the other side believes it - with the number it
         // expects next (the one it acknowledged), or, if it
@@ -3426,6 +3603,10 @@ impl Way<'_> {
                 return Sent::Sent;
             }
             Route::Everyone(_) | Route::Group(..) => {
+                if !wall::judge_out(self.tables, self.common, &frame.out[IP_AT..length], on, now) {
+                    counters.filtered += 1;
+                    return Sent::NoRoute;
+                }
                 let to = if let Route::Group(_, group) = route { group } else { EVERYONE };
                 frame.out[..6].copy_from_slice(&to);
                 counters.frames_out += 1;
@@ -3441,6 +3622,15 @@ impl Way<'_> {
                 return Sent::NoRoute;
             }
         };
+        // The firewall (K305): out, as judged - its flow made before the
+        // frame goes. (Loopback, above, is never judged; a group's or
+        // everyone's datagram is, above. A datagram in pieces is judged
+        // by its first, which has its ports; when that is refused,
+        // `send_udp` sends no more.)
+        if !wall::judge_out(self.tables, self.common, &frame.out[IP_AT..length], on, now) {
+            counters.filtered += 1;
+            return Sent::NoRoute;
+        }
         // (A reader's lock, let go at once: every send takes it, K203.)
         let known = self.common.neighbours.read().known(on, next_hop, now);
         if let Some(mac) = known {
@@ -3599,8 +3789,8 @@ impl Stack {
                 item
             };
             match item {
-                Item::Frame { on, frame, checked, looped } => {
-                    self.receive_counted(on, &frame, checked, looped, now, wire);
+                Item::Frame { on, frame, checked, looped, own } => {
+                    self.receive_counted(on, &frame, checked, looped, own, now, wire);
                 }
                 Item::GaveUp(hop) => self.unreachable_by_way_of(hop),
                 Item::Unlisten(port) => self.cut_waiting(port, now, wire),
@@ -5827,7 +6017,7 @@ mod tests {
     #[test]
     fn a_queue_takes_passed_max_card_frames_and_its_own_count() {
         let looped = Loopback::new(2);
-        let card = || Item::Frame { on: 0, frame: alloc::vec![0; 60], checked: false, looped: false };
+        let card = || Item::Frame { on: 0, frame: alloc::vec![0; 60], checked: false, looped: false, own: false };
         assert_eq!((0..PASSED_MAX + 5).filter(|_| looped.put(0, card())).count(), PASSED_MAX);
         assert!(looped.put(1, card()), "the other queue's are its own");
         assert!(looped.push(0, alloc::vec![0; 60], false), "and frames sent to itself are counted apart");
@@ -6395,5 +6585,281 @@ mod tests {
         again.sort_unstable();
         ports.sort_unstable();
         assert_eq!(again, ports);
+    }
+
+    // K305: the firewall inside the stack.
+
+    fn walled(config: crate::firewall::Config) -> (Stack, Sink) {
+        let (mut stack, wire) = with_peer();
+        stack.set_firewall(config).unwrap();
+        (stack, wire)
+    }
+
+    fn rule(words: &str) -> crate::firewall::Rule {
+        crate::firewall::text::parse_rule(&words.split(' ').collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn the_firewall_keeps_out_what_nobody_asked_for() {
+        use crate::firewall::{Config, TCP, UDP};
+        let (mut stack, mut wire) = walled(Config::default_config());
+        let syn = |port: u16| ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &segment(port, 7, 100, 0, tcp::SYN, &[]));
+        // Port 7 listened on through "net": its SYN dropped, unanswered.
+        assert!(stack.tcp_listen(7));
+        stack.set_opened(TCP, 7, false, true);
+        assert_eq!(stack.receive(&syn(4000), 0, &mut wire), Received::Dropped(Why::Filtered));
+        assert!(wire.0.is_empty(), "not even a RST");
+        // A datagram nobody asked for, a segment of no connection: the
+        // same, no "unreachable", no RST.
+        let datagram = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, &datagram(PEER, OURS, 5000, 9, b"hi"));
+        assert_eq!(stack.receive(&datagram, 0, &mut wire), Received::Dropped(Why::Filtered));
+        assert_eq!(stack.receive(&ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &segment(4001, 7, 5, 9, tcp::ACK, &[])), 0, &mut wire), Received::Dropped(Why::Filtered));
+        assert!(wire.0.is_empty());
+        // Through "net.admin": let in, and the connection made.
+        stack.set_opened(TCP, 7, false, false);
+        stack.set_opened(TCP, 7, true, true);
+        accepted(&mut stack, &mut wire, 4002);
+        // A rule opens a port for "net"; reject answers a RST.
+        stack.set_opened(TCP, 7, true, false);
+        stack.set_opened(TCP, 7, false, true);
+        let mut config = Config::default_config();
+        config.rules.insert(0, rule("in accept tcp port 7"));
+        config.rules.push(rule("in reject tcp port 9"));
+        config.rules.push(rule("in reject udp port 9"));
+        stack.set_firewall(config).unwrap();
+        accepted(&mut stack, &mut wire, 4003);
+        let refused = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &segment(4004, 9, 100, 0, tcp::SYN, &[]));
+        assert_eq!(stack.receive(&refused, 2, &mut wire), Received::Dropped(Why::Filtered));
+        let answer = segments(&mut wire);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].4, tcp::RST | tcp::ACK);
+        assert_eq!(stack.receive(&datagram, 2, &mut wire), Received::Dropped(Why::Filtered));
+        let sent = wire.0.pop().unwrap();
+        let (_, header, payload) = read(&sent);
+        assert_eq!((header.protocol, payload[0]), (ipv4::PROTOCOL_ICMP, icmp::UNREACHABLE));
+        // From a card, claiming this machine or loopback: never.
+        for (source, destination) in [(OURS, OURS), (Ipv4([127, 0, 0, 1]), OURS), (PEER, Ipv4([127, 0, 0, 1]))] {
+            let spoofed = ip_frame(PEER_MAC, source, destination, ipv4::PROTOCOL_UDP, &datagram_of(source, destination));
+            assert_eq!(stack.receive(&spoofed, 3, &mut wire), Received::Dropped(Why::Filtered), "{source} > {destination}");
+        }
+        let _ = UDP;
+        assert!(stack.counters().filtered >= 8);
+        assert!(stack.firewall_counts().new_in >= 2);
+    }
+
+    fn datagram_of(from: Ipv4, to: Ipv4) -> Vec<u8> {
+        datagram(from, to, 5000, 9, b"hi")
+    }
+
+    #[test]
+    fn the_firewall_lets_answers_in_and_blocks_out() {
+        use crate::firewall::Config;
+        let mut config = Config::default_config();
+        config.rules.push(rule("out drop tcp port 443"));
+        config.rules.push(rule("out reject udp to 10.0.2.7 port 53"));
+        let (mut stack, mut wire) = walled(config);
+        // Out, and the answer in.
+        let n = stack.tcp_connect(5000, PEER, 80, 0, &mut wire).unwrap();
+        let syn = segments(&mut wire);
+        assert_eq!(syn[0].4, tcp::SYN);
+        from_peer(&mut stack, &mut wire, 1, &segment(80, 5000, 900, syn[0].2.wrapping_add(1), tcp::SYN | tcp::ACK, &[]));
+        assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
+        // Blocked out: at once, nothing on the wire.
+        wire.0.clear();
+        assert_eq!(stack.tcp_connect(5001, PEER, 443, 2, &mut wire), Err(Sent::NoRoute));
+        assert_eq!(stack.send_udp(5002, PEER, 53, b"question", 2, &mut wire), Sent::NoRoute);
+        assert!(wire.0.is_empty());
+        // Another port: out.
+        assert_eq!(stack.send_udp(5002, PEER, 54, b"question", 2, &mut wire), Sent::Sent);
+        assert_eq!(stack.firewall().unwrap().1[2..], [1, 1]);
+    }
+
+    #[test]
+    fn a_connection_that_fails_ends_its_flow_before_its_program_lets_go() {
+        // The sixth code review: a connection the stack gave up (here:
+        // never acknowledged) ends its firewall flow as it closes, not
+        // when its program lets the socket go - which may be never.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        let n = stack.tcp_connect(5000, PEER, 80, 0, &mut wire).unwrap();
+        let syn = segments(&mut wire);
+        from_peer(&mut stack, &mut wire, 1, &segment(80, 5000, 900, syn[0].2.wrapping_add(1), tcp::SYN | tcp::ACK, &[]));
+        assert_eq!(stack.tcp(n).map(|c| c.state()), Some(State::Established));
+        assert_eq!(stack.tcp_write(n, b"hello", 2, &mut wire), 5);
+        let mut now = 2;
+        while stack.tcp(n).is_some_and(|c| c.state() != State::Closed) && now < 3_600_000 {
+            now += 1000;
+            stack.tick(now, &mut wire, &mut |_| {});
+            wire.0.clear();
+        }
+        assert_eq!(stack.tcp(n).and_then(|c| c.failure()), Some(crate::tcp::Failure::TimedOut));
+        let flows = stack.firewall_flows(0, 10, now).0;
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].state_name(), "closed", "the program still holds the socket");
+    }
+
+    #[test]
+    fn this_machine_to_itself_is_never_judged_but_its_pieces_from_a_card_are() {
+        let closed = crate::firewall::Config::closed();
+        let (mut stack, mut wire) = walled(closed);
+        assert!(stack.tcp_listen(80));
+        let client = stack.tcp_connect(5000, OURS, 80, 1, &mut wire).unwrap();
+        for now in 1..4 {
+            while let Some(looped) = stack.take_looped_from() {
+                let _ = stack.receive_looped(&looped, now, &mut wire);
+            }
+        }
+        assert!(stack.tcp_accept(80).is_some(), "to itself, whatever the rules");
+        assert_eq!(stack.tcp(client).map(|c| c.state()), Some(State::Established));
+        // A datagram from the peer in two pieces, to a port nobody opened:
+        // put together, then judged as the card's - dropped.
+        let whole = datagram(PEER, OURS, 5000, 9, &[7; 24]);
+        for (offset, more) in [(0usize, true), (16, false)] {
+            let piece = &whole[offset..(offset + 16).min(whole.len())];
+            let mut frame = ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_UDP, piece);
+            let flags = ((offset / 8) as u16) | if more { 0x2000 } else { 0 };
+            frame[20..22].copy_from_slice(&flags.to_be_bytes());
+            frame[24..26].copy_from_slice(&[0, 0]);
+            let sum = crate::checksum::of(&frame[14..34]);
+            frame[24..26].copy_from_slice(&sum.to_be_bytes());
+            let _ = stack.receive(&frame, 5, &mut wire);
+        }
+        let looped = stack.take_looped_from().expect("put together");
+        assert!(!looped.own);
+        assert_eq!(stack.receive_looped(&looped, 5, &mut wire), Received::Dropped(Why::Filtered));
+    }
+
+    #[test]
+    fn the_firewall_lets_dhcp_answer_before_there_is_an_address() {
+        // K305: DHCP's DISCOVER, from 0.0.0.0 to everyone, and its answer
+        // from the server let in; a datagram to port 68 from anyone else later is not.
+        let mut stack = Stack::new(Config { mac: OUR_MAC, address: Ipv4::NONE, prefix: 0, gateway: Ipv4::NONE });
+        stack.set_firewall(crate::firewall::Config::default_config()).unwrap();
+        let mut wire = Sink::default();
+        assert_eq!(stack.send_udp_on(0, 68, Ipv4::BROADCAST, 67, b"discover", 0, &mut wire), Sent::Sent);
+        // (To everyone: a unicast offer to an address not yet this
+        // machine's is not taken by the stack either way - NotForUs.)
+        for to in [Ipv4::BROADCAST] {
+            let mut frame = ip_frame(GATEWAY_MAC, GATEWAY, to, ipv4::PROTOCOL_UDP, &datagram(GATEWAY, to, 67, 68, b"offer"));
+            if to == Ipv4::BROADCAST {
+                frame[..6].copy_from_slice(&EVERYONE);
+            }
+            let got = stack.receive(&frame, 1, &mut wire);
+            assert!(matches!(got, Received::Udp { to_port: 68, .. }), "to {to}: {got:?}");
+        }
+        stack.set_config(Config { mac: OUR_MAC, address: OURS, prefix: 24, gateway: GATEWAY });
+        let far = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 68, b"offer"));
+        assert_eq!(stack.receive(&far, 2, &mut wire), Received::Dropped(Why::Filtered));
+    }
+
+    #[test]
+    fn the_firewall_lets_dhcp_renew_and_rebind() {
+        // K305 with dhcp-renew-1's three cases. RENEWING: a unicast
+        // REQUEST from the bound address to the server, its ACK back
+        // unicast 67 > 68 - an ordinary flow out, whatever the server's
+        // network. REBINDING and INIT-REBOOT: a REQUEST to everyone, the
+        // answer from a server (or the relay that carries it, whose
+        // address is on this network) let in by the group flow.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        // A server off this network, reached through the router.
+        assert!(matches!(stack.send_udp(68, FAR, 67, b"renew", 0, &mut wire), Sent::Sent | Sent::Waiting));
+        let ack = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 68, b"ack"));
+        let got = stack.receive(&ack, 1, &mut wire);
+        assert!(matches!(got, Received::Udp { to_port: 68, .. }), "renewal's ACK: {got:?}");
+        // An answer from the same server to another port of ours: not.
+        let other = ip_frame(GATEWAY_MAC, FAR, OURS, ipv4::PROTOCOL_UDP, &datagram(FAR, OURS, 67, 69, b"ack"));
+        assert_eq!(stack.receive(&other, 1, &mut wire), Received::Dropped(Why::Filtered));
+        // Rebinding: to everyone; the ACK from the relay on this network,
+        // to the address (unicast) and to everyone.
+        assert_eq!(stack.send_udp_on(0, 68, Ipv4::BROADCAST, 67, b"rebind", 2, &mut wire), Sent::Sent);
+        for to in [OURS, Ipv4::BROADCAST] {
+            let mut frame = ip_frame(PEER_MAC, PEER, to, ipv4::PROTOCOL_UDP, &datagram(PEER, to, 67, 68, b"ack"));
+            if to == Ipv4::BROADCAST {
+                frame[..6].copy_from_slice(&EVERYONE);
+            }
+            let got = stack.receive(&frame, 3, &mut wire);
+            assert!(matches!(got, Received::Udp { to_port: 68, .. }), "rebinding's ACK to {to}: {got:?}");
+        }
+        // But from off this network, to a broadcast REQUEST: not (S3).
+        let far = ip_frame(GATEWAY_MAC, Ipv4([93, 184, 216, 35]), OURS, ipv4::PROTOCOL_UDP, &datagram(Ipv4([93, 184, 216, 35]), OURS, 67, 68, b"ack"));
+        assert_eq!(stack.receive(&far, 3, &mut wire), Received::Dropped(Why::Filtered));
+    }
+
+    /// K305's cost per packet, measured on the host (run by hand:
+    /// `cargo test --release --lib firewall_cost -- --ignored
+    /// --nocapture`): 20 000 segments of 1000 bytes in order, into one
+    /// connection, each taken by its program - with the firewall off,
+    /// and on with the built-in rules (each segment matched against its
+    /// flow). The best of five runs of each.
+    #[test]
+    #[ignore]
+    fn firewall_cost() {
+        const SEGMENTS: usize = 20_000;
+        let run = |walled: bool| -> f64 {
+            let (mut stack, mut wire) = with_peer();
+            if walled {
+                stack.set_firewall(crate::firewall::Config::default_config()).unwrap();
+                stack.set_opened(crate::firewall::TCP, 7, true, true);
+            }
+            assert!(stack.tcp_listen(7));
+            let (n, first) = accepted(&mut stack, &mut wire, 4002);
+            let frames: Vec<Vec<u8>> = (0..SEGMENTS)
+                .map(|k| ip_frame(PEER_MAC, PEER, OURS, ipv4::PROTOCOL_TCP, &segment(4002, 7, 101 + (k * 1000) as u32, first.wrapping_add(1), tcp::ACK, &[7u8; 1000])))
+                .collect();
+            let started = std::time::Instant::now();
+            for frame in &frames {
+                stack.receive(frame, 1, &mut wire);
+                stack.tcp_consume(n, 1000, 1, &mut wire);
+                wire.0.clear();
+            }
+            started.elapsed().as_nanos() as f64 / SEGMENTS as f64
+        };
+        let best = |walled: bool| (0..5).map(|_| run(walled)).fold(f64::MAX, f64::min);
+        let (off, on) = (best(false), best(true));
+        std::println!("firewall_cost: {off:.0} ns a segment off, {on:.0} ns on: {:+.0} ns ({:+.1}%)", on - off, (on - off) / off * 100.0);
+    }
+
+    #[test]
+    fn a_large_datagram_to_itself_passes_the_firewall() {
+        // K305 (the code review, 1): a datagram to itself too long for a
+        // frame goes in pieces; put together, it is still this machine's
+        // own - never judged, never taken for a forgery.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        let payload = [5u8; 3000];
+        for to in [LOOPBACK, OURS] {
+            assert_eq!(stack.send_udp(4000, to, 4001, &payload, 0, &mut wire), Sent::Sent);
+            let mut got = Vec::new();
+            for _ in 0..8 {
+                while let Some(looped) = stack.take_looped_from() {
+                    if let Received::Udp { to_port, payload, .. } = stack.receive_looped(&looped, 1, &mut wire) {
+                        got.push((to_port, payload.len()));
+                    }
+                }
+            }
+            assert_eq!(got, vec![(4001, 3000)], "to {to}");
+        }
+    }
+
+    #[test]
+    fn an_icmp_error_from_127_is_judged_not_dropped() {
+        // K305, found by ip64-test: QEMU's own network answers a datagram
+        // to a closed port of the host's with "port unreachable" from
+        // 127.0.0.1. Let in when it quotes this machine's datagram; a
+        // ping from 127.0.0.1 off the wire is still a forgery.
+        let (mut stack, mut wire) = walled(crate::firewall::Config::default_config());
+        assert!(matches!(stack.send_udp(49153, GATEWAY, 58409, b"anyone", 0, &mut wire), Sent::Sent | Sent::Waiting));
+        let sent = datagram(OURS, GATEWAY, 49153, 58409, b"anyone");
+        let mut quoted = vec![0u8; 20 + sent.len()];
+        quoted[20..].copy_from_slice(&sent);
+        ipv4::write(&mut quoted, ipv4::PROTOCOL_UDP, OURS, GATEWAY, 64, sent.len());
+        let error = ip_frame(GATEWAY_MAC, LOOPBACK, OURS, ipv4::PROTOCOL_ICMP, &{
+            let mut message = vec![0u8; 8 + quoted.len()];
+            message[8..].copy_from_slice(&quoted);
+            icmp::write(&mut message, icmp::UNREACHABLE, icmp::CODE_PORT, [0; 4], quoted.len());
+            message
+        });
+        assert_ne!(stack.receive(&error, 1, &mut wire), Received::Dropped(Why::Filtered));
+        assert_eq!(stack.counters().icmp_errors, 1);
+        let ping = ip_frame(GATEWAY_MAC, LOOPBACK, OURS, ipv4::PROTOCOL_ICMP, &echo(icmp::ECHO_REQUEST, 1, 1, b"hi"));
+        assert_eq!(stack.receive(&ping, 1, &mut wire), Received::Dropped(Why::Filtered));
     }
 }
