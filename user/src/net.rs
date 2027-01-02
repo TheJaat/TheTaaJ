@@ -47,6 +47,16 @@ pub fn address_refusal(error: NetError) -> &'static str {
     }
 }
 
+/// The words for a change refused (AddressSet, a route, a router): as
+/// `address_refusal`, but TIMED_OUT is the service still waiting to
+/// read `/etc/network` (net-keep-1), not a trial's end.
+pub fn change_refusal(error: NetError) -> &'static str {
+    match error {
+        NetError::Refused(net::TIMED_OUT) => "the network service has not read /etc/network yet: try again in a moment",
+        other => address_refusal(other),
+    }
+}
+
 /// Why a name has no address (`Net::resolve`, K31). In the order of how
 /// much each says: of two lookups' failures, the first in it is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -442,6 +452,15 @@ impl Net {
     pub fn confirm_address(&self, interface: u8, keep: bool) -> Result<(), NetError> {
         let mut reply = [0u8; REPLY_MAX];
         self.call(&[net::ADDRESS_CONFIRM, interface, u8::from(keep)], None, 0, &mut reply).map(|_| ())
+    }
+
+    /// Whether the service has read `/etc/network` (net-keep-1): asked
+    /// before keeping an interface's setting. Only for a program given
+    /// "net.admin"; TIMED_OUT while it is not read (it tries once more
+    /// then, so a second ask may find it read).
+    pub fn keep_ready(&self) -> Result<(), NetError> {
+        let mut reply = [0u8; REPLY_MAX];
+        self.call(&[net::KEEP_READY], None, 0, &mut reply).map(|_| ())
     }
 
     /// The packet filter's rules (K56).
@@ -1899,4 +1918,182 @@ impl Drop for TcpStream {
         // the ring still holds, then lets the memory go.
         let _ = crate::close(self.channel);
     }
+}
+
+/// What `keep_interface` did (net-keep-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kept {
+    /// The card's MAC.
+    pub mac: [u8; 6],
+    /// Set by hand, with so many routes: its line written; None: DHCP's,
+    /// its line taken away (or it had none).
+    pub routes: Option<usize>,
+    /// It had a line before.
+    pub had: bool,
+    /// Routes moved to its line from other cards' (set live on this one
+    /// since): the route and whose line it left.
+    pub moved: alloc::vec::Vec<(::net::kept::Route, [u8; 6])>,
+    /// `/etc/network` was damaged - its line and why: the last good copy
+    /// was changed instead, and written back as both.
+    pub damaged: Option<alloc::string::String>,
+}
+
+/// Why `keep_interface` kept nothing: said after "not kept: ".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotKept {
+    /// The network service could not be asked, or has no such
+    /// interface, or has not read `/etc/network` yet.
+    Net(alloc::string::String),
+    /// A trial runs on the interface: confirmed or undone first.
+    OnTrial,
+    /// The Wi-Fi station: one address for every network it joins.
+    Wifi,
+    /// What would be kept is no setting a machine can start with.
+    Refused(::net::kept::Refusal),
+    /// `/etc/network` and its last good copy are both damaged.
+    Damaged(alloc::string::String),
+    /// No files for this program, or `/etc` cannot be written.
+    Files(alloc::string::String),
+    /// The interface's card changed while it was being read, or another
+    /// program changed the file while it was written: keep again.
+    Changed(&'static str),
+}
+
+impl NotKept {
+    pub fn describe(&self) -> alloc::string::String {
+        use ::net::kept::{FILE, FILE_GOOD};
+        use alloc::string::String;
+        match self {
+            NotKept::Net(why) => alloc::format!("the network service: {why}"),
+            NotKept::OnTrial => String::from("a change is on trial there: keep it or go back first"),
+            NotKept::Wifi => String::from("a Wi-Fi interface's address is not kept: one address would be taken on every network it joins"),
+            NotKept::Refused(why) => why.describe(),
+            NotKept::Damaged(why) => alloc::format!("{why}; to start again: rm {FILE} {FILE_GOOD}"),
+            NotKept::Files(why) => alloc::format!("{FILE} cannot be written: {why}"),
+            NotKept::Changed(why) => alloc::format!("{why}: keep it again"),
+        }
+    }
+}
+
+/// One of /etc/network's copies read by a writer: None if absent.
+fn kept_read(files: &crate::files::Files, name: &str) -> Result<Option<Result<::net::kept::Kept, (usize, &'static str)>>, NotKept> {
+    use crate::files::{FileError, Status};
+    let mut text = alloc::vec::Vec::new();
+    let mut long = false;
+    match files.read(name, |piece| {
+        if text.len() + piece.len() <= ::net::kept::FILE_MOST {
+            text.extend_from_slice(piece);
+        } else {
+            long = true;
+        }
+    }) {
+        Ok(_) if long => Ok(Some(Err((1, "longer than 8 KiB")))),
+        Ok(_) => Ok(Some(core::str::from_utf8(&text).map_err(|_| (1, "not text")).and_then(::net::kept::parse))),
+        Err(FileError::Refused(Status::NotFound)) => Ok(None),
+        Err(error) => Err(NotKept::Files(alloc::string::String::from(error.describe()))),
+    }
+}
+
+/// `/etc/network` as a writer finds it: the file; if it is damaged, its
+/// last good copy (and what was wrong, to say); absent, nothing kept.
+/// Both damaged: refused - the other cards' lines are never dropped
+/// without a word.
+fn kept_now(files: &crate::files::Files) -> Result<(::net::kept::Kept, Option<alloc::string::String>), NotKept> {
+    use ::net::kept::{FILE, FILE_GOOD};
+    match kept_read(files, FILE)? {
+        None => Ok((::net::kept::Kept::default(), None)),
+        Some(Ok(kept)) => Ok((kept, None)),
+        Some(Err((line, why))) => {
+            let damaged = alloc::format!("{FILE}, line {line}: {why}");
+            match kept_read(files, FILE_GOOD)? {
+                Some(Ok(kept)) => Ok((kept, Some(damaged))),
+                _ => Err(NotKept::Damaged(alloc::format!("{damaged}, and {FILE_GOOD} does not read either"))),
+            }
+        }
+    }
+}
+
+/// Interface `on`'s setting as the network service has it now, kept in
+/// `/etc/network` (net-keep-1, docs/design/net-keep.md): set by hand -
+/// its address, prefix, router, name server and the routes set out of
+/// it - as its card's line; DHCP's, the card's line taken away. `net`
+/// must be "net.admin" (KeepReady is its); `files` must write `/etc`.
+///
+/// Refused, nothing written: before the service has read the file (it
+/// would not yet have the file's setting); while a trial runs on the
+/// interface (a setting that may yet be undone); for the Wi-Fi station;
+/// when the line is no setting a machine can have, or what would be
+/// written would not read (`Kept::keep_card`); when the card changed
+/// while it was read. Written as netfilter writes /etc/firewall - the
+/// last good copy first, each by /etc/network.new and a rename - then
+/// read back: the card's line must be what was written.
+pub fn keep_interface(net: &Net, files: &crate::files::Files, on: u8) -> Result<Kept, NotKept> {
+    use ::net::kept::{Entry, Route, FILE, FILE_GOOD, FILE_NEW};
+    let asked = |error: NetError| NotKept::Net(alloc::string::String::from(error.describe()));
+    // Read, or not yet: asked twice, as the first ask tries the file once
+    // more itself.
+    match net.keep_ready().or_else(|error| if matches!(error, NetError::Refused(net::TIMED_OUT)) { net.keep_ready() } else { Err(error) }) {
+        Ok(()) => {}
+        Err(NetError::Refused(net::TIMED_OUT)) => return Err(NotKept::Net(alloc::string::String::from("it has not read /etc/network yet (try again in a moment)"))),
+        Err(NetError::Refused(net::UNREACHABLE)) => return Err(NotKept::Net(alloc::string::String::from("it gave up reading /etc/network (the file service did not answer): start the network service again"))),
+        Err(error) => return Err(NotKept::Net(alloc::string::String::from(address_refusal(error)))),
+    }
+    let interfaces = net.interfaces().map_err(asked)?;
+    let addressing = net.addressing().map_err(asked)?;
+    let (Some(card), Some(how)) = (interfaces.get(usize::from(on)), addressing.get(usize::from(on))) else {
+        return Err(NotKept::Net(alloc::format!("it has no interface {on}")));
+    };
+    if how.trial_left > 0 {
+        return Err(NotKept::OnTrial);
+    }
+    if how.card == net::CARD_WIFI {
+        return Err(NotKept::Wifi);
+    }
+    let mac = card.mac;
+    let entry = if how.mode == net::ADDRESSING_MANUAL {
+        let routes = net.routes().map_err(asked)?;
+        let routes = routes
+            .iter()
+            .filter(|line| line.interface == on && line.kind == net::ROUTE_SET && line.origin == net::ORIGIN_ADMIN)
+            .map(|line| Route { network: Ipv4(line.network), prefix: line.prefix, via: Ipv4(line.via) })
+            .collect();
+        let manual = ::net::addressing::Manual { address: Ipv4(card.address), prefix: card.prefix, router: Ipv4(card.gateway), name_server: Ipv4(how.name_server) };
+        Some(Entry { mac, manual, routes })
+    } else {
+        None
+    };
+    // The same card still (a card that comes and goes replaced between
+    // the asks would mix two: the design's first review, N4).
+    if net.interfaces().map_err(asked)?.get(usize::from(on)).map(|again| again.mac) != Some(mac) {
+        return Err(NotKept::Changed("the interface's card changed while it was read"));
+    }
+    let (mut kept, damaged) = kept_now(files)?;
+    let routes = entry.as_ref().map(|entry| entry.routes.len());
+    let line = entry.as_ref().map(Entry::line);
+    let change = kept.keep_card(mac, entry).map_err(NotKept::Refused)?;
+    let done = Kept { mac, routes, had: change.had, moved: change.moved, damaged };
+    // DHCP's with no line, the file as it was: nothing to write.
+    if !done.had && done.routes.is_none() && done.damaged.is_none() {
+        return Ok(done);
+    }
+    let text = kept.text();
+    let write = |name: &str| -> Result<(), NotKept> {
+        let failed = |error: crate::files::FileError| NotKept::Files(alloc::string::String::from(error.describe()));
+        files.write(FILE_NEW, text.as_bytes()).map_err(failed)?;
+        files.rename(FILE_NEW, name).map_err(failed)
+    };
+    // The good one first: while the file is being replaced, whichever the
+    // service finds is one a writer wrote whole.
+    write(FILE_GOOD)?;
+    write(FILE)?;
+    // Read back (the design's first review, N1): two programs keeping two
+    // cards at once would lose one's line without a word.
+    let back = match kept_read(files, FILE)? {
+        Some(Ok(back)) => back,
+        _ => return Err(NotKept::Changed("another program changed /etc/network meanwhile")),
+    };
+    if back.find(mac).map(Entry::line) != line {
+        return Err(NotKept::Changed("another program changed /etc/network meanwhile"));
+    }
+    Ok(done)
 }

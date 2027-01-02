@@ -11,8 +11,14 @@
 //!   route address N keep|undo               or DHCP's again; a trial put
 //!                                           back unless kept in time
 //!                                           (settings-net-1)
+//!   route address N save                    interface N's setting kept
+//!                                           across a boot (net-keep-1)
+//!   ... --keep                              a change made for good, and
+//!                                           kept (common/routes.rs says
+//!                                           which)
 //!
-//! Its manifest gives it "net.admin" as its "net".
+//! Its manifest gives it "net.admin" as its "net", and the files (to
+//! write /etc/network).
 
 #![no_std]
 #![no_main]

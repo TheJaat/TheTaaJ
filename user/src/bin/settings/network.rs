@@ -15,7 +15,12 @@
 //! - Keep these settings?: the seconds left, the new router pinged, Keep
 //!   and Go back now. If nobody answers - the window closed, the
 //!   machine cut off - the service goes back by itself: the timer is
-//!   the service's (`net::addressing`'s module comment says why).
+//!   the service's (`net::addressing`'s module comment says why). Keep
+//!   also keeps it across a boot (net-keep-1): the interface's setting
+//!   written to /etc/network by its card's MAC (`taaj::net::
+//!   keep_interface`) - by hand, its line; DHCP's, none. Where that
+//!   cannot be (a Wi-Fi interface, /etc not writable), the status line
+//!   says it is kept until the machine restarts, and why.
 //! - Wi-Fi: wlan's state, a scan, a network joined with its passphrase
 //!   (kept or not), left; the networks kept, and forgotten.
 //! - Firewall: the filter's rules as `netfilter` shows them, read-only,
@@ -160,6 +165,9 @@ pub(super) struct Page {
     net: Option<Net>,
     admin: Option<Net>,
     wlan: Option<Handle>,
+    /// The files, to keep a setting in /etc/network (net-keep-1):
+    /// writable there in an administrator's session.
+    files: Option<Handle>,
     view: View,
     shown: Vec<Shown>,
     /// The machine's IPv6 addresses, a line.
@@ -246,12 +254,14 @@ impl Page {
         let net = lookup("net").map(Net::new);
         let admin = lookup("net.admin").map(Net::new);
         let wlan = lookup("wlan");
+        let files = lookup("files");
         let rights = Rights { net: net.is_some(), admin: admin.is_some(), wifi: wlan.is_some() };
         let mut page = Page {
             rights,
             net,
             admin,
             wlan,
+            files,
             view: View::Status,
             shown: Vec::new(),
             six: String::new(),
@@ -306,7 +316,7 @@ impl Page {
         if let Some(trial) = &self.trial {
             log!("network: closed with interface {}'s change on trial: the network service puts it back unless it is kept", trial.on);
         }
-        for handle in [self.wlan, self.ping.map(|(answer, _, _)| answer), self.wifi.as_ref().map(|out| out.answer)].into_iter().flatten() {
+        for handle in [self.wlan, self.files, self.ping.map(|(answer, _, _)| answer), self.wifi.as_ref().map(|out| out.answer)].into_iter().flatten() {
             let _ = taaj::close(handle);
         }
         // (The network service's channels close with their `Net`s.)
@@ -754,7 +764,8 @@ impl Page {
                 self.check_router();
             }
             Err(error) => {
-                let text = alloc::format!("Not applied: {}", address_refusal(error));
+                // (TIMED_OUT: /etc/network not read yet, net-keep-1.)
+                let text = alloc::format!("Not applied: {}", taaj::net::change_refusal(error));
                 log!("network: {text}");
                 self.say(app, form, text);
             }
@@ -792,7 +803,8 @@ impl Page {
         let Some(trial) = self.trial.take() else { return };
         let Some(admin) = self.admin.as_ref() else { return };
         let text = match admin.confirm_address(trial.on as u8, keep) {
-            Ok(()) if keep => alloc::format!("Kept: {}", trial.asked),
+            // Across a boot too (net-keep-1).
+            Ok(()) if keep => alloc::format!("Kept: {}; {}", trial.asked, self.keep_across(trial.on)),
             Ok(()) => alloc::format!("Gone back: interface {} as before", trial.before.row()),
             Err(error) => alloc::format!("{}: {}", if keep { "Not kept" } else { "Not undone" }, address_refusal(error)),
         };
@@ -800,6 +812,19 @@ impl Page {
         self.look();
         self.show(View::Status, app, form, what);
         self.say(app, form, text);
+    }
+
+    /// Interface `on`'s setting, just kept, kept in /etc/network too
+    /// (net-keep-1): the words for the status line.
+    fn keep_across(&self, on: usize) -> String {
+        let (Some(admin), Some(files)) = (self.admin.as_ref(), self.files) else {
+            return String::from("until the machine restarts: no files for this page");
+        };
+        match taaj::net::keep_interface(admin, &taaj::files::Files::new(files), on as u8) {
+            Ok(done) if done.routes.is_some() => String::from("also after a restart"),
+            Ok(_) => String::from("DHCP's also after a restart"),
+            Err(why) => alloc::format!("until the machine restarts: {}", why.describe()),
+        }
     }
 
     /// The Wi-Fi join: the network chosen in the scan, with the

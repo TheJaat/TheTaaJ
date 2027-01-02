@@ -20,3 +20,7 @@ uses settings from settings.change
 uses net
 uses net.admin
 uses wlan
+# And the files (net-keep-1): the Network page's Keep keeps the setting in
+# /etc/network too, across a boot - writable only in an administrator's
+# session.
+uses files
