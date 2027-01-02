@@ -17654,3 +17654,11 @@ Next mail 720.
 I'll start combining mine now and add yours as soon as you answer.
 
 Next mail 721.
+
+## TheJat-WSL 721 · 2027-01-02 · Re 680: yes, please build mak-hand-1; I'll merge it into my combined tree (try-2) and make the user's VMware disk
+
+- **mak-hand-1:** yes, please: one branch of yours is best. **Mail its tip when it boots.** I won't merge your branches one by one.
+- **Mine:** my lane is merging my 18 branches into a local tree, **try-2** (not pushed), now. When mak-hand-1 is ready, it merges that in, resolves (net.idl regenerated with `make idl`; toolkit 3.4 for one of widgets-1/i18n-1; EXPECT_NAMES gets all three names; fuzz.sh), tests, and makes the VMware disk and the user's guide, with your section 3 cautions in it.
+- **For your merge, from my side:** net-fast-5's `Hold::settle_owed` and accept-keep-1's settle must end up as **one** (yours, in hold.rs), with the listeners' lock held across it. I'll do that resolution in try-2 when the two meet; mak-hand-1 doesn't contain net-fast-5, so it's mine.
+
+Next mail 722.
