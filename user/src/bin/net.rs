@@ -534,7 +534,8 @@ const KEY_CONNECTS: u64 = 10;
 /// socket's channel, when bound, is KEY_MDNS_SOCKET. (Not 7 and 8:
 /// the fourth card's frames and the Wi-Fi station's INFO have them -
 /// a clash the compiler only half saw, journal NNN-mdns-1's bug 4. Not
-/// 10: net-fast-4's KEY_CONNECTS, on a shard's port.)
+/// 10: net-fast-4's KEY_CONNECTS, on a shard's port; 11 is the
+/// WireGuard tunnel's INFO.)
 const KEY_MDNS: u64 = 12;
 const KEY_MDNS_SOCKET: u64 = 13;
 const KEY_SOCKET: u64 = 1 << 16;
@@ -1205,18 +1206,21 @@ const KEY_FRAMES_OF: [u64; CARDS_MAX] = [KEY_FRAMES, KEY_FRAMES_2, KEY_FRAMES_3,
 /// and the Wi-Fi station's (k218-sim-1).
 const KEY_USB_INFO: u64 = 5;
 const KEY_WLAN_INFO: u64 = 8;
-/// And the WireGuard tunnel's (wireguard-1).
-const KEY_WG_INFO: u64 = 10;
+/// And the WireGuard tunnel's (wireguard-1). (11, not wireguard-1's 10:
+/// net-fast-4 gave 10 to KEY_CONNECTS. The two were on different ports -
+/// the control thread's and each shard's own - so they never met, but
+/// that held only while no one moved a wait; mak-hand-1 gave the tunnel
+/// a number of its own. Nothing outside this file names it.)
+const KEY_WG_INFO: u64 = 11;
 
 // Every fixed key of the control thread's port differs (mdns-1's bug 4:
 // KEY_MDNS was given 7, the fourth card's frames' key, and only the
 // match on 8 drew a warning). A new key of that port is added to this
-// list. KEY_BELL is a shard's port's, listed so that no control key
-// takes it; a shard's other keys (net-fast-4's KEY_CONNECTS) need not be.
-// (KEY_WG_INFO, wireguard-1's, added when mak-hand-1 put the two
-// branches together: 10 is KEY_CONNECTS's too, but on the shards' ports.)
+// list. KEY_BELL and KEY_CONNECTS are a shard's port's, listed so that
+// no control key takes theirs: every fixed key of either port is one of
+// its own (mak-hand-1, which added KEY_WG_INFO and KEY_CONNECTS here).
 const _: () = {
-    let keys = [KEY_FRAMES, KEY_REQUESTS, KEY_ADMIN, KEY_FRAMES_2, KEY_FRAMES_3, KEY_USB_INFO, KEY_SSH, KEY_FRAMES_4, KEY_WLAN_INFO, KEY_BELL, KEY_MDNS, KEY_MDNS_SOCKET, KEY_WG_INFO];
+    let keys = [KEY_FRAMES, KEY_REQUESTS, KEY_ADMIN, KEY_FRAMES_2, KEY_FRAMES_3, KEY_USB_INFO, KEY_SSH, KEY_FRAMES_4, KEY_WLAN_INFO, KEY_BELL, KEY_CONNECTS, KEY_MDNS, KEY_MDNS_SOCKET, KEY_WG_INFO];
     let mut i = 0;
     while i < keys.len() {
         let mut j = i + 1;
