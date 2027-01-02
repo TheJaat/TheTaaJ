@@ -281,13 +281,21 @@ impl Manager {
         let confined = taaj::device::confined(slot.device);
         let wanted = abi::device::CONFINED_DMA | abi::device::CONFINED_INTERRUPTS;
         if confined & wanted != wanted {
-            let why = match confined {
-                0 => "no IOMMU confines it (none translates, or the device is not alone on the root bus)",
-                bits if bits & abi::device::CONFINED_DMA == 0 => "its DMA is not translated by an IOMMU",
-                _ => "its interrupt messages are not remapped",
+            // Not alone in its IOMMU group (ddk-2): why, and the function
+            // at fault - a bridge, a port, or a function beside it.
+            let why = match abi::device::confined_why(confined) {
+                0 => String::from(match confined {
+                    0 => "no IOMMU translates its DMA (none, one that does not translate, an RMRR names it, or it is not on PCI)",
+                    bits if bits & abi::device::CONFINED_DMA == 0 => "its DMA is not translated by an IOMMU",
+                    _ => "its interrupt messages are not remapped",
+                }),
+                why => {
+                    let at = abi::device::confined_at(confined);
+                    format!("not alone in its IOMMU group: {} ({:02x}:{:02x}.{})", abi::device::confined_words(why), at >> 8, (at >> 3) & 0x1F, at & 7)
+                }
             };
             println!("[drivers] {key} ({ids}): {name} not started - {why}: a packaged driver's device must be confined");
-            slot.refused = Some(String::from(why));
+            slot.refused = Some(why);
             return;
         }
         // Its DMA memory and its requests: kept from a last life of this
@@ -383,6 +391,17 @@ impl Manager {
             let _ = taaj::close(memory);
             return;
         }
+        // Asked again now that the budget is lowered (ddk-2, code round
+        // 2's B1): the kernel serialises a claim of a function beside it
+        // with the lowering, so a program that took one in between shows
+        // here, and one that tries after is refused by the kernel.
+        let wanted = abi::device::CONFINED_DMA | abi::device::CONFINED_INTERRUPTS;
+        if taaj::device::confined(slot.device) & wanted != wanted {
+            println!("[drivers] {key} ({ids}): {name} not started - no longer confined once its DMA budget was limited (a function beside it was taken meanwhile)");
+            slot.refused = Some(String::from("no longer confined"));
+            let _ = taaj::close(memory);
+            return;
+        }
         let requests = match hold.and_then(|hold| hold.take(&requests_name)) {
             Some((_, handles)) if handles.len() == 2 => Some((handles[0], handles[1])),
             other => {
@@ -421,6 +440,17 @@ impl Manager {
         slot.start_at = None;
         let (Some(declaration), Some(memory), Some((theirs, ours))) = (slot.declaration.as_ref(), slot.dma, slot.requests) else { return };
         let name = declaration.name.clone();
+        // Confined still, at every start and restart (ddk-2, the design's
+        // A6): a reset the kernel did not make may have cleared ACS on
+        // its way. Not confined: counted as a death (backoff, then given
+        // up), never started unconfined.
+        let wanted = abi::device::CONFINED_DMA | abi::device::CONFINED_INTERRUPTS;
+        let confined = taaj::device::confined(slot.device);
+        if confined & wanted != wanted {
+            println!("[drivers] {name}: not started - its device is no longer confined (CONFINED {confined:#x})");
+            self.death(n, None);
+            return;
+        }
         // Cannot fail for a declaration `packaged` read (its name fits);
         // were it to, said, and counted as a death - never left waiting.
         let Some(start) = ddk::Start::new(&name, declaration.timeout, slot.lies, slot.info) else {

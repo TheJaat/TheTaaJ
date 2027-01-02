@@ -906,7 +906,8 @@ EXPECT_JOBS  = ^\[1\] cat bin/ls bin/ls . cat > big4;^\[2\] forever sleep > flog
 # (mnt.release, after install.disk.3: installer-gui-1, the shell's `install`
 # asks mnt to let go of its target.)
 # (gpu3d, after files.slots: k229-virgl-1's, added here by k229-blend-1).
-EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged jit carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
+# (drivers drivers.admin, after jit: ddk-1's, added here by ddk-2.)
+EXPECT_NAMES = \[registry\] ready;\[registry\] fs may ask for: disk power.watch\s*$$;\[registry\] shell may ask for: keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look;^keys display init system system.debug files files.look tmp tmp.look mnt mnt.look dev proc disk.look nic nic.wlan net net.admin windows trace trace.symbols install.disk install.disk.2 install.disk.3 mnt.release boot.disk audio init.services init.power settings settings.change settings.admin audit swap keyring keyring.admin keyring.volumes keyring.host keyring.kernels packages screen.mode tpm.check bluetooth bluetooth.admin bluetooth.audio wlan power.watch imaged jit drivers drivers.admin carried.build-code files.unlock files.slots gpu3d windows.sessions efi efi.look\s*$$;^files: there for the shell;^disk: no such service - for the shell;\[registry\] shell asked for .disk.: it is not in its namespace;^nosuch: no such service - for the shell;\[registry\] asked to crash;\[init\] registry ended with code 1 - restarting it;^files.look: there for the shell
 # The services init supervises (K144): listed, dev stopped and started
 # again, and the registry and a name that is no service refused.
 EXPECT_SERVICE = ^registry running;^fs running, watched;\[init\] stopped dev, when asked;(^|> )dev stopped(\s*$$|\[);\[init\] started dev, when asked;(^|> )dev started(\s*$$|\[);^service: registry cannot be stopped: the system runs on it;^service: no service is called nosuch
@@ -1954,6 +1955,9 @@ endif
 #                   boots - run it under the test lock (sdk/sdk-test.sh)
 #   make ddk-test   the DDK: the template driver through `taaj-sdk driver
 #                   test`, a broken one failed; three boots (sdk/ddk-test.sh)
+#   make ddk-topo-test  the template driver behind a root port, a switch, a
+#                   bridge to conventional PCI and in a multi-function
+#                   device; five boots (sdk/ddk-topo-test.sh)
 SDK_VERSION      = $(shell cat sdk/VERSION)
 SDK_DIR          = $(BUILD_DIR)/sdk
 SDK_TARBALL      = $(SDK_DIR)/taaj-sdk-$(SDK_VERSION)-linux-x86_64.tar.xz
@@ -1963,7 +1967,7 @@ SDK_DISK_BLOCKS  = 16384
 SDK_TOOLS_TARGET = $(CURDIR)/$(SDK_DIR)/tools-target
 # Outside the tree (sdk-test.sh hides ~/projects while it runs).
 SDK_TEST_SCRATCH ?= /var/tmp/taaj-sdk-test-$(shell id -u)
-.PHONY: sdk sdk-test ddk-test
+.PHONY: sdk sdk-test ddk-test ddk-topo-test
 sdk: iso64 cprogs64 taajui64 cprogs-aarch64 taajui-aarch64 tfstool-rs $(CRYPTO_C_DIR)/x86_64/libtaaj_audited.a $(CRYPTO_C_DIR)/aarch64/libtaaj_audited.a $(CRYPTO_C_DIR)/host/libtaaj_audited.a
 ifneq ($(HAVE_CC),yes)
 	@echo "ERROR: the SDK needs clang and lld (sudo apt install clang lld)"; exit 1
@@ -1991,6 +1995,15 @@ sdk-test: sdk
 DDK_TEST_SCRATCH ?= /var/tmp/taaj-ddk-test-$(shell id -u)
 ddk-test: sdk
 	@sdk/ddk-test.sh $(SDK_TARBALL) $(DDK_TEST_SCRATCH)
+
+# Packaged drivers behind bridges (ddk-2, docs/design/ddk.md "Isolation
+# behind bridges"): the template driver behind a PCI Express root port
+# (the whole harness); behind a switch whose downstream port has no ACS
+# (QEMU's), behind a bridge to conventional PCI and in a multi-function
+# device without ACS (each refused, saying why). Five boots, one at a time: run it in a boot slot.
+DDK_TOPO_TEST_SCRATCH ?= /var/tmp/taaj-ddk-topo-test-$(shell id -u)
+ddk-topo-test: sdk
+	@sdk/ddk-topo-test.sh $(SDK_TARBALL) $(DDK_TOPO_TEST_SCRATCH)
 
 # libtaajui (K275, k275-capi-1): the window toolkit for C programs -
 # gui::ui's C names (gui/src/ui, libc/include/taaj/ui.h), a static

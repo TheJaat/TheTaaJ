@@ -1045,13 +1045,33 @@ def cmd_driver_sign(args):
 
 OVMF = Path("/usr/share/ovmf/OVMF.fd")
 
+# Where the driver's device sits (ddk-2, docs/design/ddk.md "Isolation
+# behind bridges"): QEMU's devices put in front of it, and what its own
+# -device gains. `root`: on q35's root bus, as on every boot before
+# ddk-2. The kernel starts a packaged driver only for a device alone in
+# its IOMMU group: behind a root port or a switch whose ports have ACS
+# (QEMU's pcie-root-port does; its xio3130-downstream has none, so
+# `switch` is refused), yes; behind a
+# bridge to conventional PCI, or sharing a multi-function device with a
+# function without ACS, no - `driver run` then says why.
+TOPOLOGIES = {
+    "root": ([], ""),
+    "root-port": (["-device", "pcie-root-port,id=rp0,chassis=1,slot=1"], "bus=rp0"),
+    "switch": (["-device", "pcie-root-port,id=rp0,chassis=1,slot=1", "-device", "x3130-upstream,id=up0,bus=rp0",
+                "-device", "xio3130-downstream,id=dn0,bus=up0,chassis=2,slot=0"], "bus=dn0"),
+    "pci-bridge": (["-device", "pcie-pci-bridge,id=pb0"], "bus=pb0,addr=1"),
+    # Two functions of one device behind a root port: the driver's
+    # device at 0.0, a second entropy device at 0.1 (virtio has no ACS).
+    "multifunction": (["-device", "pcie-root-port,id=rp0,chassis=1,slot=1"], "bus=rp0,addr=0.0,multifunction=on"),
+}
+
 
 class Boot:
     """One boot of the SDK's image for a driver: q35 with an Intel VT-d
     (interrupt remapping on), UEFI, the driver's device given through the
     IOMMU - the one machine packaged drivers run on in DDK 0.x."""
 
-    def __init__(self, project, disk, run_dir, name, timeout, device_extra="", headless=True):
+    def __init__(self, project, disk, run_dir, name, timeout, device_extra="", headless=True, topology="root"):
         self.project, self.log, self.timeout = project, run_dir / f"{name}.log", timeout
         self.qemu_log = run_dir / f"{name}.qemu.log"
         if not OVMF.is_file():
@@ -1064,16 +1084,22 @@ class Boot:
         qmp_path = self.socket_dir / "qmp.sock"
         accel = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
         device = f"{project.qemu},disable-legacy=on,iommu_platform=on" + (f",{device_extra}" if device_extra else "")
+        placed, where = TOPOLOGIES[topology]
+        if where:
+            device += f",{where}"
+        devices = placed + ["-device", device]
+        if topology == "multifunction":
+            devices += ["-device", f"{project.qemu},disable-legacy=on,iommu_platform=on,bus=rp0,addr=0.1"]
         command = [qemu_bin, "-accel", accel, "-m", "1G", "-smp", "2", "-no-reboot",
                    # The IOMMU first among the devices (QEMU's rule).
                    "-machine", "q35,kernel-irqchip=split", "-device", "intel-iommu,intremap=on,eim=off",
                    "-bios", str(OVMF), "-cdrom", str(SDK / "image" / "taaj.iso"),
                    "-drive", f"file={disk},format=raw,if=none,id=disk0", "-device", "virtio-blk-pci,drive=disk0",
-                   "-device", device, "-nic", "none",
+                   *devices, "-nic", "none",
                    "-serial", f"file:{self.log}", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
         if headless:
             command += ["-display", "none"]
-        say(f"booting TheTaaJ ({accel}, q35 with VT-d, {device}); the log is {self.log}")
+        say(f"booting TheTaaJ ({accel}, q35 with VT-d, {' '.join(devices[1::2]) if placed else device}); the log is {self.log}")
         try:
             with open(self.qemu_log, "wb") as errors:
                 self.qemu = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=errors)
@@ -1285,7 +1311,7 @@ def cmd_driver_test(args):
             continue
         copy = test_dir / f"{name}.img"
         shutil.copyfile(disk, copy)
-        boot = Boot(project, copy, test_dir, name, args.timeout, extra)
+        boot = Boot(project, copy, test_dir, name, args.timeout, extra, topology=args.topology)
         try:
             cases(boot)
         finally:
@@ -1308,7 +1334,7 @@ def cmd_driver_run(args):
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True)
     disk = driver_disk(project, package, public, run_dir)
-    boot = Boot(project, disk, run_dir, "serial", args.timeout, headless=args.headless)
+    boot = Boot(project, disk, run_dir, "serial", args.timeout, headless=args.headless, topology=args.topology)
     harness = Harness(project, run_dir / "report.txt")
     try:
         address = harness.started(boot, args.timeout)
@@ -1350,6 +1376,9 @@ def add_driver_commands(sub):
         command.add_argument("--project", default=".")
         command.add_argument("--key", help="NAME.seed (default: your developer key)")
         command.add_argument("--timeout", type=int, default=300, help="seconds a boot may take to be ready (default 300)")
+        command.add_argument("--topology", default="root", choices=tuple(TOPOLOGIES),
+                             help="where the device sits: on the root bus (default), behind a root port, a switch, "
+                                  "a bridge to conventional PCI, or in a multi-function device")
         if name == "run":
             command.add_argument("--headless", action="store_true")
         else:
