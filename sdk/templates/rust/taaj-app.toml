@@ -1,0 +1,18 @@
+# @NAME@: a TheTaaJ app (taaj-sdk new). docs/sdk.md in the SDK says every key.
+[app]
+name = "@NAME@"
+version = "0.1.0"
+language = "rust"
+summary = "@NAME@, a TheTaaJ app"
+# What it may ask TheTaaJ for: a window. One name a word; nothing that
+# administers is ever given to a package's program.
+uses = ["windows"]
+# The least SDK and toolkit it needs (same major, this minor or later).
+sdk = "@SDK@"
+toolkit = "@TOOLKIT@"
+
+# Its row in the panel's menu (leave the table out for none).
+[menu]
+name = "@TITLE@"
+icon = "app"
+category = "accessories"

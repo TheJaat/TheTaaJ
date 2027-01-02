@@ -1,0 +1,18 @@
+# greeter: the SDK's Rust sample - docs/app-guide.md's greet, on the SDK.
+[app]
+name = "greeter"
+version = "0.1.0"
+language = "rust"
+summary = "greeter: the app guide's greet, on the SDK"
+# What it may ask TheTaaJ for: a window. One name a word; nothing that
+# administers is ever given to a package's program.
+uses = ["windows"]
+# The least SDK and toolkit it needs (same major, this minor or later).
+sdk = "@SDK@"
+toolkit = "@TOOLKIT@"
+
+# Its row in the panel's menu (leave the table out for none).
+[menu]
+name = "Greeter"
+icon = "app"
+category = "accessories"
