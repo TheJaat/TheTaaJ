@@ -1,6 +1,6 @@
 # The toolkit's stable interface (K275): gui/tests/toolkit_api.rs. Written by
 # TOOLKIT_LOCK=write cargo test --test toolkit_api - never by hand.
-version 3.4
+version 3.5
 app: App.pub control: bool
 app: App.pub format: Format
 app: App.pub glyphs: Option<Glyphs>
@@ -52,6 +52,29 @@ app: pub enum Next
 app: pub fn draw_picture(surface: &mut Surface, format: &Format, x: i32, y: i32, picture: &Picture, under: u32)
 app: pub fn icon(name: &str, bytes: &[u8]) -> Option<Picture>
 app: pub struct App
+intl: Domain.pub catalogues: Vec<Catalogue<'static>>
+intl: Domain.pub name: String
+intl: Domain::pub fn get(&self, context: Option<&str>, message: &str, syntax: Syntax) -> Option<&'static str>
+intl: Domain::pub fn get_plural(&self, context: Option<&str>, message: &str, plural: &str, n: u64, syntax: Syntax) -> Option<&'static str>
+intl: Translations.pub domains: Vec<Domain>
+intl: Translations.pub language: String
+intl: Translations.pub missed: Option<fn(&str)>
+intl: pub const SYSTEM: &str
+intl: pub fn dtr<'a>(name: &str, message: &'a str) -> &'a str
+intl: pub fn dtr_quiet<'a>(name: &str, message: &'a str) -> &'a str
+intl: pub fn dtrn<'a>(name: &str, message: &'a str, plural: &'a str, n: u64) -> &'a str
+intl: pub fn install(translations: &'static Translations)
+intl: pub fn keep(translations: Translations) -> &'static Translations
+intl: pub fn language() -> Option<&'static str>
+intl: pub fn lookup<'a>(name: Option<&str>, context: Option<&str>, message: &'a str, quiet: bool) -> &'a str
+intl: pub fn lookup_plural<'a>(name: Option<&str>, context: Option<&str>, message: &'a str, plural: &'a str, n: u64) -> &'a str
+intl: pub fn tr(message: &str) -> &str
+intl: pub fn tr_quiet(message: &str) -> &str
+intl: pub fn trc<'a>(context: &str, message: &'a str) -> &'a str
+intl: pub fn trn<'a>(message: &'a str, plural: &'a str, n: u64) -> &'a str
+intl: pub fn uninstall()
+intl: pub struct Domain
+intl: pub struct Translations
 text: Key.Backspace
 text: Key.Char(char)
 text: Key.Control(u8)
@@ -72,6 +95,7 @@ toolkit: #[non_exhaustive] pub enum Role
 toolkit: Button.pub label: &'static [u8]
 toolkit: Button.pub rect: Rect
 toolkit: Button::pub fn draw(&self, surface: &mut Surface, theme: &Theme)
+toolkit: Button::pub fn draw_text(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<crate::glyphs::Glyphs>, format: &Format)
 toolkit: Button::pub fn pointer(&mut self, x: i32, y: i32, buttons: u8) -> Press
 toolkit: Button::pub fn pressed(&self) -> bool
 toolkit: Label.pub rect: Rect

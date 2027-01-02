@@ -20,7 +20,7 @@ use gfx::{Format, Rect, Surface};
 /// something is added to the stable interface, the major when anything
 /// in it is taken away or changed - an application built for one major
 /// version builds against any later minor one of it.
-pub const VERSION: (u16, u16) = (3, 4);
+pub const VERSION: (u16, u16) = (3, 5);
 
 use crate::desktop::{Window, LEFT};
 
@@ -630,6 +630,32 @@ impl Button {
         let y = r.y + (r.height.saturating_sub(text_height()) / 2) as i32 + shift;
         let (mut inside, area) = surface.region(face);
         inside.text(x - area.x, y - area.y, self.label, TEXT_SCALE, theme.button_text);
+    }
+
+    /// Drawn as `draw` does, but a label with more than ASCII in it -
+    /// a translation's "Zurück" (K307, i18n-1; toolkit 3.5, 3.3 on its branch) - drawn as a
+    /// label's text is (`widgets::text_line`: the bitmap font for ASCII,
+    /// DejaVu for the rest, a cell each), where `draw` would show the
+    /// bytes of each letter as '?'. An ASCII label is drawn by `draw`,
+    /// pixel for pixel as before. What does not fit is cut, as a label
+    /// cuts it.
+    pub fn draw_text(&self, surface: &mut Surface, theme: &Theme, glyphs: &mut Option<crate::glyphs::Glyphs>, format: &Format) {
+        if self.label.is_ascii() {
+            return self.draw(surface, theme);
+        }
+        let r = self.rect;
+        surface.fill(r, theme.button_edge);
+        let face = Rect::new(r.x + 1, r.y + 1, r.width.saturating_sub(2), r.height.saturating_sub(2));
+        surface.fill(face, if self.pressed { theme.button_pressed } else { theme.button });
+        let text = alloc::string::String::from_utf8_lossy(self.label);
+        let cell = crate::widgets::CELL_WIDTH;
+        let cells = (face.width / cell) as usize;
+        let width = (text.chars().count().min(cells) as u32) * cell;
+        let shift = i32::from(self.pressed);
+        let x = r.x + (r.width.saturating_sub(width) / 2) as i32 + shift;
+        let y = r.y + (r.height.saturating_sub(text_height()) / 2) as i32 + shift;
+        let (mut inside, area) = surface.region(face);
+        crate::widgets::text_line(&mut inside, x - area.x, y - area.y, &text, cells, theme.button_text, glyphs, format);
     }
 }
 

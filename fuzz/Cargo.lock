@@ -122,6 +122,7 @@ dependencies = [
  "hid",
  "image",
  "input",
+ "intl",
  "ipp",
  "kernel64",
  "mdns",
@@ -183,6 +184,10 @@ dependencies = [
  "imedict",
  "script",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "ipp"

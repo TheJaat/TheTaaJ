@@ -24,3 +24,6 @@ uses wlan
 # /etc/network too, across a boot - writable only in an administrator's
 # session.
 uses files
+# Its language (K307, i18n-1): the catalogues in /system/share/locale,
+# read-only through the packages service, as the display reads /system.
+uses packages

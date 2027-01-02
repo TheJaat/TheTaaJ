@@ -1,0 +1,559 @@
+# German (K307, i18n-1). Translators: keep each {placeholder}; see
+# docs/design/translation.md.
+msgid ""
+msgstr ""
+"Project-Id-Version: TheTaaJ\n"
+"Report-Msgid-Bugs-To: \n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid " {item} chosen."
+msgstr " {item} gewählt."
+
+msgid "(not given the system's handle: no more to say)"
+msgstr "(ohne den Zugang des Systems: mehr gibt es nicht zu sagen)"
+
+msgid ", button"
+msgstr ", Schaltfläche"
+
+msgid ", edit"
+msgstr ", Eingabefeld"
+
+msgid ", {index} of {count}"
+msgstr ", {index} von {count}"
+
+msgid "3D demo"
+msgstr "3D-Demo"
+
+msgid "About this system"
+msgstr "Über dieses System"
+
+msgid "Accessories"
+msgstr "Zubehör"
+
+msgid "Any picture: wallpaper PATH"
+msgstr "Ein beliebiges Bild: wallpaper PFAD"
+
+msgid "Appearance"
+msgstr "Erscheinungsbild"
+
+msgid "Are you sure?"
+msgstr "Sind Sie sicher?"
+
+msgid "Arrange icons as installed"
+msgstr "Symbole wie installiert anordnen"
+
+msgid "Arrange icons by name"
+msgstr "Symbole nach Namen anordnen"
+
+msgid "Back"
+msgstr "Zurück"
+
+msgid "Booted by {loader} ({arch})"
+msgstr "Gestartet von {loader} ({arch})"
+
+msgid "Bounce keys"
+msgstr "Prellende Tasten"
+
+msgid "Browser"
+msgstr "Browser"
+
+msgid "CPU: {cpu}"
+msgstr "Prozessor: {cpu}"
+
+msgid "Calculator"
+msgstr "Rechner"
+
+msgid "Calendar"
+msgstr "Kalender"
+
+msgid "Cancel"
+msgstr "Abbrechen"
+
+msgid "Centre"
+msgstr "Mittig"
+
+msgid "Change wallpaper..."
+msgstr "Hintergrund ändern …"
+
+msgid "Clock"
+msgstr "Uhr"
+
+msgid "Contacts"
+msgstr "Kontakte"
+
+msgid "Counter"
+msgstr "Zähler"
+
+msgid "Desktop"
+msgstr "Schreibtisch"
+
+msgid "Desktop menu: {items}.{first}"
+msgstr "Schreibtischmenü: {items}.{first}"
+
+msgid "Development"
+msgstr "Entwicklung"
+
+msgid "Documents"
+msgstr "Dokumente"
+
+msgid "Drawn"
+msgstr "Gezeichnet"
+
+msgid "Dusk"
+msgstr "Dämmerung"
+
+msgid "Editor"
+msgstr "Editor"
+
+msgid "Files"
+msgstr "Dateien"
+
+msgid "Fill"
+msgstr "Füllen"
+
+msgid "Firmware: {firmware}"
+msgstr "Firmware: {firmware}"
+
+msgid "Fit"
+msgstr "Einpassen"
+
+msgid "Font"
+msgstr "Schrift"
+
+msgid "Font: {face}"
+msgstr "Schrift: {face}"
+
+msgid "Font: {face} (not kept: {why})"
+msgstr "Schrift: {face} (nicht gespeichert: {why})"
+
+msgid "Games and demos"
+msgstr "Spiele und Demos"
+
+msgid "Graphics"
+msgstr "Grafik"
+
+msgid "Heard at once, kept for the next start"
+msgstr "Sofort hörbar, für den nächsten Start gespeichert"
+
+msgid "High contrast"
+msgstr "Hoher Kontrast"
+
+msgid "Hills"
+msgstr "Hügel"
+
+msgid "Install TheTaaJ"
+msgstr "TheTaaJ installieren"
+
+msgid "Internet"
+msgstr "Internet"
+
+msgid "Keep"
+msgstr "Behalten"
+
+msgid "Kept for the next start"
+msgstr "Für den nächsten Start gespeichert"
+
+msgid "Kept for the next start:"
+msgstr "Für den nächsten Start gespeichert:"
+
+msgid "Kept: not known ({why})"
+msgstr "Gespeichert: unbekannt ({why})"
+
+msgid "Keyboard"
+msgstr "Tastatur"
+
+msgid "Keyboard access"
+msgstr "Tastaturzugang"
+
+msgid "LCD bgr"
+msgstr "LCD BGR"
+
+msgid "LCD rgb"
+msgstr "LCD RGB"
+
+msgid "Lock"
+msgstr "Sperren"
+
+msgid "Loudness"
+msgstr "Lautstärke"
+
+msgid "Machine: {product}"
+msgstr "Rechner: {product}"
+
+msgid "Magnifier"
+msgstr "Lupe"
+
+msgid "Mail"
+msgstr "E-Mail"
+
+msgid "Memory: {total} MiB, {free} MiB free"
+msgstr "Speicher: {total} MiB, {free} MiB frei"
+
+msgid "Menu."
+msgstr "Menü."
+
+msgid "More layouts"
+msgstr "Mehr Layouts"
+
+msgid "Mouse keys"
+msgstr "Maustasten"
+
+msgid "Mouse speed"
+msgstr "Maustempo"
+
+msgid "Music player"
+msgstr "Musikspieler"
+
+msgid "Network"
+msgstr "Netzwerk"
+
+msgid "No volume to set: {why}"
+msgstr "Keine Lautstärke: {why}"
+
+msgid "No windows are open."
+msgstr "Keine Fenster sind offen."
+
+msgid "Not changed: {why}"
+msgstr "Nicht geändert: {why}"
+
+msgid "Office"
+msgstr "Büro"
+
+msgid "Open"
+msgstr "Öffnen"
+
+msgid "Open terminal"
+msgstr "Terminal öffnen"
+
+msgid "Other"
+msgstr "Sonstiges"
+
+msgid "Others"
+msgstr "Andere"
+
+msgid "PDF Viewer"
+msgstr "PDF-Betrachter"
+
+msgid "Paint"
+msgstr "Malen"
+
+msgid "Picture"
+msgstr "Bild"
+
+msgid "Pictures"
+msgstr "Bilder"
+
+msgid "Pitch"
+msgstr "Tonhöhe"
+
+msgid "Pointer speed"
+msgstr "Zeigertempo"
+
+msgid "Power"
+msgstr "Ein/Aus"
+
+msgid "Remove"
+msgstr "Entfernen"
+
+msgid "Remove {name}?"
+msgstr "{name} entfernen?"
+
+msgid "Restart"
+msgstr "Neu starten"
+
+msgid "Restart the computer?"
+msgstr "Den Computer neu starten?"
+
+msgid "Samples"
+msgstr "Beispiele"
+
+msgid "Screen reader"
+msgstr "Bildschirmleser"
+
+msgid "Search"
+msgstr "Suche"
+
+msgid "Settings"
+msgstr "Einstellungen"
+
+msgid "Shown at once, kept for the next start"
+msgstr "Sofort sichtbar, für den nächsten Start gespeichert"
+
+msgid "Shut down"
+msgstr "Ausschalten"
+
+msgid "Shut down the computer?"
+msgstr "Den Computer ausschalten?"
+
+msgid "Sleep"
+msgstr "Ruhezustand"
+
+msgid "Slow keys"
+msgstr "Langsame Tasten"
+
+msgid "Software"
+msgstr "Software"
+
+msgid "Sound"
+msgstr "Ton"
+
+msgid "Sound and video"
+msgstr "Ton und Video"
+
+msgid "Speed"
+msgstr "Tempo"
+
+msgid "Spreadsheet"
+msgstr "Tabelle"
+
+msgid "Sticky keys"
+msgstr "Einrastende Tasten"
+
+msgid "Sticky, slow, mouse keys"
+msgstr "Tastenhilfen"
+
+msgid "System"
+msgstr "System"
+
+msgid "Tab, Enter: from the keyboard"
+msgstr "Tab, Eingabe: mit der Tastatur"
+
+msgid "Terminal"
+msgstr "Terminal"
+
+msgid "Text"
+msgstr "Text"
+
+msgid "The kernel did not say: {error}"
+msgstr "Der Kern hat es nicht gesagt: {error}"
+
+msgid "The screen reader's voice:"
+msgstr "Die Stimme des Bildschirmlesers:"
+
+msgid "The voice kept: not known ({why})"
+msgstr "Die gespeicherte Stimme: unbekannt ({why})"
+
+msgid "TheTaaJ"
+msgstr "TheTaaJ"
+
+msgid "TheTaaJ {release}, built {date}"
+msgstr "TheTaaJ {release}, erstellt am {date}"
+
+msgid "Theme"
+msgstr "Design"
+
+msgid "This system"
+msgstr "Dieses System"
+
+msgid "TrueType"
+msgstr "TrueType"
+
+msgid "Type to search"
+msgstr "Tippen zum Suchen"
+
+msgid "Up {duration}"
+msgstr "Läuft seit {duration}"
+
+msgid "Video player"
+msgstr "Videospieler"
+
+msgid "Voice"
+msgstr "Stimme"
+
+msgid "Volume and mute"
+msgstr "Lautstärke"
+
+msgid "Volume: {level}%"
+msgstr "Lautstärke: {level} %"
+
+msgid "Volume: {level}%, muted"
+msgstr "Lautstärke: {level} %, stumm"
+
+msgid "Wallpaper"
+msgstr "Hintergrund"
+
+msgid "Wallpaper: not kept (no settings service)"
+msgstr "Hintergrund: nicht gespeichert (kein Einstellungsdienst)"
+
+msgid "Wallpaper: not known ({why})"
+msgstr "Hintergrund: unbekannt ({why})"
+
+msgid "Wallpaper: {picture}, {fit}"
+msgstr "Hintergrund: {picture}, {fit}"
+
+msgid "Wallpaper: {word}"
+msgstr "Hintergrund: {word}"
+
+msgid "Writer"
+msgstr "Textverarbeitung"
+
+msgid "centre"
+msgstr "mittig"
+
+msgid "dark"
+msgstr "dunkel"
+
+msgid "directories are removed with rm, when empty"
+msgstr "Verzeichnisse werden mit rm entfernt, wenn sie leer sind"
+
+msgid "drawn"
+msgstr "gezeichnet"
+
+msgid "empty"
+msgstr "leer"
+
+msgid "fast"
+msgstr "schnell"
+
+msgid "fastest"
+msgstr "am schnellsten"
+
+msgid "fill"
+msgstr "füllen"
+
+msgid "fit"
+msgstr "einpassen"
+
+msgid "grey"
+msgstr "grau"
+
+msgid "high"
+msgstr "hoch"
+
+msgid "light"
+msgstr "hell"
+
+msgid "list, {count} items"
+msgstr "Liste, {count} Einträge"
+
+msgid "loud"
+msgstr "laut"
+
+msgid "low"
+msgstr "tief"
+
+msgid "mute"
+msgstr "stumm"
+
+msgid "no answer from settingsd in 5 s"
+msgstr "keine Antwort von settingsd in 5 s"
+
+msgid "no settings service"
+msgstr "kein Einstellungsdienst"
+
+msgid "normal"
+msgstr "normal"
+
+msgid "nothing found for {query}"
+msgstr "nichts gefunden für {query}"
+
+msgid "off"
+msgstr "aus"
+
+msgid "on"
+msgstr "ein"
+
+msgid "password field, 1 character"
+msgstr "Passwortfeld, 1 Zeichen"
+
+msgid "password field, empty"
+msgstr "Passwortfeld, leer"
+
+msgid "password field, {count} characters"
+msgstr "Passwortfeld, {count} Zeichen"
+
+msgid "pixel"
+msgstr "Pixel"
+
+msgid "quiet"
+msgstr "leise"
+
+msgid "search cleared"
+msgstr "Suche geleert"
+
+msgid "settingsd refused it"
+msgstr "settingsd hat es abgelehnt"
+
+msgid "slow"
+msgstr "langsam"
+
+msgid "slowest"
+msgstr "am langsamsten"
+
+msgid "unmute"
+msgstr "Ton an"
+
+msgid "your picture"
+msgstr "Ihr Bild"
+
+msgid "{item}, starting"
+msgstr "{item}, wird gestartet"
+
+msgid "{ms} ms"
+msgstr "{ms} ms"
+
+msgid "{name}  ({size} bytes)"
+msgstr "{name}  ({size} Bytes)"
+
+msgid "{name}, icon {index} of {count}"
+msgstr "{name}, Symbol {index} von {count}"
+
+msgid "{name}, opening"
+msgstr "{name}, wird geöffnet"
+
+msgid "{name}, {index} of {count}"
+msgstr "{name}, {index} von {count}"
+
+msgid "{name}/: {count} entry"
+msgid_plural "{name}/: {count} entries"
+msgstr[0] "{name}/: {count} Eintrag"
+msgstr[1] "{name}/: {count} Einträge"
+
+msgid "{name}: a picture, {width}x{height}"
+msgstr "{name}: ein Bild, {width}×{height}"
+
+msgid "{name}: cannot be opened from here (a blank, a quote or a long path)"
+msgstr "{name}: kann von hier nicht geöffnet werden (ein Leerzeichen, ein Anführungszeichen oder ein langer Pfad)"
+
+msgid "{name}: cannot be read"
+msgstr "{name}: nicht lesbar"
+
+msgid "{name}: not kept (no settings service)"
+msgstr "{name}: nicht gespeichert (kein Einstellungsdienst)"
+
+msgid "{name}: opening in {program}"
+msgstr "{name}: wird in {program} geöffnet"
+
+msgid "{name}: {size} bytes"
+msgstr "{name}: {size} Bytes"
+
+msgid "{name}: {size} bytes - {first}"
+msgstr "{name}: {size} Bytes – {first}"
+
+msgid "{name}: {state}"
+msgstr "{name}: {state}"
+
+msgid "{name}: {value}"
+msgstr "{name}: {value}"
+
+msgid "{name}: {word}"
+msgstr "{name}: {word}"
+
+msgid "{name}: {word} ({value})"
+msgstr "{name}: {word} ({value})"
+
+msgid "{n} window is open: work not saved in it is lost."
+msgid_plural "{n} windows are open: work not saved in them is lost."
+msgstr[0] "{n} Fenster ist offen: nicht gespeicherte Arbeit darin geht verloren."
+msgstr[1] "{n} Fenster sind offen: nicht gespeicherte Arbeit darin geht verloren."
+
+msgid "{title} {detail} Enter: {action}. Escape: cancel."
+msgstr "{title} {detail} Eingabe: {action}. Escape: abbrechen."
+
+msgid "{volume} (not kept for the next start: {why})"
+msgstr "{volume} (nicht für den nächsten Start gespeichert: {why})"
+

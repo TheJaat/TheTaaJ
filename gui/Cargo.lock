@@ -30,11 +30,16 @@ version = "0.1.0"
 dependencies = [
  "edid",
  "gfx",
+ "intl",
  "pattern",
  "pkg",
  "script",
  "ttf",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "pattern"

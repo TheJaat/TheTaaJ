@@ -253,6 +253,7 @@ Its files: `gui/`, `gfx/`, `input/`, `console/`, `user/src/window.rs`, `user/src
 | K279 | 3 | A file chooser for every application (split from paint-1): the chooser service and `paint` in `chooser-1`, `view` in `chooser-view-1`, `player` and `video` in `chooser-media-1`, `edit` in Track B's `chooser-edit-1`; then the user's home as the starting folder (K108) **The state (audit of 2026-12-23, entry numbers are merged journals; older "unmerged" notes above are stale): Mostly done (594, 595, 603, 604, 862, 1110, 1112). Left: an administrator's own chooser, a send-only registration door, a restart after a crash.** |
 | K309 | 3 | Contacts, an address book: `contacts-1` (2027-01-01, unmerged) - vCard 4.0 files in `~/Contacts/`, import and export of .vcf, `mail send NAME`; left: calendar's birthdays |
 | K298 | 3 | **A PDF viewer** (pdf-1, 2027-01-01): `pdf/`, `pdfview`, `pdfrender` - built and boot-tested on its branch, waiting for the merge yes |
+| K307 | 3 | The user interface in other languages: the framework, Settings, Files, the panel and menu, German - `i18n-1` (built, unmerged); C's catalogues after `webkit-libc-2`, the installer after `installer-gui-1` |
 
 ### `files` - TheJat-VM/files · Era 14's VFS, then users
 

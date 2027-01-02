@@ -276,20 +276,21 @@ impl Category {
         }
     }
 
-    /// Its name, for the screen reader.
+    /// Its name, for the screen reader and the menu's group line - in
+    /// the language (K307, i18n-1; `intl::tr`).
     pub fn label(self) -> &'static str {
-        match self {
-            Category::System => "System",
-            Category::Accessories => "Accessories",
-            Category::Office => "Office",
-            Category::Graphics => "Graphics",
-            Category::Media => "Sound and video",
-            Category::Internet => "Internet",
-            Category::Games => "Games and demos",
-            Category::Development => "Development",
-            Category::Other => "Other",
-            Category::Power => "Power",
-        }
+        intl::tr(match self {
+            Category::System => intl::tr_noop!("System"),
+            Category::Accessories => intl::tr_noop!("Accessories"),
+            Category::Office => intl::tr_noop!("Office"),
+            Category::Graphics => intl::tr_noop!("Graphics"),
+            Category::Media => intl::tr_noop!("Sound and video"),
+            Category::Internet => intl::tr_noop!("Internet"),
+            Category::Games => intl::tr_noop!("Games and demos"),
+            Category::Development => intl::tr_noop!("Development"),
+            Category::Other => intl::tr_noop!("Other"),
+            Category::Power => intl::tr_noop!("Power"),
+        })
     }
 }
 
@@ -320,12 +321,16 @@ pub struct Entry {
     /// What the menu's search matches: the name, and the program when
     /// the name does not hold it ("Files fileman").
     search: String,
+    /// The same with the name as shown in the language first
+    /// ("Dateien Files fileman"; `translate`, K307), or empty in
+    /// English - the search matches both.
+    translated: String,
 }
 
 impl Entry {
     /// An entry of `name` starting `program`, in no group, no icon given.
     pub fn new(name: &str, program: &str) -> Entry {
-        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, power: None, open: None, search: String::new() };
+        let mut entry = Entry { name: String::from(name), program: String::from(program), icon: None, category: Category::Other, system: false, optional: false, terminal: false, power: None, open: None, search: String::new(), translated: String::new() };
         entry.set_search();
         entry
     }
@@ -364,13 +369,14 @@ impl Power {
     /// In the menu's order, top to foot: Shut down last, at the foot.
     pub const ALL: [Power; 4] = [Power::Lock, Power::Sleep, Power::Restart, Power::ShutDown];
 
-    /// What the menu shows and the screen reader says.
+    /// What the menu shows and the screen reader says - in English: the
+    /// log's word; shown through `intl::tr` (`Entry::shown`, K307).
     pub fn name(self) -> &'static str {
         match self {
-            Power::Lock => "Lock",
-            Power::Sleep => "Sleep",
-            Power::Restart => "Restart",
-            Power::ShutDown => "Shut down",
+            Power::Lock => intl::tr_noop!("Lock"),
+            Power::Sleep => intl::tr_noop!("Sleep"),
+            Power::Restart => intl::tr_noop!("Restart"),
+            Power::ShutDown => intl::tr_noop!("Shut down"),
         }
     }
 
@@ -446,7 +452,24 @@ pub fn with_power(mut entries: Vec<Entry>, rows: usize, sleep: bool) -> Vec<Entr
 /// The menu's search matches an entry by its name, or its program.
 impl AsRef<str> for Entry {
     fn as_ref(&self) -> &str {
-        &self.search
+        if self.translated.is_empty() { &self.search } else { &self.translated }
+    }
+}
+
+impl Entry {
+    /// Its name as the menu shows it (K307, i18n-1): translated when the
+    /// system's catalogue has it - the system's own entries and the
+    /// power group - else as its file says. Not a miss when there is
+    /// none: a package's entry names its own program.
+    pub fn shown(&self) -> &str {
+        intl::dtr_quiet(intl::SYSTEM, &self.name)
+    }
+
+    /// The search made to match the name shown too, in the language
+    /// installed now; called again when it changes.
+    pub fn translate(&mut self) {
+        let shown = intl::dtr_quiet(intl::SYSTEM, &self.name);
+        self.translated = if shown == self.name { String::new() } else { alloc::format!("{shown} {}", self.search) };
     }
 }
 

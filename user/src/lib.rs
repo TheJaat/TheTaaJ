@@ -33,6 +33,8 @@ pub mod nic_service;
 pub mod services;
 pub mod session;
 pub mod settings;
+// Translations read and installed (K307, i18n-1).
+pub mod intl;
 pub mod settings_retry;
 // One write out at a time, only the latest value (settings-sound-2).
 pub mod latest_write;

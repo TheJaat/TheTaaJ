@@ -34,6 +34,7 @@ use gfx::Rect;
 use gui::text::Key;
 use gui::widgets::{column, inset, row, Dialog, Form, FormEvent, List, Menu, Size, Widget};
 use image::{Limits, Picture};
+use gui::intl::{tr, trf, trnf};
 use taaj::app::{draw_picture, icon, App, AppEvent};
 use taaj::files::{open, path, File, Files, Kind};
 use taaj::{eprintln, Buffer};
@@ -217,7 +218,7 @@ impl FileMan {
             Ok(_) => log!("{}: {} entries", self.path, entries.len()),
             Err(error) => log!("{}: {}", self.path, error.describe()),
         }
-        let items = entries.iter().map(|(name, dir, size)| if *dir { alloc::format!("{name}/") } else { alloc::format!("{name}  ({size} bytes)") }).collect();
+        let items = entries.iter().map(|(name, dir, size)| if *dir { alloc::format!("{name}/") } else { trf!("{name}  ({size} bytes)", name = name, size = size) }).collect();
         if let Some(list) = self.form.list_mut(LIST) {
             list.set_items(items);
         }
@@ -233,25 +234,25 @@ impl FileMan {
     /// directory's count.
     fn select(&mut self) {
         self.picture = None;
-        let Some(at) = self.form.list(LIST).and_then(List::selected) else { return self.info(String::from("empty")) };
+        let Some(at) = self.form.list(LIST).and_then(List::selected) else { return self.info(String::from(tr!("empty"))) };
         let (name, dir, size) = self.entries[at].clone();
         let path = self.full(&name);
         if dir {
             let mut count = 0;
             let _ = self.files.list(&path, |_, _, _| count += 1);
-            return self.info(alloc::format!("{name}/: {count} entries"));
+            return self.info(trnf!("{name}/: {count} entry", "{name}/: {count} entries", count, name = name, count = count));
         }
         if size > PREVIEW_MAX {
-            return self.info(alloc::format!("{name}: {size} bytes"));
+            return self.info(trf!("{name}: {size} bytes", name = name, size = size));
         }
         let mut bytes = Vec::new();
         if self.files.read(&path, |piece| bytes.extend_from_slice(piece)).is_err() {
-            return self.info(alloc::format!("{name}: cannot be read"));
+            return self.info(trf!("{name}: cannot be read", name = name));
         }
         if image::kind(&bytes).is_some() {
             match image::decode(&bytes, Limits::default()) {
                 Ok(picture) => {
-                    let text = alloc::format!("{name}: a picture, {}x{}", picture.width, picture.height);
+                    let text = trf!("{name}: a picture, {width}x{height}", name = name, width = picture.width, height = picture.height);
                     log!("preview of {name}: a picture, {}x{}", picture.width, picture.height);
                     self.picture = Some(picture.fitted(self.preview.width, self.preview.height));
                     return self.info(text);
@@ -262,7 +263,7 @@ impl FileMan {
         // A text: its first line.
         let text = String::from_utf8_lossy(&bytes[..bytes.len().min(200)]);
         let first = text.lines().next().unwrap_or("");
-        self.info(alloc::format!("{name}: {size} bytes - {first}"));
+        self.info(trf!("{name}: {size} bytes - {first}", name = name, size = size, first = first));
     }
 
     fn info(&mut self, text: String) {
@@ -291,11 +292,11 @@ impl FileMan {
         // those Files itself had (stack-batch-2).
         if self.app.window.open_path(&path) {
             log!("asked the desk to open {path} with {program}");
-            self.info(alloc::format!("{name}: opening in {program}"));
-            self.app.say(&alloc::format!("{name}, opening"));
+            self.info(trf!("{name}: opening in {program}", name = name, program = program));
+            self.app.say(&trf!("{name}, opening", name = name));
         } else {
             log!("could not ask the desk to open {path}: not a path it carries");
-            self.info(alloc::format!("{name}: cannot be opened from here (a blank, a quote or a long path)"));
+            self.info(trf!("{name}: cannot be opened from here (a blank, a quote or a long path)", name = name));
         }
     }
 
@@ -338,12 +339,13 @@ impl FileMan {
         let Some(at) = self.form.list(LIST).and_then(List::selected) else { return };
         let (name, dir, _) = self.entries[at].clone();
         if dir {
-            self.info(String::from("directories are removed with rm, when empty"));
+            self.info(String::from(tr!("directories are removed with rm, when empty")));
             return;
         }
-        let question = alloc::format!("Remove {name}?");
-        self.dialog = Some((Dialog::new(self.app.bounds(), 420, &question, &["Remove", "Keep"]), name));
-        log!("asked: {question}");
+        // Shown in the language (K307), logged in English.
+        let question = trf!("Remove {name}?", name = name);
+        self.dialog = Some((Dialog::new(self.app.bounds(), 420, &question, &[tr!("Remove"), tr!("Keep")]), name.clone()));
+        log!("asked: Remove {name}?");
     }
 
     fn answer(&mut self, choice: usize) {
@@ -372,6 +374,8 @@ fn main() -> i64 {
     // take as a name in the directory fileman was started in - after
     // `cd pics`, /pics/pics.
     let start = path::display(&arguments.first().map_or_else(|| String::from(files.directory()), |dir| files.resolve(dir)));
+    // The language (K307): read before anything is shown.
+    taaj::intl::start("fileman", gui::intl::SYSTEM);
     let mut app = match App::open(b"fileman", WIDTH, HEIGHT) {
         Ok(app) => app,
         Err(error) => {
@@ -462,7 +466,7 @@ fn main() -> i64 {
             AppEvent::Pointer { x, y, buttons } if buttons & 2 != 0 && man.form.list(LIST).is_some_and(|list| list.rect.contains(x, y)) => {
                 let selected = man.form.pointer(x, y, 1);
                 man.form.pointer(x, y, 0);
-                man.menu = Some(Menu::new(man.app.bounds(), x, y, 140, &["Open", "Remove"]));
+                man.menu = Some(Menu::new(man.app.bounds(), x, y, 140, &[tr!("Open"), tr!("Remove")]));
                 log!("menu opened");
                 if let FormEvent::Selected(_, _) = selected {
                     man.select();

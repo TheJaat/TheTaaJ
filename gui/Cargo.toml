@@ -11,6 +11,9 @@ ttf = { path = "../ttf" }
 script = { path = "../script" }
 # Find and replace with a pattern (edit-8): linear-time regular expressions.
 pattern = { path = "../pattern" }
+# Translations (K307, i18n-1): the toolkit's own words, and re-exported
+# as gui::intl for apps.
+intl = { path = "../intl" }
 
 [features]
 # libtaajui (K275, k275-capi-1): the toolkit's C names, gui::ui - turned

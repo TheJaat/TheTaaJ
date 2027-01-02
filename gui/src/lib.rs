@@ -45,6 +45,10 @@
 extern crate alloc;
 
 pub mod accent;
+/// Translations (K307, i18n-1; docs/design/translation.md): `tr!` and
+/// the rest, for apps - the toolkit's stable interface (3.5: 3.3 on i18n-1).
+pub use intl;
+
 pub mod animation;
 pub mod blur;
 pub mod apps;

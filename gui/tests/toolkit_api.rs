@@ -38,7 +38,7 @@ enum Part {
 }
 
 /// The files, by the module an application names them by.
-const FILES: [(&str, &str, Part); 17] = [
+const FILES: [(&str, &str, Part); 18] = [
     ("widgets", include_str!("../src/widgets.rs"), Part::All),
     // The elements of toolkit 3.3 (widgets-1): files of their own,
     // re-exported as gui::widgets.
@@ -62,6 +62,9 @@ const FILES: [(&str, &str, Part); 17] = [
     ),
     ("text", include_str!("../src/text.rs"), Part::Only(&["Key"])),
     ("app", include_str!("../../user/src/app.rs"), Part::All),
+    // Translations (K307, i18n-1; toolkit 3.5): gui::intl, the macros and
+    // lookups an app translates with.
+    ("intl", include_str!("../../intl/src/lib.rs"), Part::All),
 ];
 
 const LOCK: &str = include_str!("../toolkit.lock");

@@ -393,7 +393,42 @@ pub(crate) fn table<'a>(reader: &mut Reader<'a>) -> Result<(Header, &'a str, Vec
     }
     let paths: Vec<(&str, Kind)> = table.iter().map(|&(kind, _, path, ..)| (path, kind)).collect();
     check_paths(&paths)?;
+    if !table.iter().all(|&(kind, _, path, ..)| catalogue_allowed(&header.name, path, kind)) {
+        return Err(Error::Entry);
+    }
     Ok((header, manifest, table))
+}
+
+/// Where translations' catalogues are (K307, i18n-1):
+/// share/locale/LANG/LC_MESSAGES/DOMAIN.mo.
+pub const LOCALE: &str = "share/locale";
+/// The package whose catalogues hold the system's own domain.
+pub const SYSTEM_LOCALE_PACKAGE: &str = "locale";
+/// The system's own domain (intl::SYSTEM).
+pub const SYSTEM_DOMAIN: &str = "taaj";
+
+/// Whether package `package` may carry `path`: a catalogue only of its
+/// own domain - its name - and the system's (`taaj`) only from the
+/// `locale` package. The one-owner rule alone would let any signed
+/// package add `share/locale/fr/LC_MESSAGES/taaj.mo` for a language the
+/// system does not ship, and so put its words on the display's buttons
+/// and the power question (the design review's finding 15).
+///
+/// And no link (`kind`) at, under or above share/locale (the code
+/// review's finding 2): a link `share/locale/fr` to the package's own
+/// `share/notes/fr`, with `LC_MESSAGES/taaj.mo` in it, passed the rule
+/// by its path, and the reader follows links. The system's domain is
+/// the locale package's alone even for a package named `taaj`.
+pub fn catalogue_allowed(package: &str, path: &str, kind: Kind) -> bool {
+    if kind == Kind::Link && (at_or_under(path, LOCALE) || at_or_under(LOCALE, path)) {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix(LOCALE).and_then(|rest| rest.strip_prefix('/')) else { return true };
+    let Some(domain) = rest.rsplit('/').next().and_then(|name| name.strip_suffix(".mo")) else { return true };
+    if domain == SYSTEM_DOMAIN {
+        return package == SYSTEM_LOCALE_PACKAGE;
+    }
+    domain == package
 }
 
 /// The sum of a table's sizes: how many bytes of files follow it.

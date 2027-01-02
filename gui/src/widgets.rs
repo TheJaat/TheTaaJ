@@ -373,11 +373,14 @@ impl TextField {
     /// What the screen reader says of it (toolkit 3.3): "TEXT, edit"; a
     /// password's "password field, 3 characters" - never the text.
     pub fn spoken(&self) -> String {
+        // The toolkit's own words in the system's domain (K307, i18n-1;
+        // put in widgets-1's field by mak-hand-1): an app from a package
+        // gets them translated too.
         match (self.password, self.text.len()) {
-            (false, _) => alloc::format!("{}, edit", self.text()),
-            (true, 0) => String::from("password field, empty"),
-            (true, 1) => String::from("password field, 1 character"),
-            (true, n) => alloc::format!("password field, {n} characters"),
+            (false, _) => alloc::format!("{}{}", self.text(), intl::dtr(intl::SYSTEM, ", edit")),
+            (true, 0) => String::from(intl::dtr(intl::SYSTEM, "password field, empty")),
+            (true, 1) => String::from(intl::dtr(intl::SYSTEM, "password field, 1 character")),
+            (true, n) => intl::fill(intl::dtr(intl::SYSTEM, "password field, {count} characters"), &[("count", &n)]),
         }
     }
 
@@ -1004,14 +1007,20 @@ impl Form {
             return Some(said);
         }
         match &self.widgets[index] {
+            // The toolkit's own words in the system's domain (K307): an
+            // app from a package gets them translated too.
             Widget::Button(button) => {
                 said.push_str(&String::from_utf8_lossy(button.label));
-                said.push_str(", button");
+                said.push_str(intl::dtr(intl::SYSTEM, ", button"));
             }
             Widget::Field(field) => said.push_str(&field.spoken()),
             Widget::List(list) => match list.selected() {
-                Some(row) => said.push_str(&alloc::format!("{}, {} of {}", list.items()[row], row + 1, list.items().len())),
-                None => said.push_str(&alloc::format!("list, {} items", list.items().len())),
+                Some(row) => {
+                    let (index, count) = (row + 1, list.items().len());
+                    said.push_str(&list.items()[row]);
+                    said.push_str(&intl::fill(intl::dtr(intl::SYSTEM, ", {index} of {count}"), &[("index", &index), ("count", &count)]));
+                }
+                None => said.push_str(&intl::fill(intl::dtr(intl::SYSTEM, "list, {count} items"), &[("count", &list.items().len())])),
             },
             Widget::Label { text, .. } => said.push_str(text),
         }
@@ -1569,7 +1578,7 @@ impl Form {
                     text_line(surface, rect.x, y, text, (rect.width / CELL_WIDTH) as usize, theme.text, glyphs, format);
                 }
                 Widget::Button(button) => {
-                    button.draw(surface, theme);
+                    button.draw_text(surface, theme, glyphs, format);
                     if focused {
                         // The focus: a line under the button's word.
                         let r = button.rect;

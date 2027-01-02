@@ -136,6 +136,7 @@ name = "gui"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "intl",
  "pattern",
  "script",
  "ttf",
@@ -186,6 +187,7 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "imedict",
+ "intl",
  "script",
 ]
 
@@ -199,6 +201,10 @@ dependencies = [
  "taajfs",
  "users",
 ]
+
+[[package]]
+name = "intl"
+version = "0.1.0"
 
 [[package]]
 name = "ipp"
@@ -447,6 +453,7 @@ dependencies = [
  "imedict",
  "input",
  "install",
+ "intl",
  "ipp",
  "keyring",
  "lineedit",
