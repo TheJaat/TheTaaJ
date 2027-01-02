@@ -104,6 +104,13 @@ pub trait Device {
     fn transfer_lent(&mut self, _write: bool, _sector: u64, _count: u32, _lent: &mut Handle) -> Option<u8> {
         None
     }
+    /// block::IDENTITY (the protocol's version 5, installer-gui-1): the
+    /// disk's model and serial number as it says them, and its own
+    /// logical block size. None (the default): UNSUPPORTED - a driver
+    /// that knows nothing of its disk.
+    fn identity(&self) -> Option<(&[u8], &[u8], u32)> {
+        None
+    }
 }
 
 /// Checks a DISCARD against the disk and its limits, then does it.
@@ -274,6 +281,13 @@ fn answer(device: &mut impl Device, request: &[u8], reply: &mut [u8], may_write:
             reply[20] = u8::from(device.fua());
             (block::OK, block::INFO_SIZE)
         }
+        (Some(block::IDENTITY), _) if request.len() == 1 => match device.identity() {
+            Some((model, serial, logical)) if reply.len() >= block::IDENTITY_SIZE_MAX => {
+                let n = block::identity_answer(reply, model, serial, logical);
+                (block::OK, n - 1)
+            }
+            _ => (block::UNSUPPORTED, 0),
+        },
         (Some(block::READ), Some(sector)) if request.len() == block::REQUEST_SIZE => {
             match transfer(device, false, sector, 1) {
                 block::OK => {
@@ -660,6 +674,11 @@ pub trait Queued {
     fn discard_limits(&self) -> Option<(u32, u32)> {
         None
     }
+    /// block::IDENTITY, as `Device::identity`. None (the default):
+    /// UNSUPPORTED.
+    fn identity(&self) -> Option<(&[u8], &[u8], u32)> {
+        None
+    }
     /// `count` sectors from `first` (checked: inside the disk, within the
     /// limits) no longer needed: told to the disk. Returns a block
     /// status. Called only with nothing else in flight.
@@ -717,6 +736,9 @@ impl<Q: Queued> Device for OneAtATime<'_, Q> {
     }
     fn discard_limits(&self) -> Option<(u32, u32)> {
         self.0.discard_limits()
+    }
+    fn identity(&self) -> Option<(&[u8], &[u8], u32)> {
+        self.0.identity()
     }
     fn discard(&mut self, first: u64, count: u32) -> u8 {
         self.0.discard(first, count)

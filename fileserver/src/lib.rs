@@ -761,6 +761,7 @@ pub mod protocol {
     /// too: it would tell of changes the view cannot see); a service from
     /// before answers BadRequest. The client then keeps nothing.
     pub const CHANGES: u8 = LONG + 57;
+
     pub const SHM_CREATE: u64 = 1;
     pub const SHM_EXCLUSIVE: u64 = 2;
     pub const SHM_WRITE: u64 = 4;

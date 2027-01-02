@@ -1,0 +1,7 @@
+# installer: TheTaaJ put on another disk, in a window (K12, installer-gui-1) -
+# one of the system's optional menu entries: shown when installer is
+# installed (gui::apps, OPTIONAL). Its disks are administrators' only.
+name Install TheTaaJ
+program installer
+icon logo
+category system

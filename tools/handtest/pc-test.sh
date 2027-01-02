@@ -50,7 +50,7 @@ echo "The hand tests' steps, from the stick (log: $LOG.live)..."
 boot live "$(typed 'install --list' 'netinfo' 'write keep hello' 'cat keep' 'ls /mnt' \
     'cat /mnt/usb/hello.txt' 'cat /mnt/usb.4/hello.txt' 'write /mnt/usb/mine one' 'cat /mnt/usb/mine' \
     'write /mnt/usb.2/mine two' 'cat /mnt/usb.2/mine' 'ls /mnt/usb.3' 'install --disk 1') \
-    $(keys 'install --disk 1 --erase-target') ret see~~:install:,done $(typed 'echo == end ==')" "$LOG.stick"
+    $(keys 'install --disk 1 --erase-target --plain') ret see~~:install:,done $(typed 'echo == end ==')" "$LOG.stick"
 said live '^install: disk 1: 8192 MiB$' "the internal disk was not offered"
 said live '^hello$' "a file was not kept"
 said live '^hello from the fat32 stick$' "the FAT32 stick was not read"

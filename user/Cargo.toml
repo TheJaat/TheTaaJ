@@ -108,6 +108,9 @@ syslog = { path = "../syslog" }
 keyring = { path = "../keyring", features = ["audited"] }
 # The user list, passwords and the log-in's decisions (K108, users-3).
 users = { path = "../users" }
+# What the installer decides (installer-gui-1): the plan, the disk's
+# identity and confirmation, the first user, the encryption, the steps.
+install = { path = "../install" }
 
 # The profiles are in .cargo/config.toml (repro-1): this crate is a
 # member of the workspace at the tree's top (../Cargo.toml says why),

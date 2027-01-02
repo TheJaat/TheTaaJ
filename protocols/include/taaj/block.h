@@ -1,11 +1,11 @@
-/* The `block` protocol, version 4. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
+/* The `block` protocol, version 5. The disk's driver protocol (abi::block): what fs and init ask blk, ahci, nvme or usb, a sector of 512 bytes at a time or many at once through a memory object. Every request comes with a channel for the answer first. Read, Stall, Crash and CrashAt are a byte and a u64; the answer is a status (0 OK, 1 IO_ERROR, 2 OUT_OF_RANGE, 3 READ_ONLY, 4 BAD_REQUEST, 5 NO_MEDIUM, 6 UNSUPPORTED) and a payload.
  * Written by tools/idl from idl/block.idl: change that, not this. */
 #ifndef TAAJ_PROTOCOL_BLOCK_H
 #define TAAJ_PROTOCOL_BLOCK_H
 
 #include <taaj/wire.h>
 
-#define BLOCK_VERSION 4
+#define BLOCK_VERSION 5
 #define BLOCK_OP_VERSION 0
 #define BLOCK_OP_INFO 1
 #define BLOCK_OP_READ 2
@@ -19,6 +19,7 @@
 #define BLOCK_OP_SHUT_DOWN 10
 #define BLOCK_OP_DISCARD 11
 #define BLOCK_OP_WRITE_MANY_FUA 13
+#define BLOCK_OP_IDENTITY 14
 
 /* The client's version of the protocol; the service answers with its own (a reply of a byte, 0, and its version as a u16), or closes the answer if it serves none older. Handles: answer. Its length, or 0 if it does not fit. */
 static inline size_t block_version_encode(unsigned char *out, size_t room, uint16_t version)
@@ -163,6 +164,15 @@ static inline size_t block_write_many_fua_encode(unsigned char *out, size_t room
     if (!taaj_put_u64(out, room, &at, first))
         return 0;
     if (!taaj_put_u32(out, room, &at, count))
+        return 0;
+    return at;
+}
+
+/* Since version 5 (installer-gui-1): what the disk says it is, answered Answer - its payload the model's length (u8, at most 40) and bytes, the serial number's length and bytes, and the disk's own logical block size (u32): abi::block::identity_parse reads it. The texts are the disk's, printable ASCII or empty, and untrusted. UNSUPPORTED from a driver that knows nothing of its disk (virtio's blk). Its byte alone; on either channel. Handles: answer. Its length, or 0 if it does not fit. */
+static inline size_t block_identity_encode(unsigned char *out, size_t room)
+{
+    size_t at = 0;
+    if (!taaj_put_u8(out, room, &at, 14))
         return 0;
     return at;
 }

@@ -14,8 +14,15 @@ grant hold send receive
 # The file service (K184): the key of an encrypted volume, in
 # /etc/mnt/key, and its options in /etc/mnt/options.
 grant files.out send
+# Its release (installer-gui-1, idl/mnt_release.idl): a disk let go before
+# an installer writes it. Startup handle 6. A name of its own, served
+# beside the files' channels: in taaj::session::ADMIN_ONLY, and given only
+# to install and installer - not a files request, which every program
+# that may write through /mnt could send (review round 2's S-a).
+grant mnt.release.in receive
 # The kernel's clean-pages handle (clean-pager-1): its TaajFS disks' big
-# files paged, as fs's are. Startup handle 6, after the file service.
+# files paged, as fs's are. Startup handle 7, the last (a grant that may
+# be left out).
 grant clean-pages none if clean-pages
 # The other disks, by the names init serves them by (K76): the first
 # with a FAT volume is mounted.
@@ -35,5 +42,6 @@ uses usb.disk.look usb.disk.2.look usb.disk.3.look usb.disk.4.look usb.disk.5.lo
 uses keyring.volumes
 serves mnt mnt.out send delegable
 serves mnt.look mnt.look.out send delegable
+serves mnt.release mnt.release.out send
 # Watched (K145), as fs is: "what does this channel allow?"
 watch mnt.look.out files-access 200

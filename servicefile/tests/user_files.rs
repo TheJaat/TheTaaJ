@@ -118,7 +118,7 @@ fn what_must_not_swap_says_so() {
         let service = servicefile::service(name, &text).unwrap_or_else(|error| panic!("{name}.service: {error:?}"));
         assert!(!service.swap, "{name}.service must say `swap no` (K292)");
     }
-    for name in ["keyring", "mkvol", "ssh", "tfscrypt"] {
+    for name in ["install", "installer", "keyring", "mkvol", "ssh", "tfscrypt"] {
         let (_, text) = manifests::FILES.iter().find(|(file, _)| *file == name).unwrap_or_else(|| panic!("no {name}.manifest"));
         assert!(!servicefile::swaps(text), "{name}.manifest must say `swap no` (K292)");
     }

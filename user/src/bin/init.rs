@@ -3141,6 +3141,11 @@ fn main() -> i64 {
     // they cannot be done, answered - here alone. The shell keeps it for
     // its own `poweroff` and `reboot`, and gives it to no program.
     let Ok((off_in, off_out)) = keeper.pair("off.in") else { return 2 };
+    // An installation running (installer-gui-1, round 1's S8): the
+    // installer's end of a channel, given with ASK_INSTALLING; switching
+    // off or resetting is refused while its other end is open. (Not kept
+    // across a restart of init: a new init refuses nothing.)
+    let mut installing: Option<Handle> = None;
     // "power.watch" (K159): any program given it sends WATCH with a
     // channel of its own, which init passes on to power - told the power
     // events from then on. Only WATCH is taken here: switching off stays
@@ -3230,6 +3235,9 @@ fn main() -> i64 {
     // disk; the same two channels.
     let Ok((mnt_in, mnt_out)) = keeper.pair("mnt.in") else { return 2 };
     let Ok((mnt_look_in, mnt_look_out)) = keeper.pair("mnt.look.in") else { return 2 };
+    // mnt's release (installer-gui-1): a disk let go before an installer
+    // writes it, on a name of its own (idl/mnt_release.idl).
+    let Ok((mnt_release_in, mnt_release_out)) = keeper.pair("mnt.release.in") else { return 2 };
     // /efi's (j67-taajfs-1): the system disk's EFI system partition, by
     // mnt started as "efi"; the same two channels.
     let Ok((efi_in, efi_out)) = keeper.pair("efi.in") else { return 2 };
@@ -3448,7 +3456,7 @@ fn main() -> i64 {
     // Should a copy fail, the narrower handle stands in, never this one.
     let system_look = taaj::duplicate(system, abi::rights::ALL & !abi::rights::DEBUG).unwrap_or(system);
     let system_debug = taaj::duplicate(system, abi::rights::ALL).unwrap_or(system_look);
-    let named: [(&str, Handle); 187] = [
+    let named: [(&str, Handle); 189] = [
         ("interrupt", interrupt),
         ("input.first", input_first),
         ("input.second", input_second),
@@ -3608,6 +3616,8 @@ fn main() -> i64 {
         ("mnt.out", mnt_out),
         ("mnt.look.in", mnt_look_in),
         ("mnt.look.out", mnt_look_out),
+        ("mnt.release.in", mnt_release_in),
+        ("mnt.release.out", mnt_release_out),
         ("efi.in", efi_in),
         ("efi.out", efi_out),
         ("efi.look.in", efi_look_in),
@@ -4898,6 +4908,16 @@ fn main() -> i64 {
             let mut asked = [0u8; abi::MESSAGE_MAX as usize];
             let mut handles = [0u64; abi::MESSAGE_HANDLES_MAX as usize];
             let Ok((n, count)) = taaj::receive(off_in, &mut asked, &mut handles) else { continue };
+            // An installer's hold (installer-gui-1): kept, in place of
+            // any before; its other end closes when the installation ends
+            // or the installer does.
+            if &asked[..n] == abi::power::ASK_INSTALLING && count == 1 {
+                if let Some(old) = installing.replace(handles[0]) {
+                    let _ = taaj::close(old);
+                }
+                println!("[init] an installation is running: switching off and resetting refused until it ends");
+                continue;
+            }
             for &handle in &handles[..count] {
                 let _ = taaj::close(handle);
             }
@@ -4931,6 +4951,17 @@ fn main() -> i64 {
             if !services.iter().any(|s| s.name == "power" && !s.given_up) {
                 let _ = taaj::send(off_in, b"error: this machine cannot be switched off or reset from here", &[]);
                 continue;
+            }
+            // The hold still held: its channel not ready (the installer
+            // never sends on it, so ready is its end closed).
+            if let Some(hold) = installing {
+                if matches!(taaj::object_wait_until(&[hold], taaj::ticks()), Ok(None)) {
+                    println!("[init] switching off or resetting refused: an installation is running");
+                    let _ = taaj::send(off_in, b"error: an installation is running - switching off or resetting now would leave its disk unusable; wait for it to end", &[]);
+                    continue;
+                }
+                let _ = taaj::close(hold);
+                installing = None;
             }
             // Power's answers about pins first (K14): shut_down's answer
             // from power must not be one of them.

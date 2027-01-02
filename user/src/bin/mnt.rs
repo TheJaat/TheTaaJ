@@ -891,6 +891,29 @@ fn only_read(disk: &Disk, store: &mut impl Store) -> Option<&'static str> {
     None
 }
 
+/// Why a released disk may be mounted again (installer-gui-1): it has an
+/// EFI system partition in its table - the installer's last writes - so
+/// its installation is over. None: not yet.
+/// And its table is not the one it had when it was released (`before`,
+/// its GPT disk GUID then): an old installed system's ESP, still there
+/// between the release and the erase, is not the new one's.
+fn only_installed(disk: &Disk, before: Option<[u8; 16]>) -> Option<()> {
+    let (sectors, _) = disk.info().ok()?;
+    let now = gpt_disk_guid(disk)?;
+    if before == Some(now) {
+        return None;
+    }
+    taajfs::partition::find_esp(sectors, &mut |lba, out| disk.read(lba, out).is_ok()).map(|_| ())
+}
+
+/// The disk's GPT disk GUID (the primary header's, at LBA 1), if it has
+/// a GPT header there.
+fn gpt_disk_guid(disk: &Disk) -> Option<[u8; 16]> {
+    let mut header = [0u8; 512];
+    disk.read(1, &mut header).ok()?;
+    (&header[..8] == b"EFI PART").then(|| header[56..72].try_into().ok()).flatten()
+}
+
 /// The disks besides the system's, by their names in the registry (K76).
 const OTHER_DISKS: [&str; DISKS] = ["install.disk", "install.disk.2", "install.disk.3"];
 
@@ -916,6 +939,18 @@ struct OtherDisks {
     /// The superblocks of one that did not mount: said once, not at each
     /// listing.
     refused: [Option<Supers>; DISKS],
+    /// Each one released (mnt.release's Release, installer-gui-1): being installed
+    /// on. Mounted again only as an installed system - with its EFI
+    /// system partition, which the installer writes last, in its table,
+    /// which it writes after that - and then only to be read: the new
+    /// system's volume, half written, is not a volume to serve, nor one
+    /// for mnt to write. Never its base again, nor an encrypted volume.
+    released: [bool; DISKS],
+    /// Each released disk's GPT disk GUID at its release, if it had one
+    /// (code review of step 2): an old installed system's table is not
+    /// the new one's - the installer writes a new GUID - so it is not
+    /// taken for "the installation is over" while the disk is erased.
+    released_table: [Option<[u8; 16]>; DISKS],
 }
 
 impl OtherDisks {
@@ -925,6 +960,10 @@ impl OtherDisks {
         let Some((start, count, supers)) = installed(&disk) else {
             return self.arrive_sealed(n, handle, files, keyring);
         };
+        // Released: only a whole installed system, only to be read.
+        if self.released[n] && only_installed(&disk, self.released_table[n]).is_none() {
+            return None;
+        }
         if self.refused[n] == Some(supers) {
             return None;
         }
@@ -946,6 +985,7 @@ impl OtherDisks {
                 self.mounted[n] = Some((start, supers));
                 Some(Mounted { volume: Box::new(store), read_only: true })
             }
+            None if self.released[n] => None,
             None => {
                 drop(store);
                 let window = Window::new(abi::block::SECTORS_MAX).ok()?;
@@ -975,7 +1015,7 @@ impl OtherDisks {
     /// mounted read-write, as nothing else writes it. One that did not
     /// open is said once, until its superblocks change.
     fn arrive_sealed(&mut self, n: usize, handle: Handle, files: Option<&'static Files>, keyring: Option<&'static Keyring>) -> Option<Mounted> {
-        if self.base == Some(n) {
+        if self.base == Some(n) || self.released[n] {
             return None;
         }
         let disk = Disk::new(handle);
@@ -1017,6 +1057,24 @@ impl OtherDisks {
         self.written[n] = None;
         self.sealed[n] = false;
         println!("[mnt] disk {}: gone, or installed over - no longer at /mnt/{}", n + 1, mount_name(STICKS + n));
+    }
+
+    /// Released (mnt.release's Release): nothing of the disk's mounted again; and
+    /// if /mnt itself is its volume, an empty store in its place (the
+    /// caller drops the volume).
+    fn release(&mut self, n: usize) -> Option<Box<dyn Store>> {
+        self.released[n] = true;
+        self.refused[n] = None;
+        // Its table as it is now, once (asked again, the first stays: by
+        // then the disk may be half-written).
+        if self.released_table[n].is_none() {
+            self.released_table[n] = self.disks[n].and_then(|handle| gpt_disk_guid(&Disk::new(handle)));
+        }
+        println!("[mnt] disk {}: released for the installer - mounted again only once it is an installed system, and only to be read", n + 1);
+        (self.base == Some(n)).then(|| {
+            self.base = None;
+            Box::new(Nothing { root: true }) as Box<dyn Store>
+        })
     }
 }
 
@@ -1109,6 +1167,10 @@ impl Sticks for UsbSticks {
         if slot >= STICKS { self.others.present(slot - STICKS) } else { self.mounted[slot].is_some_and(in_drive) }
     }
 
+    fn release(&mut self, disk: usize) -> Option<Box<dyn Store>> {
+        self.others.release(disk)
+    }
+
     fn left(&mut self, slot: usize) {
         if slot >= STICKS {
             return self.others.left(slot - STICKS);
@@ -1198,9 +1260,10 @@ fn main() -> i64 {
     // have started yet, and is asked only when it is needed). mnt keeps
     // both as long as it runs: its volumes, sticks' too, hold them.
     let files: Option<&'static Files> = taaj::startup_handle(5).map(|handle| &*Box::leak(Box::new(Files::new(handle))));
-    // The kernel's clean-pages handle (clean-pager-1), the seventh: its
-    // TaajFS disks' big files paged (MAP_PAGED), as fs's are.
-    serve::clean_right("mnt", registry.and(taaj::startup_handle(6)), registry.is_some());
+    // The kernel's clean-pages handle (clean-pager-1), the eighth (after
+    // mnt.release's, installer-gui-1): its TaajFS disks' big files paged
+    // (MAP_PAGED), as fs's are.
+    serve::clean_right("mnt", registry.and(taaj::startup_handle(7)), registry.is_some());
     let keyring: Option<&'static Keyring> = services.as_ref().and_then(|services| services.lookup("keyring.volumes").ok()).map(|handle| &*Box::leak(Box::new(Keyring::on(handle))));
     // The other disks', at /mnt itself: the first with a volume, looked
     // for once (they are there from the boot, or not at all).
@@ -1228,7 +1291,42 @@ fn main() -> i64 {
     });
     // USB sticks, at /mnt/usb, /mnt/usb.2 ...: looked for as they are
     // asked for (mnt is a service; there is no "each run" to look in).
-    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS] }, files, keyring };
+    let sticks = UsbSticks { services, looked: [None; STICKS], mounted: [None; STICKS], unknown: [None; STICKS], others: OtherDisks { disks, base: base_disk, sealed: [false; DISKS], mounted: [None; DISKS], written: [const { None }; DISKS], refused: [None; DISKS], released: [false; DISKS], released_table: [None; DISKS] }, files, keyring };
     let mut mounts = Mounts::new(base, sticks);
-    serve::serve("mnt", &mut mounts, requests, look)
+    // The release (installer-gui-1, idl/mnt_release.idl), the seventh
+    // handle: on the same loop as the files' requests, so a release is
+    // never in the middle of one. Without it (an older init): none.
+    let mut release = Release { channels: taaj::startup_handle(6).into_iter().collect() };
+    serve::serve_extra("mnt", &mut mounts, requests, look, None, Some(&mut release), false)
+}
+
+/// mnt.release's channel (installer-gui-1; review round 2's S-a: a name
+/// of its own, given only to the installers).
+struct Release {
+    channels: Vec<Handle>,
+}
+
+impl serve::Extra<Mounts<UsbSticks>> for Release {
+    fn channels(&self) -> &[Handle] {
+        &self.channels
+    }
+
+    fn served(&mut self, mounts: &mut Mounts<UsbSticks>, _: usize, message: &[u8], handles: &[Handle]) -> bool {
+        use protocols::mnt_release as wire;
+        let status = match wire::Request::decode(message) {
+            Some(wire::Request::Release(wire::Release { disk })) => match mounts.release_disk(u64::from(disk)) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            },
+            _ => 1,
+        };
+        let mut out = [0u8; 8];
+        if let (Some(&to), Some(n)) = (handles.first(), wire::Answer { status }.encode(&mut out)) {
+            let _ = taaj::send(to, &out[..n], &[]);
+        }
+        for &handle in handles {
+            let _ = taaj::close(handle);
+        }
+        false
+    }
 }

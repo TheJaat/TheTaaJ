@@ -1,0 +1,25 @@
+[package]
+name = "install"
+version = "0.1.0"
+edition = "2021"
+description = "TheTaaJ's installer, what it decides (K12, K108, K109's k109-3): the partition plan, which disk, what is on it, the confirmation, the first user, encryption, what is not copied, and the window's steps; host-tested"
+publish = false
+
+[dependencies]
+# The GPT writer and reader, TaajFS's sizes and the user slots' costs.
+taajfs = { path = "../taajfs" }
+# BLAKE2b for a disk's identity; the wipe of secrets.
+crypto = { path = "../crypto" }
+# The installer's disks: how many, and their names.
+devices = { path = "../devices" }
+# The first user: the name's rule, the hash, the list's format.
+users = { path = "../users" }
+# What is not copied: the services kept on, the guarded settings.
+servicefile = { path = "../servicefile" }
+
+# Argon2id and the sealed volume's tests run many blocks: optimised.
+[profile.dev.package.crypto]
+opt-level = 3
+
+[profile.test.package.crypto]
+opt-level = 3

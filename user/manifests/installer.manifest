@@ -1,0 +1,19 @@
+# installer: the installer in a window (K12, installer-gui-1) - the same
+# engine as install's, so the same names: the disks besides the system's,
+# to write all of the one chosen (given only in an administrator's
+# session: taaj::session::ADMIN_ONLY); the files to copy, which it only
+# reads, and copies through a channel of their own with no mounts (round
+# 2's X1: nothing at /mnt is copied); mnt, asked to let go of the disk
+# before the first write (RELEASE_DISK).
+uses install.disk
+uses install.disk.2
+uses install.disk.3
+uses files from files.look
+uses mnt.release
+# init.power (round 1's S8): init told an installation is running, so that
+# switching off and resetting are refused until it ends.
+uses init.power
+# Its window.
+uses windows
+# Its heap is never swapped (K292, the M5 review):
+swap no it holds the first user's password and makes the encrypted disk's master key: a secret in swap outlives the boot's key in a hibernate image

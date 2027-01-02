@@ -907,6 +907,15 @@ fn identify_answers_are_read() {
     page[516..520].copy_from_slice(&1u32.to_le_bytes());
     let c = identify_controller(&page).unwrap();
     assert_eq!((c.model(), c.transfer_max, c.namespaces), ("Samsung 990", Some(9), 1));
+    // The serial number (installer-gui-1): trimmed; not text, empty -
+    // the controller still taken.
+    assert_eq!(c.serial(), "");
+    page[4..24].fill(b' ');
+    page[4..12].copy_from_slice(b"S6B0NX0T");
+    assert_eq!(identify_controller(&page).unwrap().serial(), "S6B0NX0T");
+    page[5] = 0x01;
+    assert_eq!(identify_controller(&page).unwrap().serial(), "");
+    page[4..24].fill(b' ');
     page[77] = 0;
     assert_eq!(identify_controller(&page).unwrap().transfer_max, None, "0: no limit");
     page[30] = 0x07;
